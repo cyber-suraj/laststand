@@ -84,7 +84,7 @@ def test_the_most_a_run_can_cost_is_known_before_it_starts(plain, calib, unit):
 def test_a_planning_call_that_never_reports_its_spend_is_booked_at_its_cap(repo, calib, budget):
     s, b, caps = scan(repo), parse_budget(budget), []
 
-    def silent(prompt, cwd, model, write, max_usd, timeout, tools=None):
+    def silent(prompt, cwd, model, write, max_usd, timeout, **_):
         caps.append(max_usd)
         return Result(False, error="timeout", known=False)
     laststand.smart_score(s, build_tasks(s), "", b, calib, "haiku", runner=silent)

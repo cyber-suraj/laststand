@@ -1071,7 +1071,11 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     cap_usd = rate * min(max(0.05 / rate, 0.03 * budget.total), 0.25 * budget.left)  # never a big slice of it
     if cap_usd < 0.01:
         return "oracle skipped: the budget is too small to pay for it; using heuristic values"
-    r = runner(prompt, s.root, model, False, cap_usd, 180, tools="")
+    live = Live()
+    r, interrupted = attend(functools.partial(runner, prompt, s.root, model, False, cap_usd, 180, tools="", live=live),
+                            live, say)
+    if interrupted:
+        raise KeyboardInterrupt
     if r.known:
         budget.spent += budget.cost(r.tokens, r.usd, model)
     elif not r.outage:
@@ -1454,14 +1458,12 @@ def main(argv=None) -> int:
         print(f"error: {root} is not a directory", file=sys.stderr)
         return 2
     try:
-        if args.cmd != "run":
-            return command(args, root)
-        with run_lock(root), stoppable():
+        with run_lock(root) if args.cmd == "run" else contextlib.nullcontext(), stoppable():
             return command(args, root)
     except KeyboardInterrupt:  # before the first job; during one, execute() handles it
-        say("interrupted, nothing was started")
+        say("interrupted, no job was started")
         return 130
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

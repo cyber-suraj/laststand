@@ -1,8 +1,10 @@
 """One session: how it is started, followed, capped and stopped. A fake `claude` process plays the CLI."""
+import _thread
 import json
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -312,6 +314,24 @@ def test_an_interrupt_while_a_session_is_being_started_does_not_wait_for_it(fake
     assert interrupted and not r.ok and r.error == "interrupted" and time.monotonic() - began < 15
 
 
+def test_an_interrupt_during_the_planning_call_ends_that_session_too(fake_claude, monkeypatch, repo, capsys):
+    fake_claude("stuck")
+    finished = []
+
+    def runner(*args, live, **kwargs):
+        def interrupt():
+            while live.tokens < 3 * 1002:
+                time.sleep(0.05)
+            _thread.interrupt_main()
+        threading.Thread(target=interrupt, daemon=True).start()
+        finished.append(REAL_RUN_CLAUDE(*args, live=live, **kwargs))
+        return finished[0]
+    monkeypatch.setattr(laststand, "run_claude", runner)
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 130
+    assert finished[0].error == "interrupted"  # laststand has waited for its end: nothing works on in the background
+    assert "no job was started" in capsys.readouterr().out
+
+
 def test_a_second_run_in_the_same_repo_is_refused(repo, tmp_path, capsys):
     p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL)
     try:
@@ -328,6 +348,8 @@ def test_a_killed_run_has_not_touched_the_checkout_and_the_next_one_cleans_up(re
     make_messy(repo)
     before = picture(repo)
     p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL)
+    if WINDOWS:  # its session has to end as well: a folder in which a program is at work cannot be removed there
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
     p.kill()  # no clean-up at all, like a power cut
     p.communicate()
     assert picture(repo) == before and not only_checkout(repo)

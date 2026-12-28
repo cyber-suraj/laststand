@@ -1221,3 +1221,11 @@ def test_jobs_that_were_stopped_for_using_too_much_still_correct_the_estimate(tm
     p = tmp_path / "h.jsonl"
     write_hist(p, [dict(kind="tests", model="haiku", est=1000, tokens=t, usd=0.1, ok=False) for t in (3000, 200)])
     assert Calibration(path=p).ratio("tests") == 3.0  # the one that failed early says nothing
+
+
+def test_a_state_folder_that_cannot_be_written_is_an_error_with_its_path(repo, monkeypatch, tmp_path, capsys):
+    (tmp_path / "taken").write_text("a file\n")
+    monkeypatch.setattr(laststand, "HOME", tmp_path / "taken" / "state")
+    assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "taken" in err

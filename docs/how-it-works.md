@@ -109,7 +109,7 @@ per repository; a second one is refused.
 
 At the end the worktree is removed. If laststand itself is killed, or on Windows the window is closed, it cannot
 clean up any more. The session it had started goes on until it is done, or until Claude Code stops it at its cap
-in dollars. Your checkout is still untouched, finished jobs are on the branch, and the next run removes what was
+in dollars. Your checkout is still untouched, finished jobs are on the branch, and a later run removes what was
 left behind.
 
 ## Sessions
