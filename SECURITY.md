@@ -1,0 +1,62 @@
+# Security policy
+
+laststand lets a language model work on a repository while nobody watches. What a job can reach is therefore
+part of the design. This page says how to report a problem, and what counts as one.
+
+## Supported versions
+
+laststand is 0.x. Fixes go into the latest release, and the default branch is always open to reports.
+
+## Reporting a vulnerability
+
+**Please do not report a security problem in a public issue, discussion or pull request.**
+
+Use GitHub's private reporting: open the repository's **Security** tab and choose **Report a vulnerability**,
+or go straight to
+[github.com/d3vn0mi/laststand/security/advisories/new](https://github.com/d3vn0mi/laststand/security/advisories/new).
+
+Please include what you found and what it allows, the output of `laststand --version` and `claude --version`,
+your system, and a way to reproduce it in a throwaway repository. Never send private code, credentials or
+account details.
+
+The maintainer aims to answer within 7 days. You then agree on a fix and a disclosure date, and the advisory
+credits you unless you prefer not to be named.
+
+## What laststand assumes
+
+- **The repository is not trusted.** Its files, file names, history and settings may be hostile.
+- **What a model writes is not trusted.** That covers a job's edits, its report, and the jobs that `--smart`
+  proposes.
+- **You are trusted, and so is your machine**: your account, your git and Claude Code installations, and your
+  own git configuration.
+
+## What it does about it
+
+- Every job is an isolated Claude Code session: no shell, only file tools confined to the repository, and
+  none of the hooks, plugins, skills or MCP servers of the user or the repository. The options are in
+  `run_claude` in [laststand.py](laststand.py).
+- `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
+- Prompts go to Claude Code on standard input, never as arguments.
+- laststand's own git commands start no hook and sign nothing, and `git` and `claude` are never taken from
+  the current directory.
+- Control characters in file names and in model output are removed before they reach a prompt or a terminal.
+- Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
+  prompt.
+- Edits land on a separate branch. Nothing is merged or pushed.
+
+## What counts as a vulnerability
+
+- Code from a repository, or written by a model, that runs on your machine during `scan`, `plan` or `run`.
+- A job that reads or writes outside its repository, or reads a file that is denied by name.
+- A job that runs although the plan did not show it, or whose prompt differs from the one shown.
+- Text that makes the plan or the prompt show something else than what will happen.
+- Your account details or credentials in laststand's output, reports or history.
+
+## What does not
+
+- A wrong, useless or harmful change on the work branch. That is why you review it before you merge,
+  above all changes to CI workflows, build scripts and dependencies.
+- Text in a repository that talks a model into a bad report or a bad edit within these limits.
+- A secret in a file whose name does not give it away.
+- What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
+- A flaw in Claude Code or git: please report it to them, and tell us if laststand makes it reachable.

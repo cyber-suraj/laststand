@@ -8,6 +8,19 @@ settled.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
+The first public release. laststand scans a repository, plans the most valuable jobs that a token or dollar
+budget can buy, and runs them through Claude Code on a branch of their own.
+
+```sh
+pipx install git+https://github.com/d3vn0mi/laststand@v0.1.1
+```
+
+The [README](https://github.com/d3vn0mi/laststand#limits-today) lists the known limits, and the
+[roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md) what comes next. Changes since 0.1.0,
+which was never published:
+
 ### Added
 
 - The plan and the prompt say who pays: your Claude plan, an API account or a cloud account. An API key
@@ -35,7 +48,7 @@ settled.
 - `--mode conserve` is frugal again: it ran every job on the most expensive model.
 - `laststand run` exits non-zero when nothing was delivered or the run was cut short.
 - Commits no longer go through the repository's hooks or commit signing. One rejecting hook used to drop
-  every editing job. Your hooks and CI run when you merge the work branch.
+  every editing job. Run your own checks before you merge the work branch.
 
 - Runs on Windows: every file, pipe and prompt is UTF-8, and a console that cannot show a character prints
   `?` instead of crashing.

@@ -1,0 +1,120 @@
+# How it works
+
+This page explains the model behind the plan, with its numbers. They describe version 0.1.
+
+## What a token is here
+
+A *billable* token is an input token, an output token or a token written to the prompt cache. A token read
+from the cache counts as a tenth. Sessions of Claude Code are mostly cache reads, so counting them in full
+would make every job look several times bigger than it is.
+
+A **token budget** counts these tokens, whatever the model. The strongest model you allow then always wins,
+because it costs the same and is worth more. Use a **dollar budget** or `--models` if you want smaller models
+to be chosen: there, the optimiser weighs price against quality.
+
+## Jobs
+
+The scan reads the repository without a model. Inside git it asks git for the list of files, so ignored
+files never become targets. Each finding turns into a job:
+
+| Kind | Edits | One job per | Worth | Cost: tokens per start | plus, per token of the target |
+|---|---|---|---|---|---|
+| `tests` | yes | source file of 20 lines or more without a test | 60 | 8,000 | 9.5 |
+| `todo` | yes | source file with TODO, FIXME, HACK or XXX | 45 | 6,000 | 4.0 |
+| `bughunt` | yes | busy source file of 50 lines or more | 70 | 6,000 | 4.2 |
+| `refactor` | yes | source file of 300 lines or more | 30 | 6,000 | 7.5 |
+| `docs` | yes | repository | 40 | 10,000 | 2.2 |
+| `ci` | yes | repository without CI | 35 | 6,000 | 0.15 |
+| `security` | no | repository | 65 | 6,000 | 1.1 |
+| `deps` | no | repository with a dependency manifest | 30 | 6,000 | 1.0 |
+| `review` | no | uncommitted changes, or else the last 10 commits | 55 | 8,000 | 2.2 |
+| `arch` | no | repository with 5 source files or more | 35 | 6,000 | 0.7 |
+| `custom` | your choice | `--task` or `--write-task` | 80 | 10,000 | 1.0 |
+
+The costs were fitted to 14 real jobs with Haiku 5.5 on 2026-12-28. They are only the starting point: see
+[Learning](#learning).
+
+There are at most five jobs of a kind at first, fewer for `bughunt` and `refactor`. In burn mode the scan
+goes further down the list until there is enough work for the whole budget.
+
+## What a job is worth
+
+```text
+worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty
+```
+
+- **Signal** comes from the scan, from about 0.6 to 1.6. A file that is long and changes often scores high,
+  as do many TODO markers or a missing README.
+- **Goal** is 1 if your `--goal` does not match the kind, 2 or 3 if one or more of its keywords do. The
+  keywords are English. With `--smart` a model gives each job a score from 0 to 100 instead.
+- **n** is the number of better jobs of the same kind already in the plan: the tenth test file is worth less
+  than the first. Your own jobs are exempt.
+- **Quality** is 1 for Opus, 0.85 for Sonnet and 0.6 for Haiku. **Difficulty** says how much a weaker model
+  hurts, from 0.5 for a README to 2 for a bug hunt.
+
+The result ranks jobs against each other. It is not money, and it is not measured yet: from 0.2 on, it will
+take into account which work passed your tests and which you kept.
+
+## Choosing
+
+Each job has one option per allowed model, with a cost and a worth. Choosing at most one option per job, for
+the highest total worth within the budget, is a multiple-choice knapsack problem. laststand solves it with
+dynamic programming over 2,000 steps of the budget. Costs are rounded up to a step, so the plan never passes
+the budget.
+
+- **Burn mode** keeps 5% of the budget in reserve and allows every option. Jobs that do not fit go on a
+  *standby* list, for the money left over when jobs cost less than planned.
+- **Conserve mode** keeps 20%, has no standby list, and only allows options whose worth per cost is at least
+  that of the median job's best option. A job you asked for always keeps its best option.
+
+## Running
+
+The job with the best worth per cost runs first. Then its real cost is booked, the estimates are corrected,
+and the rest is chosen again for what is left. This can move a job, skip it or change its model. It can never
+add a job that you did not see.
+
+| What happens | What is booked |
+|---|---|
+| The job ends, well or badly | What Claude Code reports |
+| The job runs into `--task-timeout`, or you interrupt it | Its estimate, because the real cost is unknown |
+| An outage, a usage limit, a rejected login | Nothing, and the run stops |
+
+A job may cost four times its estimate, but never more than what is left. The cap is in dollars, since that is
+what Claude Code can enforce. A token budget is converted at the median rate seen for that model.
+
+## Sessions
+
+Every job is a new session of Claude Code, started with `--restricted --strict-mcp-config` and only the file
+tools it needs. No hooks, plugins, skills or MCP servers are loaded. That is safer, and cheaper: on a machine
+with many plugins a normal session start wrote 37,500 tokens to the cache, an isolated one 2,500.
+
+Isolated sessions do not load `CLAUDE.md` either, so editing jobs are told to follow the repository's
+`CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has.
+
+`LASTSTAND_CLAUDE_ARGS` holds extra options for `claude`, for example `--effort low`. They can also weaken the
+isolation, so choose them with care.
+
+## Learning
+
+Each real job adds a line to `~/.laststand/history.jsonl` (`LASTSTAND_HOME` moves it): its kind, its model, the
+estimate, the real tokens and dollars. No names, paths or prompts are kept. The next plan uses it twice:
+
+- **Size.** The median of real tokens over estimated tokens, for jobs of the same kind, or of all kinds if
+  there is none yet. It stays between a quarter and four times the starting point.
+- **Price.** The median dollars per token for each model. Before the first job it comes from list prices of
+  2026-12-27.
+
+Delete the file to start over.
+
+## Files
+
+| Where | What |
+|---|---|
+| `.laststand/report-<timestamp>.md` | The report to read |
+| `.laststand/run-<timestamp>.json` | The same as data. Written after every job, so a killed run leaves it too |
+| `.laststand/out/` | What each job answered |
+| branch `laststand/<timestamp>` | One commit for each editing job |
+| `git stash list` | Changes of failed or interrupted jobs, named `laststand-...` |
+| `~/.laststand/history.jsonl` | Costs, for the next plan |
+
+`.laststand/` is added to `.git/info/exclude`, so it never shows up in `git status`.

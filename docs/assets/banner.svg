@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" font-family="ui-monospace, 'JetBrains Mono', 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono', monospace" role="img" aria-label="laststand: spend your expiring AI tokens well">
+<rect width="1200" height="420" rx="20" fill="#0E1420"/>
+<text x="56" y="115.76" font-size="92" font-weight="800" fill="#F6F1E7" text-anchor="start" textLength="478">laststand</text>
+<text x="58" y="169.12" font-size="26.68" font-weight="400" fill="#A9B4C4" text-anchor="start" >Spend your expiring AI tokens well.</text>
+<rect x="56" y="232.6" width="1088" height="74" rx="12" fill="none" stroke="#F6F1E7" stroke-width="3"/>
+<rect x="65.0" y="241.6" width="200.9" height="56" rx="6" fill="#FFB000"/>
+<text x="165.5" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >bug hunt</text>
+<rect x="271.9" y="241.6" width="295.8" height="56" rx="6" fill="#FFC64A"/>
+<text x="419.8" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >tests</text>
+<rect x="573.7" y="241.6" width="160.3" height="56" rx="6" fill="#FFD67F"/>
+<text x="653.8" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >tests</text>
+<rect x="740.0" y="241.6" width="133.2" height="56" rx="6" fill="#FFB000"/>
+<text x="806.6" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >review</text>
+<rect x="879.2" y="241.6" width="108.4" height="56" rx="6" fill="#FFC64A"/>
+<text x="933.4" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >docs</text>
+<rect x="993.5" y="241.6" width="83.5" height="56" rx="6" fill="#FFD67F"/>
+<text x="1035.3" y="276.6" font-size="20" font-weight="700" fill="#0E1420" text-anchor="middle" >todo</text>
+<text x="1144" y="216.6" font-size="20" font-weight="400" fill="#A9B4C4" text-anchor="end" >budget, resets in 2 h</text>
+<rect x="65.0" y="328.6" width="266.4" height="48" rx="6" fill="none" stroke="#66738A" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="198.2" y="359.6" font-size="20" font-weight="400" fill="#A9B4C4" text-anchor="middle" >refactor</text>
+<rect x="343.4" y="328.6" width="169.3" height="48" rx="6" fill="none" stroke="#66738A" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="428.1" y="359.6" font-size="20" font-weight="400" fill="#A9B4C4" text-anchor="middle" >map</text>
+<text x="530.7248908296942" y="359.6" font-size="20" font-weight="400" fill="#A9B4C4" text-anchor="start" >worth less than what is in</text>
+</svg>

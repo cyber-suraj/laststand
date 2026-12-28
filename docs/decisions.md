@@ -1,0 +1,44 @@
+# Decisions
+
+Choices that are hard to undo, look odd at first, and had a real alternative. A changed decision gets a new
+entry; the old one stays.
+
+## 1. Jobs get no shell (2026-12-28)
+
+A job can read, search and edit files, and nothing else. An agent with a shell would be more useful: it could
+run the tests it writes. But it runs unattended, on repositories that may be hostile, with everything your
+account can do. A list of allowed commands does not help much, because most build tools run code from the
+repository.
+
+So laststand itself will run the repository's test command after each editing job, from 0.2 on, and drop work
+that fails. The model never chooses what is executed. 0.1.0 had `--allow-bash`; it was removed before the
+first public release.
+
+## 2. Every job is an isolated session (2026-12-28)
+
+Jobs start with `--restricted --strict-mcp-config`, without the hooks, plugins, skills and MCP servers of the
+user or the repository. The price is that your own set-up does not help the jobs, and that `CLAUDE.md` is not
+loaded, so editing jobs are pointed to it.
+
+Without isolation, a repository could run its own code through a session hook or an MCP server, and every job
+paid for loading whatever was installed: 37,500 tokens per start on the machine it was measured on, against
+2,500. `--safe-mode` was the alternative. It costs 8,500 and does not confine the file tools.
+
+## 3. The standard library only (2026-12-27)
+
+laststand has no runtime dependencies. A small solver library or a nicer table library would save some lines.
+But people run this tool unattended in their repositories, and every dependency is code they have to trust as
+well. This is also why Python 3.11 is the oldest supported version: it brings a TOML parser.
+
+## 4. Extensions are data and commands, not Python plugins (2026-12-28)
+
+From 0.2 on, a new kind of job is a few lines of TOML: a prompt, and a command that lists the targets. A plugin
+API could do more, but it would freeze the internals of a young tool, and a plugin runs with all rights inside
+the process that holds the budget. A job file can be read in a minute before you trust it, and any language can
+produce the list of targets.
+
+## 5. The run never adds to the plan (2026-12-28)
+
+Planning again after every job could pick up jobs that were left out at first, and use the budget better. It
+used to. But a yes to a list of twenty jobs is not a yes to a twenty-first, which may edit files you wanted left
+alone. So jobs for leftover money are on the list from the start, marked as standby, and nothing else can run.

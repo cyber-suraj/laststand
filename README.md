@@ -1,167 +1,240 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" width="820" alt="laststand: spend your expiring AI tokens well. A budget bar is packed with jobs of different sizes. Two jobs that do not fit stay outside.">
+</p>
+
 # laststand
 
-Emergency token spender. You have a token or dollar budget that is about to
-expire (use it or lose it) or about to run out (make every token count).
-`laststand` works out the most valuable way to spend it and then spends it for
-you, through headless `claude -p`, on your repo or on any job you describe.
+**Spend your expiring AI tokens well.**
 
-Author: **d3vn0mi**
+Your usage limit resets tonight and half of it is still there. laststand scans your repository, works
+out which jobs are worth the most for the tokens you have left, shows you a priced plan, and runs it
+through [Claude Code](https://code.claude.com/docs/en/overview). You come back to a branch with one
+commit per job, and a report.
 
-## What it does
+- **You set the budget**, in tokens or dollars. Every job is capped, and the run stops when the budget
+  is used up or your deadline is near.
+- **You approve a priced plan.** Each job is listed with its model, its expected cost and what it
+  should be worth. A job that is not listed never runs.
+- **It picks the best set, not the first one.** An optimiser chooses which jobs to run, and on which
+  model, so that the budget buys as much as it can. It plans again after every job, with the real spend.
+- **Your branch stays as it is.** Edits are commits on a branch of their own. Jobs have no shell and
+  cannot leave the repository, and nothing is merged or pushed.
 
-1. **Scan (free).** Looks at the repo locally: file sizes, TODO/FIXME markers,
-   source files with no test, git churn, README, CI, dependency manifests. No
-   tokens are used. Inside git it asks git for the file list, so ignored files
-   never become job targets.
-2. **Build candidate jobs.** Write tests, resolve TODOs, bug hunt, simplify,
-   README, CI, security audit, dependency audit, code review, architecture
-   map, plus any free-form job you pass with `--task` / `--write-task`.
-3. **Price each job.** Token estimate = session overhead + multiplier x size
-   of the target. Value = base worth of the job kind x repo signal (churn,
-   size, TODO count) x how well the kind matches your `--goal`. Each job gets
-   one option per allowed model tier: a weaker model is cheaper in dollars but
-   delivers less value on hard jobs.
-4. **Optimize.** A multiple-choice 0/1 knapsack picks at most one model option
-   per job so that total value is maximal and total cost fits the budget.
-5. **Execute and re-plan.** Runs the best value-per-cost job first, reads the
-   real spend from Claude's JSON result, updates the budget and the estimates,
-   and solves the knapsack again for what is left. Stops at the budget, the
-   deadline, or when nothing affordable remains. Only jobs listed in the plan
-   you approved can run; in burn mode that includes a standby list for money
-   left over when jobs cost less than planned.
-6. **Learn.** Every real run is appended to `~/.laststand/history.jsonl`. Later
-   plans correct the token estimate per job kind (one real job already
-   corrects every kind) and use the real $/token per model instead of the
-   built-in priors.
+**Status:** 0.1. It works on one repository at a time and runs one job after the other. Nothing checks
+the work yet, so read it before you merge. The next release brings parallel jobs in their own worktrees,
+and a gate that lets only tested work through: see the [roadmap](ROADMAP.md).
+
+[![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+[![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
+
+[Install](#install) ·
+[Quick start](#quick-start) ·
+[Options](#options) ·
+[How it decides](#how-it-decides) ·
+[Safety](#safety) ·
+[Who pays](#who-pays) ·
+[Limits](#limits-today) ·
+[Neighbours](#neighbours) ·
+[FAQ](#faq) ·
+[Contributing](#contributing)
 
 ## Install
 
-Python 3.11+, no dependencies. The `claude` CLI must be on `PATH` to run jobs
-(planning works without it).
+You need Python 3.11 or later, git, and [Claude Code](https://code.claude.com/docs/en/setup) 2.1.248 or
+later, logged in. laststand has no other dependencies, and runs on Linux, macOS and Windows.
 
-```bash
-pip install -e .          # gives you the `laststand` command
-# or just: python3 laststand.py ...
+```sh
+pipx install git+https://github.com/d3vn0mi/laststand@v0.1.1
+# or
+uv tool install git+https://github.com/d3vn0mi/laststand@v0.1.1
 ```
 
-## Use
+## Quick start
 
-```bash
-laststand scan .                                  # free: list every candidate job
-laststand plan . -b 2M -g "ship v1: tests and bug fixes"
-laststand run  . -b 2M -g "ship v1: tests and bug fixes" --deadline 45m
-laststand run  . -b '$5' --mode conserve -g "security audit before release"
-laststand run  . -b 300k -t "Research rate-limiting strategies for our API and recommend one"
+```sh
+cd your-repository
+laststand scan                                                 # free: what could be done here
+laststand plan -b 2M -g "tests and bug fixes"                  # free: what 2M tokens would buy
+laststand run  -b 2M -g "tests and bug fixes" --deadline 45m   # shows the plan, asks, then spends
 ```
 
-| Flag | Meaning |
-|------|---------|
-| `-b, --budget` | `2M`, `500k` = tokens. `$5`, `5usd` = dollars. |
-| `-g, --goal` | Free text. Jobs whose kind matches it are worth up to 3x more. |
-| `--mode burn` | Default. Budget is expiring: use all of it (5% reserve), and widen the job pool until it can soak the budget up. |
-| `--mode conserve` | Running low: 20% reserve, only the jobs and model tiers with above-median value per cost (plus every job you asked for explicitly), and no standby jobs. |
-| `--models` | Allowed tiers, default `haiku,sonnet,opus`. |
-| `-t, --task` | Extra read-only job; the answer is saved as a report. Repeatable. |
-| `-w, --write-task` | Extra job that may edit the repo. Repeatable. |
-| `--smart` | One cheap model call scores every job 0-100 against the goal and may propose extra jobs. Charged to the budget, capped at 3% of it (at least $0.05) and never more than a quarter of what is left. |
-| `--deadline` | Stop starting jobs after this long (`45m`, `2h`). A job is not started if a typical job could not finish in the time left. |
-| `--task-timeout` | Per-job wall clock limit, default `15m`. |
-| `--executor mock` | Dry run of the whole loop with fake spend. Touches nothing. |
-| `-y, --yes` | Do not ask before spending. |
+This is a real run with a budget of five cents, on a small demo project with a few bugs planted in it
+(shortened):
 
-Exit codes: `0` the run ended as planned and delivered something, `1` nothing was
-delivered or an outage, a limit or a crash stopped it, `2` bad input, `130`
-interrupted.
+```text
+$ laststand run -b '$0.05' -g "tests and bug fixes" --models haiku --deadline 6m
+budget $0.050 | mode burn | reserve 5% | goal: tests and bug fixes
+paid by: your Claude plan
+dollar figures are estimates at API list prices; a Claude plan is not billed per token
 
-Token budgets count *billable* tokens: input + output + cache writes + 10% of
-cache reads. With a token budget every model costs the same, so the best
-allowed model always wins. With a dollar budget the optimizer trades model
-quality against price per job.
+ #  job                                            model    est tok   est $  value     value/$
+ 1  Bug hunt in bookshop/orders.py                 haiku       7.7k   0.002    121     63000.0
+ 2  Write tests for bookshop/orders.py             haiku      11.8k   0.003    115     39050.8
+ 3  Write tests for bookshop/stock.py              haiku      11.4k   0.003     94     32868.9
+    ...
+Spend up to $0.048 now, paid by your Claude plan? [y/N] y
 
-### Isolated sessions
+> [1] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
+  ok (committed): 12.1k tok, $0.002, 12s
+> [2] Write tests for bookshop/orders.py  (haiku, est 18.5k tok, $0.048 left)
+  ok (committed): 21.7k tok, $0.006, 29s
+    ...
+done: 11/11 jobs ok | spent $0.045 of $0.050 (90%) | nothing left that fits the remaining budget
+changes on branch laststand/20261228-020637  (git diff HEAD...laststand/20261228-020637)
+```
 
-Every job is a fresh Claude Code session, and a session start is paid for each
-time. laststand starts each one with `--restricted --strict-mcp-config` and only
-the file tools the job needs: no plugins, hooks, skills or MCP servers, neither
-yours nor the repository's. Measured on 2026-12-28 on a machine with many
-plugins: a normal session start wrote 37.5k tokens to the prompt cache, an
-isolated one 2.5k. It needs Claude Code 2.1.248 or later.
+Four minutes later the branch held eight commits: 95 tests, all passing, fixes for every planted bug, a
+README and a CI workflow. Two more jobs wrote a security audit and a code review.
 
-Isolated sessions do not load `CLAUDE.md`, so editing jobs are told to follow
-the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has.
+| You want to | Run |
+|---|---|
+| Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
+| Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
+| Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
+| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
+| Try everything without spending | `laststand run -b 2M --executor mock -y` |
+
+## Options
+
+| Option | Meaning |
+|---|---|
+| `-b`, `--budget` | `2M` or `500k` are tokens, `'$5'` or `5usd` are dollars. Quote the `$`, or your shell replaces it. |
+| `-g`, `--goal` | What a good outcome looks like, in a few English words. Jobs that match are worth up to 3 times more. |
+| `--mode burn` | The default, for a budget that expires: use all but 5% of it. |
+| `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
+| `-t`, `--task` | One more job that writes a report. Repeatable. |
+| `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
+| `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
+| `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
+| `--deadline` | Start no job that would probably not finish within this time (`45m`, `2h`). |
+| `--task-timeout` | Stop a single job after this long. Default: `15m`. |
+| `--executor mock` | Go through the whole run with invented results. Spends and changes nothing. |
+| `-y`, `--yes` | Do not ask before spending. |
+
+Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
+stopped it, `2` it did not start, `130` you interrupted it.
+
+## How it decides
+
+1. **Scan.** It reads the repository on your machine, without a model: file sizes, how often files
+   change, TODO markers, source files without tests, a missing README or CI, dependency manifests.
+2. **Build jobs.** Write tests, resolve TODOs, hunt bugs, simplify, write the README or a CI workflow,
+   audit security and dependencies, review recent changes, map the architecture, and your own jobs.
+3. **Price them.** The cost of a job comes from the size of what it works on. What it is worth comes from
+   its kind, from what the scan found, and from your goal. A weaker model is cheaper and worth less.
+4. **Optimise.** It solves a knapsack problem: at most one model per job, the highest total worth, a
+   total cost that fits the budget.
+5. **Run and plan again.** The best value for its cost goes first. After each job it corrects its
+   estimates with the real spend, and optimises again for what is left.
+6. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
+
+[How it works](docs/how-it-works.md) has the numbers and formulas, and [Decisions](docs/decisions.md) says
+why it is built this way.
 
 ## Safety
 
-- Repo-editing jobs only run in a git repo with a clean working tree.
-  Otherwise they are dropped, including editing jobs proposed by `--smart`,
-  and only report jobs run.
-- No job gets a shell. An editing job can read, search and edit files, nothing
-  else, so it cannot run your tests either: review its commits before you merge.
-- File tools are confined to the repository, and `.env*`, `*.pem` and `*.key`
-  files are denied even there and left out of the diff a review job gets. The
-  match is by name: a secret in `settings.py` is as readable as the rest of it. The repository's own hooks and MCP servers are
-  never started.
-- Jobs that `--smart` proposes are written by a model: their full prompt is shown
-  in the plan before you approve it, and the model that writes them has no tools.
-- All edits happen on a new branch `laststand/<timestamp>`, one commit per job
-  containing everything that job touched. Your original branch (or detached
-  commit) is checked out again at the end. Nothing is merged or pushed.
-- A failed or timed-out job is never committed: its partial changes are parked
-  in `git stash` (`laststand-parked-<job id>`), so nothing is lost and nothing
-  leaks into the next job.
-- Report jobs have no editing tools, and get their diff embedded in the prompt
-  instead of running git. If a report job changes
-  a file anyway, the change is parked in `git stash` and the job is failed.
-- If a job switches branches, nothing it did is committed: its changes are
-  parked and the job is failed. If your own branch moved during the run, the
-  report says so and names the commit it was at.
-- Commits skip your git hooks and commit signing: a hook could reject an unattended
-  run, or be a file a job has just edited. Your hooks and CI run when you merge.
-- If git refuses to commit, the job is failed, its changes are parked, and the
-  remaining editing jobs are dropped.
-- Ctrl-C, `kill`, a closed terminal or a crash: the running job is charged its
-  estimate, its partial changes are parked in a named stash, your branch is
-  restored and the report is still written.
-- One run per repository at a time: a second one is refused.
-- A directory that git ignores (a project inside a dotfiles repo, say) cannot
-  be protected by a commit or stash, so it is treated like a non-git
-  directory: report jobs only.
-- Prompts are sent to `claude` on stdin, so job text can never be parsed as a
-  CLI flag.
-- An API outage, a usage limit or a rejected login stops the run at once. Nothing
-  is booked for jobs that never ran, and the rest is listed as not done.
-- Every job gets a hard `--max-budget-usd` cap of 4x its estimate, never more
-  than what is left. A job whose spend cannot be measured (timeout, crash) is
-  charged its full estimate.
-- Outputs, the run log and the report live in `.laststand/`, which is added to
-  `.git/info/exclude`.
+Jobs run unattended, so what they can reach is limited:
 
-- The plan and the prompt name who pays. With `ANTHROPIC_API_KEY` set, jobs bill that
-  API account and an expiring plan stays untouched, so check that line.
+- **No shell.** A job can read and search files, and an editing job can change them. It cannot run
+  commands, so it cannot run your tests either.
+- **Nothing outside the repository.** Reads and writes elsewhere are refused, and so are changes to
+  `.git` and `.claude`.
+- **No secret files.** `.env*`, `*.pem` and `*.key` are never read, nor included in the diff that a review
+  job gets. This goes by name: a password in `settings.py` is as readable as the rest of that file.
+- **Nothing of the repository's own runs.** Its Claude Code hooks, plugins and MCP servers are not
+  started, and neither are its git hooks.
 
-Extra flags for the `claude` CLI can be passed through the
-`LASTSTAND_CLAUDE_ARGS` environment variable.
+Your work is protected by git:
 
-## Tests
+- **Editing jobs need a clean git repository.** Otherwise only jobs that write reports run.
+- **All edits are commits on `laststand/<timestamp>`.** Your branch is checked out again at the end. The
+  commits skip your git hooks and commit signing, so run your own checks before you merge.
+- **Failed work is set aside, not lost.** What a failed or interrupted job changed goes to a named
+  `git stash`. Closing the terminal or pressing Ctrl-C ends a run just as cleanly.
+- **One run at a time per repository.** A second one is refused.
 
-```bash
-python3 -m pytest -q tests
-```
+And so is your budget:
 
-## Limits of this MVP
+- **Each job is capped** at four times its estimate, and at what is left.
+- **An outage, a usage limit or a rejected login stops the run.** Nothing is booked for jobs that never ran.
+- **What a model proposes, you read first.** Jobs that `--smart` adds are shown with their full prompt.
 
-- Jobs run one at a time, so a tight deadline limits how much can be spent.
-  Parallel workers on separate git worktrees are the obvious next step.
-- With a *token* budget the per-job cap is still a dollar cap, converted with
-  the observed $/token rate. Until a model has one real run in the history,
-  the first job on it can overshoot if the built-in rate is too high.
-- A timed-out job's real spend is unknown, so the budget may be slightly off
-  after one.
-- Job values are heuristics. `--smart` improves goal fit; real outcome
-  feedback (did the tests pass, was the commit kept) is not fed back yet.
-- The model price table holds priors only (derived from the list prices of
-  Haiku 5.5, Sonnet 5.6 and Opus 5.6 on 2026-12-27). They are replaced by
-  observed rates after the first real run per model.
-- Model tiers are the `claude --model` aliases `haiku`, `sonnet`, `opus`.
-- An editing job can still create or change files that git ignores; those are
-  outside what a commit or stash can protect.
+What it does not do: it cannot tell you that a change is right. Read the diff before you merge it, above
+all changes to CI workflows, which run with your repository's rights once you push them. And files that git
+ignores are not protected by a commit or a stash.
+
+[SECURITY.md](SECURITY.md) lists what counts as a vulnerability, and how to report one.
+
+## Who pays
+
+The plan and the question name who pays, because it may not be what you expect: with
+`ANTHROPIC_API_KEY` set, Claude Code bills that API account, and the plan that is about to expire stays
+untouched. `unset ANTHROPIC_API_KEY` to use your plan.
+
+**Turn off paid usage beyond your plan first**, if you have it on. laststand 0.1 does not see how much of
+your plan's limit is left. With paid extra usage enabled, Claude Code goes on at your expense once the limit
+is reached; without it, the run stops there.
+
+Dollar figures are estimates that Claude Code makes from API list prices. A plan is not billed per token.
+Token budgets count input, output and cache writes in full, and cache reads at 10%.
+
+## Limits today
+
+- Jobs run one after the other, so a short deadline leaves budget unused.
+- The run works in your checkout: leave the repository alone until it is done.
+- A token budget is enforced through a dollar cap for each job, converted at the rate seen so far. The very
+  first job on a model can miss it.
+- It does not see your plan's limit, nor when paid extra usage begins. See [Who pays](#who-pays).
+- Nothing runs your tests on the result.
+- What a job is worth is a rough score to rank jobs, not a measurement.
+- The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
+  [Accessibility](docs/accessibility.md).
+
+Each of these has a place on the [roadmap](ROADMAP.md).
+
+## Neighbours
+
+- **[sleepytoken](https://github.com/erkamyaman/sleepytoken)** reads your notes and past sessions, picks
+  ideas you never got to, and has your agents build them overnight. laststand starts from the other end:
+  one repository, a budget you set, and a priced plan you approve before anything is spent.
+- **[ccusage](https://github.com/ccusage/ccusage)** shows what you have used. It helps you decide what
+  budget to give.
+- **[claude-squad](https://github.com/smtg-ai/claude-squad)** lets you steer several agents side by side,
+  yourself.
+- **[sleepless-agent](https://github.com/context-machine-lab/sleepless-agent)** takes tasks from Slack,
+  around the clock.
+
+## FAQ
+
+**May I use my plan for this?** laststand starts the `claude` command you installed, with your own login,
+and never sees your credentials. Signed in with a plan, `claude -p`
+[draws from that plan's limits](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-ultra-and-team-plans).
+Anthropic [says](https://code.claude.com/docs/en/legal-and-compliance) that those limits assume ordinary,
+individual use, and it can change its rules. Read them, and use laststand for your own work. (Both pages
+read on 2026-12-28.)
+
+**What leaves my machine?** Jobs are Claude Code sessions, so what they read goes where Claude Code sends
+it. laststand makes no network calls of its own and collects nothing.
+
+**How do I undo a run?** Delete its branch: `git branch -D laststand/<timestamp>`. Reports are in
+`.laststand/` in the repository, which git ignores.
+
+**Does it work with other agents?** Not yet. Only one function knows how to start Claude Code, so an adapter
+is a welcome contribution: please open an issue first.
+
+**Is there a laststand coin?** No, and there never will be. Tokens here are what language models read and
+write.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome, and so are new kinds of jobs. [CONTRIBUTING.md](CONTRIBUTING.md)
+shows how to set up a clone and how to test a change without spending a token. Questions fit in
+[Discussions](https://github.com/d3vn0mi/laststand/discussions). Everyone who takes part follows the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Author
+
+laststand is written by **[d3vn0mi](https://github.com/d3vn0mi)** and released under the [MIT licence](LICENSE).
+
+It is an independent project: Anthropic did not make it, and does not endorse or support it.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""laststand - emergency token spender.
+"""laststand: spend your expiring AI tokens well.
 
 You have a token (or dollar) budget that is about to expire or run out.
 laststand scans a repo for free, builds candidate jobs, estimates what each one
@@ -34,7 +34,7 @@ except ImportError:  # Windows
     import msvcrt
 
 WINDOWS = os.name == "nt"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 STATE_DIR = ".laststand"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
 MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
@@ -1118,27 +1118,31 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="laststand", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sp = sub.add_parser("scan", help="free repo scan: show every candidate job")
-    sp.add_argument("repo", nargs="?", default=".")
-    for name, text in (("plan", "show the optimal spend plan (spends nothing unless --smart)"),
-                       ("run", "plan, then execute it with claude -p")):
-        p = sub.add_parser(name, help=text)
-        p.add_argument("repo", nargs="?", default=".")
+    where = dict(nargs="?", default=".", help="the repository (default: the current folder)")
+    sp = sub.add_parser("scan", help="list every job that could be done here (free)")
+    sp.add_argument("repo", **where)
+    for name, text in (("plan", "show what a budget would buy (free, unless --smart)"),
+                       ("run", "show the plan, ask, then run it with Claude Code")):
+        p = sub.add_parser(name, help=text, description=text)
+        p.add_argument("repo", **where)
         p.add_argument("-b", "--budget", required=True, help="tokens (2M, 500k) or dollars ($5, 5usd)")
-        p.add_argument("-g", "--goal", default="", help="what a good outcome looks like, free text")
+        p.add_argument("-g", "--goal", default="", help="what a good outcome looks like, in a few English words")
         p.add_argument("--mode", choices=list(RESERVE), default="burn",
-                       help="burn: budget expires, use it all. conserve: running low, "
-                            "only the top half of jobs by value per cost")
-        p.add_argument("--models", default="haiku,sonnet,opus", help="allowed model tiers")
-        p.add_argument("-t", "--task", action="append", default=[], help="extra read-only job (repeatable)")
+                       help="burn (default): the budget expires, use it. conserve: it runs low, "
+                            "buy only what is good value")
+        p.add_argument("--models", default="haiku,sonnet,opus", help="models it may choose from (default: all three)")
+        p.add_argument("-t", "--task", action="append", default=[],
+                       help="one more job that writes a report (repeatable)")
         p.add_argument("-w", "--write-task", action="append", default=[],
-                       help="extra job that may edit the repo (repeatable)")
-        p.add_argument("--smart", action="store_true", help="let a cheap model score jobs against the goal")
-        p.add_argument("--smart-model", default="haiku")
+                       help="one more job that may edit the repository (repeatable)")
+        p.add_argument("--smart", action="store_true",
+                       help="spend a little on a model that scores the jobs against your goal and may propose more")
+        p.add_argument("--smart-model", default="haiku", help="the model for --smart (default: haiku)")
         if name == "run":
-            p.add_argument("--deadline", help="stop starting jobs after this long (45m, 2h)")
-            p.add_argument("--task-timeout", default="15m")
-            p.add_argument("--executor", choices=["claude", "mock"], default="claude")
+            p.add_argument("--deadline", help="start no job that would not finish within this time (45m, 2h)")
+            p.add_argument("--task-timeout", default="15m", help="stop a single job after this long (default: 15m)")
+            p.add_argument("--executor", choices=["claude", "mock"], default="claude",
+                           help="mock: go through the whole run without spending or changing anything")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
     args = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
