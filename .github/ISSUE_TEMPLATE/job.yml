@@ -1,0 +1,37 @@
+name: Job request
+description: A kind of job laststand should offer, such as "fix lint findings" or "translate the docs".
+title: "job: "
+labels: ["job"]
+body:
+  - type: textarea
+    id: prompt
+    attributes:
+      label: What should the job do
+      description: Write it as the instruction you would give, for one target. For example "Fix every lint finding in this file without changing its behaviour."
+    validations:
+      required: true
+
+  - type: textarea
+    id: targets
+    attributes:
+      label: How to find the targets
+      description: Which files or things the job runs on, and how to list them without a model. A command is ideal.
+      placeholder: "ruff check -q --output-format concise . | cut -d: -f1 | sort -u"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: edits
+    attributes:
+      label: Does it change files
+      options:
+        - "Yes, it edits the repository"
+        - "No, it writes a report"
+    validations:
+      required: true
+
+  - type: textarea
+    id: done
+    attributes:
+      label: How to tell that it worked
+      description: A command that fails before and passes after, if there is one.

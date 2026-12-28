@@ -1,0 +1,57 @@
+name: Bug report
+description: Something laststand does wrong, or a result that cost you money or work.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report a bug.
+
+        - **A security problem?** Do not open an issue. Report it privately, as [SECURITY.md](https://github.com/d3vn0mi/laststand/blob/main/SECURITY.md) describes.
+        - **No private data.** Leave out code, paths, prompts and reports of private repositories, and your account details.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. Say so if you lost tokens, money or work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Command and output
+      description: The command you ran and what it printed. If you can show it with `--executor mock`, no tokens are needed to reproduce it.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: What `laststand --version`, `claude --version`, `python3 --version` and `git --version` print.
+      placeholder: "laststand 0.1.1, Claude Code 2.1.358, Python 3.13, git 2.47"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Windows with WSL
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: For example the size of the repository, linked worktrees, submodules, or how you pay for Claude.

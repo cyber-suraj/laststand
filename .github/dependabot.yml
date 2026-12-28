@@ -1,0 +1,12 @@
+# Weekly update pull requests for the actions the workflows use.
+# Each update waits 14 days after its release before it is proposed.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    commit-message:
+      prefix: ci

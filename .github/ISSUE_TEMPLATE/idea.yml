@@ -1,0 +1,31 @@
+name: Idea
+description: Something laststand should do, or do better.
+title: "idea: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please look at the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md) first: it lists what comes next and what is not planned, and why. An open-ended idea fits better in [Discussions](https://github.com/d3vn0mi/laststand/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what gets in the way today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: Sketch the command you would type and what it should print.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today
+      description: Workarounds, other tools, and why they fall short.
