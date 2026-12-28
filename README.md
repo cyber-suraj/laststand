@@ -25,6 +25,7 @@ the work yet, so read it before you merge. The next release brings parallel jobs
 only tested work through: see the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
+[![Version on PyPI](https://img.shields.io/pypi/v/laststand.svg)](https://pypi.org/project/laststand/)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/d3vn0mi/laststand/blob/main/LICENSE)
 [![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](https://github.com/d3vn0mi/laststand/blob/main/pyproject.toml)
 
@@ -45,9 +46,9 @@ You need Python 3.11 or later, git, and [Claude Code](https://code.claude.com/do
 later, logged in. laststand has no other dependencies, and runs on Linux, macOS and Windows.
 
 ```sh
-pipx install git+https://github.com/d3vn0mi/laststand@v0.1.1
+pipx install laststand
 # or
-uv tool install git+https://github.com/d3vn0mi/laststand@v0.1.1
+uv tool install laststand
 ```
 
 ## Quick start

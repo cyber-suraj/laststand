@@ -20,8 +20,7 @@ def test_release_notes_exist_for_this_version_only(tag, ok):
     assert "## [" not in p.stdout  # one version's notes, not the whole file
 
 
-def test_install_commands_and_citation_name_this_version():
-    assert set(re.findall(r"laststand@v([\d.]+)", README)) == {laststand.VERSION}
+def test_citation_names_this_version():
     assert f"\nversion: {laststand.VERSION}\n" in (ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 

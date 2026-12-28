@@ -67,9 +67,9 @@ The maintainer reviews and merges every change. Pull requests are squash-merged,
 ## Releases
 
 For the maintainer: set `VERSION` in `laststand.py`, move the *Unreleased* notes in `CHANGELOG.md` under the
-new version and date, update `CITATION.cff` and the install commands in the README, and push a tag such as
-`v0.2.0`. The release workflow runs the full CI, checks that the tag, the code and the changelog agree, and
-publishes the GitHub release, and the package on PyPI.
+new version and date, update `CITATION.cff`, and push a tag such as `v0.2.0`. The release workflow runs the full
+CI, checks that the tag, the code and the changelog agree, and publishes the package on PyPI, then the GitHub
+release.
 
 ## Licence
 

@@ -16,7 +16,6 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 5. **A budget you can see.** `laststand` alone shows who pays, how much of the limit is used, when it
    resets, and the command to run. Burn mode names the limit it will use up.
 6. **Output for everyone.** One full line per job, totals first, `--json`, and a command to run at the end.
-7. **On PyPI**: `pipx install laststand`.
 
 ## Noted for later
 

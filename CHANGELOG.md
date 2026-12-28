@@ -8,6 +8,19 @@ settled.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-28
+
+laststand is on [PyPI](https://pypi.org/project/laststand/):
+
+```sh
+pipx install laststand
+# or
+uv tool install laststand
+```
+
+Nothing else has changed since 0.1.1. If you installed that from GitHub, add `--force` to the command, or you
+keep it.
+
 ## [0.1.1] - 2026-12-28
 
 The first public release. laststand scans a repository, plans the most valuable jobs that a token or dollar
