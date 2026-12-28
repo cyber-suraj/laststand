@@ -37,6 +37,7 @@ def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
     monkeypatch.setenv("LASTSTAND_HOME", str(tmp_path / "home"))  # for tests that start it as a program
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-gitconfig"))  # not the developer's own settings
     for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"),
                  ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")):
         monkeypatch.setenv(k, v)

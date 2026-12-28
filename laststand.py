@@ -353,7 +353,7 @@ def git(root, *args: str, check: bool = False, **env) -> str:
     p = _git(root, *args, **env)
     if p is None or p.returncode:
         if check:
-            name = next(a for a in args if not a.startswith("-"))
+            name = next(a for a in args if not a.startswith("-") and "=" not in a)
             raise RuntimeError(f"git {name} failed: {' '.join(p.stderr.split())[:300] if p else 'git not found'}")
         return ""
     return p.stdout.strip()
