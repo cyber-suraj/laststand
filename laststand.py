@@ -287,6 +287,7 @@ class Kind:
     items: list = field(default_factory=list)  # one for each of these lines
     each: str = ""  # one for each line that this command prints
     folder: str = ""  # where that settings file is, as git names it: what these name is looked for in there
+    origin: str = ""  # that file, if it is about this folder alone: then each pattern should match something
 
 
 BUILT_IN = tomllib.loads(CATALOG)
@@ -994,6 +995,8 @@ def find_targets(s: RepoScan, limit: float = math.inf, locked: bool = False) -> 
         lines, folder, left_out = lists[name], k.folder, []
         if k.source == "files":
             lines, folder = matched(root, [Pattern(text, folder, "") for text in k.files], listed), ""
+            if k.origin and k.files and not lines:
+                say(f"note: no file here matches the files of [job.{name}] ({k.origin})")
         s.targets[name] = {}
         for line in lines:
             first = line.split("\t")[0]
@@ -3361,6 +3364,7 @@ SETTINGS = {
 ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace what another one does
 # All others decide what you spend, and that is not for a repository to say. So does the price of a model.
 FOR_REPOSITORIES = ("max-commits", "only", "skip", "exclude", "code")
+ON_REQUEST = ("goal", "test")  # a repository can only ask for these, as it can for jobs of its own
 TYPED_ONLY = ("yes", "again", "why", "executor", "task", "write-task")
 JOB = {
     "prompt": ("a text", a_prompt),
@@ -3413,7 +3417,7 @@ def read_file(path: Path, name: str, own: bool) -> dict:
                 raise ValueError(f"{table} has to stand below a line with [settings]")
             if table not in TABLES:
                 raise ValueError(f"[{short(table)}]: {closest(table, TABLES)}")
-            if table != "settings" and not own:
+            if table not in ("settings", "job") and not own:
                 raise ValueError(not_here(form))
             if not isinstance(content, dict) or table != "settings" and not all(
                     isinstance(entry, dict) for entry in content.values()):
@@ -3445,7 +3449,7 @@ def read_settings(label: str, table: dict, own: bool = True) -> dict:
             raise RuntimeError(f"{label}{name} can only be typed")
         if name not in SETTINGS:
             raise RuntimeError(f"{label}{short(name)}: there is no such setting. {closest(name, SETTINGS)}")
-        if not own and name not in FOR_REPOSITORIES:
+        if not own and name not in FOR_REPOSITORIES + ON_REQUEST:
             raise RuntimeError(label + not_here(name))
         found[name] = read_value(label, name, value, SETTINGS)
     return found
@@ -3511,34 +3515,86 @@ def make_kind(label: str, name: str, *tables: dict) -> Kind:
     return Kind(**{key.replace("-", "_"): value for key, value in found.items()})
 
 
+def request(file: str, asked: dict, tables: dict, own: dict) -> str:
+    """What a repository asks for, for the user to read. All of it: nobody can agree to what they do not see. What gets
+    started comes last, right above the question."""
+    parts, commands = [f"{file} asks for what only you can decide. It counts once you agree to it."], []
+    if "goal" in asked:
+        parts.append(f"goal\n{quoted(asked['goal'])}")
+    if asked.get("test"):
+        commands.append(f"test\n{quoted(asked['test'])}")
+    elif "test" in asked:
+        parts.append("test = false: nothing would check what the jobs change")
+    for name, table in tables.items():
+        k = KINDS[name]
+        what = ("changes to a kind of job that is built in" if name in BUILT_IN["job"] else
+                f"jobs that {'edit files' if k.write else 'only read'}{', in place of your own' * (name in own)}")
+        said = "\n".join(f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in table.items()
+                         if key not in ("prompt", "each", "write"))
+        parts.append("\n".join([f"[job.{name}]: {what}", *([quoted(said)] if said else []),
+                                *(["the prompt:", quoted(k.prompt)] if "prompt" in table else [])]))
+        if "each" in table:
+            commands.append(f"each in [job.{name}]\n{quoted(k.each)}")
+    if commands:
+        parts.append("Commands. They run with your rights, in a copy of the repository. They can start files of it, "
+                     "and those can change without a new question.")
+    return "\n\n".join(parts + commands)
+
+
+def agreed_to(mark: str, root: Path, question: str, ask) -> bool:
+    """Whether the user has said yes to exactly this in this repository, now or before."""
+    marks = state_dir(root) / "agreed"
+    if marks.is_file() and mark in marks.read_text(encoding="utf-8", errors="replace").split():
+        return True
+    if not (ask and ask(question)):
+        return False
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marks.parent.mkdir(parents=True, exist_ok=True)
+    with marks.open("a", encoding="utf-8") as fh:
+        fh.write(f"{mark}\n")
+    return True
+
+
 def less(option: str, had, wanted):
     """What a repository gets of what it wants: never more commits, nor other kinds of jobs, than there would be without
     it. Somebody else pays for them."""
     if option == "max-commits":
         return min(had, wanted)
-    if option != "only" or not (had and wanted):
+    if option != "only":
+        return wanted
+    if not (had and wanted):
         return wanted or had
     both = [name for name in had if name in wanted or kind_of(name) in wanted]
     return both + [name for name in wanted if name not in had and kind_of(name) in had] or ["-"]  # a kind cannot be "-"
 
 
-def settings(typed: dict, root: Path) -> argparse.Namespace:
+def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
     """All that decides about this call. What is typed counts most, then the user's own table for the mode, then what
-    the repository says, then the user's other settings, and last what is built in. But a repository can only ask for
-    less than there would be without it."""
+    the repository says, then the user's other settings, and last what is built in. By itself, a repository can only
+    ask for less than there would be without it. For the rest, `ask` shows the user a text, and says whether they
+    agree. None: there is nobody to ask."""
     start_over()
     built_in, nothing = BUILT_IN["settings"], dict.fromkeys(TABLES, {})
-    own, theirs, folder, their_file = nothing, nothing, root, ""
+    own, theirs, folder, their_file, above = nothing, nothing, root, "", ""
     if not typed.get("no_config"):
         own = nothing | read_file(HOME / "config.toml", own_file(), own=True)
         folder = next((f for f in folders_above(root) if os.path.lexists(f / "laststand.toml")), root)
         their_file = os.path.relpath(folder / "laststand.toml", root)
         theirs = nothing | read_file(folder / "laststand.toml", their_file, own=False)
+        above = git(folder, "rev-parse", "--show-prefix") if any(theirs.values()) else ""
     for model, table in own["model"].items():
         MODELS[model] = read_model(f"{own_file()}: [model.{short(model)}]", model, table)
+    changes = {}
     for name, table in own["job"].items():
         label = f"{own_file()}: [job.{short(name)}]"
-        KINDS[name] = make_kind(label, name, read_job(label, name, table))
+        changes[name] = read_job(label, name, table)
+        KINDS[name] = make_kind(label, name, changes[name])
+    without = dict(KINDS)
+    for name, table in theirs["job"].items():
+        label = f"{their_file}: [job.{short(name)}]"
+        table = read_job(label, name, table, above) | {"origin": their_file if folder == root else ""}
+        # Both can change what is built in. All others are taken as a whole: a prompt goes with its command.
+        KINDS[name] = make_kind(label, name, changes.get(name, {}) if name in BUILT_IN["job"] else {}, table)
     for mode, table in own["mode"].items():
         label = f"{own_file()}: [mode.{short(mode)}]"
         if not re.fullmatch(r"[\w-]{1,40}", mode):
@@ -3553,6 +3609,22 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     said = read_settings("--", {option: value for option, value in options.items() if option in SETTINGS})
     mode = said.get("mode") or mine.get("mode") or built_in["mode"]
     their = read_settings(f"{their_file}: ", theirs["settings"], own=False)
+    asked = {option: their[option] for option in ON_REQUEST if option in their}
+    waits = [*asked, *(f"[job.{name}]" for name in theirs["job"])]
+    # What such a file says about other files begins at its folder. So that belongs to what the user agrees to.
+    mark = hashlib.sha256(json.dumps([above, asked, theirs["job"]], sort_keys=True).encode()).hexdigest()
+    if waits and agreed_to(mark, root, request(their_file, asked, theirs["job"], own["job"]),
+                           None if typed.get("yes") else ask):
+        waits = []
+        if asked.get("test") and folder != root:
+            their["test"] = f"cd {os.path.relpath(folder, root)} && {their['test']}"
+    if waits and typed.get("yes"):
+        raise RuntimeError(f"{their_file} asks for {', '.join(waits)}, and nobody has agreed to that. Do so once, "
+                           "without --yes, or go without any settings file: --no-config")
+    if waits:
+        KINDS.clear()
+        KINDS.update(without)
+        their = {option: value for option, value in their.items() if option not in asked}
     found: dict = dict.fromkeys(SETTINGS)
     counts: dict = {}  # setting -> where that stands which counts
     for table, place in ((read_settings("", built_in), ""), (read_settings("", MODES[mode]), ""), (mine, "mine"),
@@ -3571,8 +3643,8 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     found["exclude"] = []
     for table, at, source in ((said, root, "--exclude"), (own_modes.get(mode, {}), None, ""), (mine, None, ""),
                               (their, folder, f"exclude in {their_file}" if folder == root else "")):
-        above = git(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
-        found["exclude"] += [Pattern(text, above, source) for text in table.get("exclude", ())]
+        start = git(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
+        found["exclude"] += [Pattern(text, start, source) for text in table.get("exclude", ())]
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
         counts.update(only=[], skip=[])
@@ -3582,14 +3654,17 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     MODES[mode] = {option: found[option] for option in ("reserve", "jobs", "thrifty")}
     CODE_EXT.update(found["code"])
     models = [*found["models"], *([found["smart-model"]] if found["smart"] else [])]
-    listed = ((their_file, [option for option in theirs["settings"] if "theirs" in counts.get(option, ())]),
+    listed = ((their_file, [*(option for option in theirs["settings"] if "theirs" in counts.get(option, ())),
+                            *(f"[job.{name}]" for name in theirs["job"] if not waits)]),
               (own_file(), [*(option for option in own["settings"] if "mine" in counts.get(option, ())),
                             *([f"[mode.{mode}]"] if any("mode" in places for places in counts.values()) else []),
                             *(f"[model.{model}]" for model in dict.fromkeys(models) if model in own["model"]),
-                            *(f"[job.{name}]" for name in own["job"])]))
+                            *(f"[job.{name}]" for name in own["job"]
+                              if waits or name not in theirs["job"] or name in BUILT_IN["job"])]))
     files = ", ".join(f"{file} ({', '.join(what)})" for file, what in listed if what)
     rest = dict(task=[], write_task=[], yes=False, again=False, why=False, executor="claude")
-    return argparse.Namespace(files=files, **rest | typed | {option.replace("-", "_"): value or []
+    waits = f"{', '.join(waits)} of {their_file}" if waits else ""
+    return argparse.Namespace(files=files, waits=waits, **rest | typed | {option.replace("-", "_"): value or []
                                                              if option in ADD_UP else value
                                                              for option, value in found.items()})
 
@@ -3654,6 +3729,19 @@ def command_line() -> argparse.ArgumentParser:
     return ap
 
 
+def confirm(question: str) -> bool:
+    """Only a clear yes is one."""
+    try:
+        return input(question).strip().lower() in ("y", "yes")
+    except EOFError:  # Ctrl-D
+        return False
+
+
+def agree(text: str) -> bool:
+    say(f"{text}\n")
+    return confirm("Do you agree to all of this? [y/N] ")
+
+
 def main(argv=None) -> int:
     typed = vars(command_line().parse_args(argv))
     for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
@@ -3671,7 +3759,7 @@ def main(argv=None) -> int:
         return 2
     try:
         with stoppable():
-            args = settings(typed, root)
+            args = settings(typed, root, agree if sys.stdin.isatty() and sys.stdout.isatty() else None)
             if args.cmd != "scan" and not args.budget:
                 raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
                                    f"budget in {own_file()}")
@@ -3699,6 +3787,8 @@ def command(args, root: Path) -> int:
     if len(theirs) > 2000:
         theirs = f"{theirs[:2000]}\n... and {len(theirs) - 2000:,} more characters"
     by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
+    if args.waits:
+        print(f"note: without {args.waits}: nobody has agreed to that. laststand asks in a terminal")
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
     for pattern in s.unused[:5]:
@@ -3772,6 +3862,7 @@ def command(args, root: Path) -> int:
             print(f"  {line}")
     if not tasks:
         print(("nothing new to do here" if past.skipped else
+               f"nothing to do here without {args.waits}" if args.waits else
                "only, skip and exclude leave nothing to do here" if s.only or s.skip or s.off else
                "nothing to do here: no source files found") + ". Add jobs with --task.")
         return 1
@@ -3840,12 +3931,7 @@ def command(args, root: Path) -> int:
         if edits and not mock:
             about = (f", and run `{one_line(s.test)}` on what the jobs write" if s.test
                      else ", without running any tests" if told else "")
-        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{about}? [y/N] "
-        try:
-            answer = input(question)
-        except EOFError:  # Ctrl-D
-            answer = ""
-        if answer.strip().lower() not in ("y", "yes"):
+        if not confirm(f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{about}? [y/N] "):
             return 1
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,

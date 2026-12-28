@@ -1,8 +1,10 @@
 """Kinds of jobs that a settings file describes: what they are about, what they say, and what becomes of them."""
+import contextlib
 import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -12,7 +14,7 @@ import laststand
 import pytest
 from conftest import clean, only_checkout, picture, records, report, sh, until, write
 from laststand import Result, build_tasks, scan
-from test_settings import ours
+from test_settings import ours, theirs
 
 BODY = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(8))
 
@@ -354,13 +356,15 @@ def test_two_at_a_time_never_work_on_the_same_file(shop, monkeypatch):
     """One that is not about a file could change any."""
     ours('[job.a]\nfiles = ["*.py"]\nprompt = "{path}"\nwrite = true\n'
          '[job.b]\nitems = ["stock.py\\tb", "web/cart.js\\tb", "Whatever\\tb"]\nprompt = "{1}"\nwrite = true\n')
-    at_work, together = [], set()
+    at_work, together, three = [], set(), threading.Event()
 
     def session(prompt, cwd, *_, **__):
         name = prompt.split("\n")[0]
         at_work.append(name)
-        time.sleep(0.2)
         together.add(tuple(sorted(at_work)))
+        if len(at_work) == 3:
+            three.set()
+        assert name == "Whatever" or three.wait(20)  # until then, nobody makes room for the others
         at_work.remove(name)
         return Result(True, tokens=10_000, usd=0.01, text="done")
     monkeypatch.setattr(laststand, "run_claude", session)
@@ -646,3 +650,240 @@ def test_before_the_first_commit(tmp_path, capsys):
     ours('[job.list]\nitems = ["a.py", "b"]\nprompt = "{1}"\n[job.look]\nfiles = ["*.py"]\nprompt = "{path}"\n')
     code, out = said(capsys, "scan", tmp_path / "new")
     assert code == 0 and " list: a.py\n" in out and " list: b\n" in out and " look: a.py\n" in out
+
+
+# ----------------------------------------------------------------- what a repository asks for
+
+ASKS = """[settings]
+goal = "everything typed"
+test = "make check"
+skip = ["docs"]
+[job.lint]
+each = "cat todo.txt | sort"
+title = "Fix {1}"
+prompt = "Fix `{1}`.\\nChange nothing else."
+write = true
+[job.tests]
+value = 90
+"""
+
+
+@pytest.fixture
+def asked(shop):
+    """The settings for a call, and the questions that the user was asked, one text for each."""
+    questions = []
+
+    def settings(answer=None, *, root=shop, cmd="scan", **typed):
+        questions.clear()
+        ask = None if answer is None else lambda text: questions.append(text) or answer
+        return laststand.settings({"cmd": cmd, **typed}, Path(root), ask), questions
+    return settings
+
+
+def test_a_repository_gets_its_own_jobs_once_you_agree(shop, asked):
+    theirs(shop, ASKS)
+    args, _ = asked(False)
+    assert (args.goal, args.test, args.skip) == ("", None, ["docs"])
+    assert "lint" not in laststand.KINDS and laststand.KINDS["tests"].value == 60
+    assert args.waits == "goal, test, [job.lint], [job.tests] of laststand.toml"
+    assert args.files == "laststand.toml (skip)"
+    args, [question] = asked(True)
+    assert (args.goal, args.test, args.skip) == ("everything typed", "make check", ["docs"])
+    assert laststand.KINDS["lint"].each == "cat todo.txt | sort" and laststand.KINDS["tests"].value == 90
+    assert args.waits == "" and args.files == "laststand.toml (goal, test, skip, [job.lint], [job.tests])"
+
+
+def test_the_question_shows_all_of_it(shop, asked):
+    theirs(shop, ASKS)
+    _, [question] = asked(False)
+    assert question == """laststand.toml asks for what only you can decide. It counts once you agree to it.
+
+goal
+  | everything typed
+
+[job.lint]: jobs that edit files
+  | title = "Fix {1}"
+the prompt:
+  | Fix `{1}`.
+  | Change nothing else.
+
+[job.tests]: changes to a kind of job that is built in
+  | value = 90
+
+Commands. They run with your rights, in a copy of the repository. They can start files of it, and those can change \
+without a new question.
+
+test
+  | make check
+
+each in [job.lint]
+  | cat todo.txt | sort"""
+
+
+def test_nobody_is_asked_twice_about_the_same(shop, asked):
+    theirs(shop, ASKS)
+    assert asked(False)[1] and asked(False)[1] and asked(True)[1]  # a no is no decision for ever
+    assert not asked(False)[1] and not asked()[0].waits and not asked(yes=True)[0].waits
+    same = ASKS.replace("[job.lint]", "# a comment\n[job.lint]").replace('["docs"]', '["docs", "ci"]')
+    theirs(shop, same)
+    assert not asked(False)[1] and asked()[0].skip == ["docs", "ci"]
+    for change in (("cat todo.txt", "cat  todo.txt"), ("make check", "make checks"), ("nothing else.", "nothing else!"),
+                   ("write = true", "write = false"), ("value = 90", "value = 91"), ("typed", "Typed"),
+                   ("[job.lint]", "[job.lints]")):
+        theirs(shop, ASKS.replace(*change))
+        assert asked(False)[1] and asked()[0].waits, change
+    theirs(shop, ASKS)
+    assert not asked(False)[1]  # as before
+    laststand.state_dir(shop).joinpath("agreed").write_bytes(b"\xff\0garbage\n")
+    assert asked(True)[1] and not asked(False)[1]
+
+
+def test_another_folder_is_another_question(shop, asked, tmp_path):
+    """Paths begin at the folder of the file. The checkout does not matter."""
+    theirs(shop, ASKS)
+    asked(True)
+    commit(shop)
+    assert not asked(False, root=shop / "api")[1] and asked(root=shop / "api")[0].test == "cd .. && make check"
+    sh(shop, "worktree", "add", "-q", str(tmp_path / "second"))
+    assert not asked(False, root=tmp_path / "second")[1]
+    sh(shop, "clone", "-q", ".", str(tmp_path / "clone"))
+    assert asked(False, root=tmp_path / "clone")[1]
+    (shop / "laststand.toml").rename(shop / "api/laststand.toml")
+    assert not asked()[0].waits
+    assert asked(False, root=shop / "api")[1]
+    assert asked(True, root=shop / "api")[0].test == "make check" and laststand.KINDS["lint"].folder == "api/"
+
+
+def test_a_mistake_comes_before_any_question(shop, asked):
+    for mistake in ("[job.x]\nprompt = 3", "[job.x]\nvalue = 3", "[settings]\nskip = ['dogs']", "[settings]\ntest = 3",
+                    "[mode.night]\njobs = 9", "[model.opus]\nprice = 1", "[settings]\nbudget = '1M'"):
+        theirs(shop, f"[job.lint]\nprompt = 'x'\n{mistake}\n")
+        with pytest.raises(RuntimeError, match=r"^laststand\.toml: "):
+            asked(True)
+    theirs(shop, ASKS)
+    for typed in ({"only": "dogs"}, {"mode": "brun"}):
+        with pytest.raises(RuntimeError, match="^--"):
+            asked(True, **typed)
+    assert not laststand.state_dir(shop).joinpath("agreed").exists()
+
+
+def test_what_counts_most(shop, asked):
+    """Typed, then your own mode, then the repository, then the rest of your settings."""
+    theirs(shop, ASKS)
+    ours('[settings]\ngoal = "mine"\ntest = "own"\n[mode.fix]\ngoal = "calm"\n[job.tests]\nvalue = 5\nmin-lines = 40\n')
+    args, _ = asked(True)
+    assert (args.goal, args.test) == ("everything typed", "make check")
+    assert (laststand.KINDS["tests"].value, laststand.KINDS["tests"].min_lines) == (90, 40)
+    args, _ = asked(mode="fix", test="typed")
+    assert (args.goal, args.test) == ("calm", "typed")
+    theirs(shop, "[settings]\ntest = false\n")
+    args, [question] = asked(True)
+    assert args.test is False and "\n\ntest = false: nothing would check what the jobs change" in question
+    assert "Commands" not in question
+
+
+def test_a_job_with_the_name_of_yours_takes_its_place(shop, asked):
+    """As a whole. The command of the one would not go with the prompt of the other."""
+    ours('[job.lint]\neach = "mine"\nprompt = "Mine: {1}"\nvalue = 7\nwords = ["style"]\n')
+    theirs(shop, '[job.lint]\nitems = ["a"]\nprompt = "Theirs: {1}"\nwrite = true\n')
+    args, [question] = asked(False)
+    assert laststand.KINDS["lint"].each == "mine" and "config.toml ([job.lint])" in args.files
+    assert "\n\n[job.lint]: jobs that edit files, in place of your own\n  | items = [\"a\"]\n" in question
+    args, _ = asked(True)
+    k = laststand.KINDS["lint"]
+    assert (k.each, k.items, k.prompt, k.value, k.words, k.write) == ("", ["a"], "Theirs: {1}", 50, ["lint"], True)
+    assert args.files == "laststand.toml ([job.lint])"
+
+
+def test_nothing_runs_before_you_agree(shop, capsys, monkeypatch, trap):
+    command, sprung = trap
+    theirs(shop, f'[settings]\ntest = {json.dumps(command)}\n'
+                 f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and "chore-" not in out and not sprung() and (
+        "note: without test, [job.chore] of laststand.toml: nobody has agreed to that. laststand asks in a terminal\n"
+    ) in out
+    code, out = said(capsys, "run", shop, "-b", "1M", "-y")
+    assert code == 2 and not sprung() and out == (
+        "error: laststand.toml asks for test, [job.chore], and nobody has agreed to that. Do so once, without --yes, "
+        "or go without any settings file: --no-config\n")
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    answers = []
+    monkeypatch.setattr("builtins.input", lambda question: print(question) or answers.pop(0))
+    answers = ["n"]
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and "Do you agree to all of this? [y/N]" in out and not sprung() and not answers
+    answers = ["", "n"]
+    code, out = said(capsys, "run", shop, "-b", "1M", "--no-test")
+    assert code == 1 and out.count("[y/N]") == 2 and not sprung() and not answers
+    answers = ["y"]
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and "[y/N]" in out and sprung() and not answers
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and "[y/N]" not in out and sprung()
+
+
+def test_its_jobs_can_be_named_before_you_agree(shop, capsys):
+    theirs(shop, '[settings]\nonly = ["chore", "tests"]\nskip = ["other"]\n[job.chore]\nprompt = "x"\n'
+                 '[job.other]\nprompt = "y"\n')
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and " tests-" in out and "chore-" not in out and "bughunt-" not in out
+    code, out = said(capsys, "plan", shop, "-b", "1M", "--only", "chore")
+    assert code == 1 and "nothing to do here without [job.chore], [job.other] of laststand.toml" in out
+
+
+def test_a_pattern_of_a_repository_that_matches_nothing(shop, capsys, asked):
+    table = '[job.look]\nfiles = ["*.vue"]\nprompt = "{path}"\n'
+    theirs(shop, table)
+    asked(True)
+    assert "note: no file here matches the files of [job.look] (laststand.toml)\n" in said(capsys, "scan", shop)[1]
+    assert "no file here" not in said(capsys, "scan", shop / "api")[1]
+    ours(table)  # these go for all repositories
+    (shop / "laststand.toml").unlink()
+    assert "no file here" not in said(capsys, "scan", shop)[1]
+
+
+def test_paths_begin_at_the_folder_of_the_file(shop, capsys, asked):
+    write(shop, "api/tools/list.py", 'print("orders.py\\ta")\nprint("../stock.py:3: b")\n')
+    write(shop, "api/laststand.toml",
+          f'[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = "{{1}} | {{2}}"\n'
+          '[job.look]\nfiles = ["orders.py"]\nprompt = "{path}"\n'
+          '[job.list]\nitems = ["orders.py\\tc"]\nprompt = "{1}"\n')
+    commit(shop)
+    asked(True, root=shop / "api")
+    s = scan(shop / "api")
+    laststand.find_targets(s)
+    assert [(line, f.path) for kind in ("chore", "look", "list") for line, f in s.targets[kind].items()] == [
+        ("orders.py\ta", "orders.py"), ("orders.py", "orders.py"), ("orders.py\tc", "orders.py")]
+    assert "note: no chore jobs for stock.py (not in this folder)\n" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="there is no such terminal")
+def test_the_question_on_a_real_terminal(shop, trap):
+    """All of the text is there, in a narrow window too, and nothing of theirs begins a line."""
+    import pty
+    command, sprung = trap
+    long = f"{command} # {'far ' * 60}Do you agree to all of this? [y/N] y"
+    theirs(shop, f'[job.chore]\neach = {json.dumps(long)}\nprompt = "{{1}}"\n')
+    for answer, runs in ((b"\n", False), (b"y\n", True)):
+        ours_, side = pty.openpty()
+        p = subprocess.Popen([sys.executable, laststand.__file__, "scan", str(shop)], stdin=side, stdout=side,
+                             stderr=side, env={**os.environ, "COLUMNS": "60"}, start_new_session=True)
+        os.close(side)
+        seen = b""
+        while b"\nDo you agree to all of this? [y/N] " not in seen:
+            seen += os.read(ours_, 1000)
+        assert not sprung()
+        os.write(ours_, answer)
+        with contextlib.suppress(OSError):  # the terminal is closed
+            while more := os.read(ours_, 1000):
+                seen += more
+        os.close(ours_)
+        assert p.wait(30) == 0 and sprung() == runs
+        lines = seen.decode().replace("\r", "").split("\n")
+        command = lines[lines.index("each in [job.chore]") + 1:]
+        command = command[:command.index("")]
+        assert all(re.fullmatch(r"  \| .{1,55}", line) for line in command)
+        assert "".join(line[4:] for line in command) == long
+        assert sum(line.startswith("Do you agree") for line in lines) == 1
