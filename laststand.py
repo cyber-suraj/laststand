@@ -269,12 +269,13 @@ class Budget:
 
 
 def parse_budget(text: str) -> Budget:
-    """'2M', '500k', '1500000' -> tokens; '$5', '5usd' -> dollars."""
-    s = text.strip().lower().replace(",", "").replace("_", "")
-    m = re.fullmatch(r"(\$)?\s*(\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?", s)
-    if not m:
-        raise ValueError(f"cannot parse budget {text!r} (try 2M, 500k, $5)")
-    n = float(m[2]) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
+    """'2M', '500k', '1500000' -> tokens; '$5', '5usd' -> dollars. A comma only separates thousands: 2,50 is an
+    error, since many people mean 2.50 by it."""
+    m = re.fullmatch(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?",
+                     text.strip().lower().replace("_", ""))
+    if not m or ("," in m[2] and m[3]):
+        raise ValueError(f"cannot parse budget {text!r} (try 2M, 1.5M, 500k, $5 or $2.50)")
+    n = float(m[2].replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
     if n <= 0:
         raise ValueError("budget must be positive")
     return Budget("usd" if (m[1] or m[4] == "usd") else "tokens", n)
@@ -1001,11 +1002,12 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     return r
 
 
-def run_mock(task: Task, opt: Option) -> Result:
-    """Deterministic fake: spends 0.6x-1.4x of the estimate, touches nothing."""
-    h = int(hashlib.sha1(task.id.encode()).hexdigest()[:4], 16) / 0xFFFF
-    tok = int(opt.tokens * (0.6 + 0.8 * h))
-    return Result(True, tok, tok * (opt.usd / opt.tokens if opt.tokens else 0.0), f"[mock] {task.title}")
+def run_mock(task: Task, opt: Option, share: float) -> Result:
+    """Deterministic fake: a job needs 0.6x-1.4x of its estimate, and stops at its cap like a real one."""
+    need = 0.6 + 0.8 * int(hashlib.sha1(task.id.encode()).hexdigest()[:4], 16) / 0xFFFF
+    ok, used = need <= share, min(need, share)
+    return Result(ok, int(used * opt.tokens), used * opt.usd, f"[mock] {task.title}" if ok else "",
+                  error="" if ok else "stopped at its cap")
 
 
 # ----------------------------------------------------------------- LLM oracle (--smart)
@@ -1243,12 +1245,12 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             log.append(entry)
             if copy:
                 copy.reset(s.base if task.kind == "review" else tip)  # a review is about the user's own changes
-            unpaid = opt.cost  # charged if the job never gets to report its spend
+            share = min(4.0, (budget.left - reserve) / opt.cost)  # of its estimate: that is its cap
+            unpaid = share * opt.cost  # booked if nobody gets to know what it has spent
             if mock:
-                res = run_mock(task, opt)
+                res = run_mock(task, opt, share)
             else:
                 timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
-                share = min(4.0, budget.left / opt.cost)  # of its estimate: that is its cap
                 live, cap_usd = Live(), share * opt.usd
                 if budget.unit == "tokens":  # counted here; the dollar cap, at the dearest rate, is a backstop
                     live = Live(share * opt.tokens)
@@ -1260,13 +1262,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                     stop, code = "interrupted", 130
             if res.known:
                 spent = budget.cost(res.tokens, res.usd, opt.model)
-            elif res.outage:  # it never got to work
-                spent = 0.0
-            else:  # it never answered: charge the estimate to stay safe
-                spent = opt.cost
-            if mock and spent > budget.left:  # the real CLI is capped per job: mirror that
-                scale = budget.left / spent
-                res.tokens, res.usd, spent = int(res.tokens * scale), res.usd * scale, budget.left
+            else:
+                spent = 0.0 if res.outage else unpaid  # an outage: it never got to work
             budget.spent += spent
             unpaid = 0.0
             entry.update(tokens=res.tokens, usd=round(res.usd, 4), seconds=round(res.seconds, 1))
@@ -1277,8 +1274,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                     calib.record(ts=stamp, kind=task.kind, model=opt.model, est=base_tokens(task),
                                  tokens=res.tokens, usd=res.usd, ok=res.ok)
             status = "ok" if res.ok else f"failed: {res.error}"
-            if res.outage and not res.known:
-                status += " (spend unknown, nothing booked)"
+            if not res.known:
+                status += f" (spend unknown, {'nothing' if res.outage else 'its cap'} is booked)"
             if res.text:
                 out = state / "out" / f"{stamp}-{task.id}.md"
                 out.write_text(f"# {task.title}\n\n{printable(res.text)}\n", encoding="utf-8")
@@ -1306,7 +1303,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         budget.spent += unpaid
         for j in log:
             if j["status"] == "running":
-                j["status"] = ("interrupted" + (" (spend unknown: estimate charged)" if unpaid else "")
+                j["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if unpaid else "")
                                + leftovers(j["id"]))
         drop_worktrees(root, state / "work")
     if not code and not any(j["status"].startswith("ok") for j in log):

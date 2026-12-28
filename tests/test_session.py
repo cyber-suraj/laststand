@@ -179,12 +179,12 @@ def test_a_session_that_runs_out_of_time_reports_what_it_really_spent(fake_claud
     assert r.tokens == 3 * 1002 and r.usd > 0 and time.monotonic() - began < 15
 
 
-def test_a_session_that_never_says_anything_is_charged_its_estimate(fake_claude, monkeypatch, plain, calib):
+def test_a_session_that_never_says_anything_is_charged_its_cap(fake_claude, monkeypatch, plain, calib):
     monkeypatch.setattr(laststand, "GRACE", 0.5)
     fake_claude("silent")
     s = scan(plain)
     r = execute(s, security_job(s), parse_budget("1M"), calib, "", ["opus"], task_timeout=1, **QUIET)
-    assert r["spent"] == r["jobs"][0]["est_tokens"] > 0 and "timeout after 1s" in r["jobs"][0]["status"]
+    assert r["spent"] == 4 * r["jobs"][0]["est_tokens"] > 0 and "timeout after 1s" in r["jobs"][0]["status"]
 
 
 def test_a_finished_session_that_does_not_end_is_put_to_an_end(fake_claude, monkeypatch, tmp_path):

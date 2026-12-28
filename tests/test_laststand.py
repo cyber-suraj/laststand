@@ -214,7 +214,8 @@ def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
 @pytest.mark.parametrize("budget", ["500", "1k", "$0.01"])
 def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget):
     """Jobs turn out ten times cheaper than planned: the money left over may only go to listed jobs."""
-    monkeypatch.setattr(laststand, "run_mock", lambda task, opt: Result(True, opt.tokens // 10, opt.usd / 10, "t"))
+    monkeypatch.setattr(laststand, "run_mock",
+                        lambda task, opt, share: Result(True, opt.tokens // 10, opt.usd / 10, "t"))
     out, run = run_mock_main(repo, capsys, "-b", budget)
     planned = out.split("plan:")[0]
     standby = out.split("standby, only")[1].split("\n\n")[0]
@@ -416,16 +417,6 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     assert len(subjects) == sum(calls) and all(x.startswith("laststand: ") for x in subjects)
     assert sum("(committed)" in j["status"] for j in r["jobs"]) == sum(calls)
     assert len(Calibration(path=calib.path).rows) == len(calls)
-
-
-def test_execute_unknown_spend_charges_estimate(repo, calib, monkeypatch):
-    monkeypatch.setattr(laststand, "run_claude",
-                        lambda *a, **k: Result(False, error="timeout", known=False))
-    s = scan(repo)
-    tasks = [t for t in build_tasks(s) if t.kind == "security"]
-    r = execute(s, tasks, parse_budget("1M"), calib, "", ["opus"], say=lambda *_: None)
-    assert r["spent"] == r["jobs"][0]["est_tokens"] > 0
-    assert not calib.path.exists()
 
 
 # ------------------------------------------------------------ main
