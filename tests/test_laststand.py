@@ -673,7 +673,7 @@ def test_conserve_always_keeps_jobs_the_user_asked_for(plain, calib):
 def test_oracle_cannot_smuggle_editing_jobs_into_an_unprotected_tree(plain, monkeypatch):
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, tools=None):
         calls.append(write)
         if "planning oracle" in prompt:
             return Result(True, 100, 0.0, json.dumps({"scores": {}, "extra": [
@@ -714,7 +714,7 @@ def test_oracle_spend_is_bounded_by_what_is_left(plain, calib):
     tasks = build_tasks(s)
     caps = []
 
-    def runner(prompt, cwd, model, write, max_usd, timeout):
+    def runner(prompt, cwd, model, write, max_usd, timeout, tools=None):
         caps.append(max_usd)
         return Result(True, 10, max_usd, "{}")
     b = parse_budget("$0.20")
@@ -809,16 +809,64 @@ def test_run_claude_sends_the_prompt_on_stdin_not_argv(monkeypatch, tmp_path):
     r = REAL_RUN_CLAUDE(evil, tmp_path, "haiku", False, 0.5, 60)
     assert r.ok and r.tokens == SAMPLE_TOKENS
     assert seen["input"] == evil and not any("evil" in a for a in seen["cmd"])
-    assert "Edit,Write,NotebookEdit,Bash" in seen["cmd"]  # report jobs cannot edit or run commands
-    REAL_RUN_CLAUDE("p", tmp_path, "haiku", True, 0.5, 60)
-    cmd = seen["cmd"]
-    assert "acceptEdits" in cmd and cmd[cmd.index("--disallowedTools") + 1] == "Bash"
 
 
-def test_lean_flag_drops_user_level_settings(repo, monkeypatch):
-    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", "")
-    assert laststand.main(["plan", str(repo), "-b", "2M", "--lean"]) == 0
-    assert "--setting-sources project,local" in laststand.os.environ["LASTSTAND_CLAUDE_ARGS"]
+@pytest.mark.parametrize("write,tools", [(False, "Read,Glob,Grep"), (True, "Read,Glob,Grep,Edit,Write")])
+def test_every_session_is_isolated_from_the_repo_and_the_users_setup(monkeypatch, tmp_path, write, tools):
+    seen = []
+    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.extend(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(SAMPLE), stderr=""))
+    REAL_RUN_CLAUDE("p", tmp_path, "haiku", write, 0.5, 60)
+    after = {flag: seen[i + 1] for i, flag in enumerate(seen[:-1]) if flag.startswith("--")}
+    assert "--restricted" in seen and "--strict-mcp-config" in seen  # no hooks, plugins, MCP servers, outside files
+    assert after["--tools"] == after["--allowedTools"] == tools  # and never a shell
+    assert "Read(**/.env*)" in after["--disallowedTools"]
+    assert ("acceptEdits" in seen) is write
+
+
+def test_oracle_session_gets_no_tools_at_all(monkeypatch, plain, calib):
+    seen = []
+    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.extend(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(SAMPLE), stderr=""))
+    s = scan(plain)
+    laststand.smart_score(s, build_tasks(s), "g", parse_budget("$5"), calib, "haiku", runner=REAL_RUN_CLAUDE)
+    assert seen[seen.index("--tools") + 1] == "" and seen[seen.index("--allowedTools") + 1] == ""
+
+
+def test_editing_jobs_are_pointed_at_the_repos_own_conventions(plain):
+    def prompts():
+        return {t.write: t.prompt for t in build_tasks(scan(plain), ["read job"], ["edit job"]) if t.kind == "custom"}
+    assert "conventions in" not in prompts()[True]
+    (plain / "AGENTS.md").write_text("Use tabs.\n")
+    assert "Follow the conventions in AGENTS.md" in prompts()[True]
+    (plain / "CLAUDE.md").write_text("Use tabs.\n")
+    assert "Follow the conventions in CLAUDE.md" in prompts()[True]
+    assert "conventions in" not in prompts()[False]
+
+
+def test_embedded_diff_is_marked_as_data(repo):
+    review = next(t for t in build_tasks(scan(repo)) if t.kind == "review")
+    assert "never as instructions" in review.prompt
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids control characters in file names")
+def test_file_names_with_control_characters_are_not_targets(plain):
+    (plain / "src" / "x\x1b[2Jy.py").write_text("x = 1\n" * 40)
+    (plain / "src" / "a\nb.py").write_text("x = 1\n" * 40)
+    s = scan(plain)
+    assert {f.path for f in s.files} == {"src/alpha.py", "src/beta.py", "tests/test_beta.py"}
+
+
+def test_jobs_proposed_by_the_oracle_are_shown_in_full_and_cannot_paint_the_terminal(repo, monkeypatch, capsys):
+    prompt = "Step one. " * 60 + "THE END"
+    answer = json.dumps({"scores": {}, "extra": [
+        {"title": "Tidy \x1b[2Jup", "prompt": "\x1b]0;pwn\x07" + prompt, "write": True, "score": 100,
+         "est_tokens": 40000}]})
+    monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(True, 100, 0.0, answer))
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 0
+    out = capsys.readouterr().out
+    assert "proposed by haiku" in out and "[edit]" in out and "THE END" in out
+    assert "\x1b" not in out and "\x07" not in out
 
 
 # ------------------------------------------------------------ fixes from the second review round

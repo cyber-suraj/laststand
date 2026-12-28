@@ -48,7 +48,7 @@ pip install -e .          # gives you the `laststand` command
 laststand scan .                                  # free: list every candidate job
 laststand plan . -b 2M -g "ship v1: tests and bug fixes"
 laststand run  . -b 2M -g "ship v1: tests and bug fixes" --deadline 45m
-laststand run  . -b '$5' --mode conserve --lean -g "security audit before release"
+laststand run  . -b '$5' --mode conserve -g "security audit before release"
 laststand run  . -b 300k -t "Research rate-limiting strategies for our API and recommend one"
 ```
 
@@ -62,7 +62,6 @@ laststand run  . -b 300k -t "Research rate-limiting strategies for our API and r
 | `-t, --task` | Extra read-only job; the answer is saved as a report. Repeatable. |
 | `-w, --write-task` | Extra job that may edit the repo. Repeatable. |
 | `--smart` | One cheap model call scores every job 0-100 against the goal and may propose extra jobs. Charged to the budget, capped at 3% of it (at least $0.05) and never more than a quarter of what is left. |
-| `--lean` | Run jobs without your user-level settings, plugins and hooks. Much cheaper session start (see below). |
 | `--deadline` | Stop starting jobs after this long (`45m`, `2h`). A job is not started if a typical job could not finish in the time left. |
 | `--task-timeout` | Per-job wall clock limit, default `15m`. |
 | `--executor mock` | Dry run of the whole loop with fake spend. Touches nothing. |
@@ -73,14 +72,17 @@ cache reads. With a token budget every model costs the same, so the best
 allowed model always wins. With a dollar budget the optimizer trades model
 quality against price per job.
 
-### Why `--lean` matters
+### Isolated sessions
 
-Every job is a fresh Claude Code session, and the session start is paid for
-each time. Measured on the author's machine on 2026-12-27 (many plugins
-installed): a normal session start wrote 37.5k tokens to the prompt cache,
-a `--lean` one 7.9k, and cost 4.5x less. `--lean` passes
-`--setting-sources project,local`, so your user-level hooks, plugins and
-settings are not loaded for those jobs.
+Every job is a fresh Claude Code session, and a session start is paid for each
+time. laststand starts each one with `--restricted --strict-mcp-config` and only
+the file tools the job needs: no plugins, hooks, skills or MCP servers, neither
+yours nor the repository's. Measured on 2026-12-28 on a machine with many
+plugins: a normal session start wrote 37.5k tokens to the prompt cache, an
+isolated one 2.5k. It needs Claude Code 2.1.248 or later.
+
+Isolated sessions do not load `CLAUDE.md`, so editing jobs are told to follow
+the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has.
 
 ## Safety
 
@@ -89,14 +91,19 @@ settings are not loaded for those jobs.
   and only report jobs run.
 - No job gets a shell. An editing job can read, search and edit files, nothing
   else, so it cannot run your tests either: review its commits before you merge.
+- File tools are confined to the repository, and `.env*`, `*.pem` and `*.key`
+  files are denied even there. The repository's own hooks and MCP servers are
+  never started.
+- Jobs that `--smart` proposes are written by a model: their full prompt is shown
+  in the plan before you approve it, and the model that writes them has no tools.
 - All edits happen on a new branch `laststand/<timestamp>`, one commit per job
   containing everything that job touched. Your original branch (or detached
   commit) is checked out again at the end. Nothing is merged or pushed.
 - A failed or timed-out job is never committed: its partial changes are parked
   in `git stash` (`laststand-parked-<job id>`), so nothing is lost and nothing
   leaks into the next job.
-- Report jobs run with `Edit`, `Write` and `Bash` disallowed, and get their
-  diff embedded in the prompt instead of running git. If a report job changes
+- Report jobs have no editing tools, and get their diff embedded in the prompt
+  instead of running git. If a report job changes
   a file anyway, the change is parked in `git stash` and the job is failed.
 - If a job switches branches, nothing it did is committed: its changes are
   parked and the job is failed. If your own branch moved during the run, the

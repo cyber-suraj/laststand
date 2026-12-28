@@ -8,7 +8,24 @@ settled.
 
 ## [Unreleased]
 
+### Changed
+
+- Every job runs in an isolated session: no hooks, plugins, skills or MCP servers, neither yours nor the
+  repository's, and file tools confined to the repository. A session start costs about 2.5k tokens
+  instead of 37.5k. This needs Claude Code 2.1.248 or later.
+- Editing jobs are told to follow the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`.
+- Token estimates start from measurements of isolated sessions.
+
+### Security
+
+- Jobs cannot read `.env*`, `*.pem` or `*.key` files.
+- Jobs that `--smart` proposes are shown with their full prompt before you approve them, and the model
+  that writes them has no tools.
+- Control characters in file names and in model output never reach a prompt or the terminal.
+
 ### Removed
+
+- `--lean`. Every session is lean now.
 
 - `--allow-bash`. No job gets a shell: an unattended agent with one can do anything your account can.
   Running a repository's own test command comes back in 0.2 as a verify step that laststand itself
