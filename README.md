@@ -67,41 +67,47 @@ laststand run  -b 2M -g "tests and bug fixes"   # shows the plan, asks, then spe
 The plan names the command that will run your tests, such as `npm test` or `python -m pytest`. If it is not the right
 one, or if laststand has found none, add `--test "make check"`.
 
-This is a real run with a budget of five cents and two minutes, on a small demo project with a few bugs
+This is a real run with a budget of five cents and three minutes, on a small demo project with a few bugs
 planted in it (shortened):
 
 ```text
-$ laststand run -b '$0.05' --models haiku --deadline 2m
+$ laststand run -b '$0.05' --models haiku --deadline 3m
 budget $0.050 | mode burn | reserve 5% | goal: (repo health)
 paid by: your Claude plan
 dollar figures are estimates at API list prices; a Claude plan is not billed per token
 
  #  job                                            model    est tok     est $  value     value/$
- 1  Add CI workflow                                haiku       6.2k     0.002     33     21142.5
- 2  Bug hunt in bookshop/orders.py                 haiku       7.7k     0.002     40     21000.0
- 3  Write tests for bookshop/orders.py             haiku      11.8k     0.003     58     19525.4
+ 1  Bug hunt in bookshop/orders.py                 haiku       7.7k     0.002     40     21000.0
+ 2  Add CI workflow                                haiku       6.2k     0.002     33     20995.8
+ 3  Write tests for bookshop/stock.py              haiku      11.4k     0.003     55     19334.6
     ...
-plan: 12 of 12 jobs | uses $0.028 of $0.048 spendable (58%) | expected value 392 | about 1 min, up to 4 jobs at a time
+plan: 12 of 12 jobs | uses $0.032 of $0.048 spendable (68%) | expected value 395 | about 2 min, up to 4 jobs at a time
 
-Spend up to $0.048 now, paid by your Claude plan? [y/N] y
+Spend up to $0.048 now, paid by your Claude plan, and run `python -m pytest` on what the jobs write? [y/N] y
 
-> [1] Add CI workflow  (haiku, est 6.2k tok, $0.050 left)
-> [2] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
-> [3] Security audit report  (haiku, est 7.1k tok, $0.050 left)
-> [4] Write tests for bookshop/stock.py  (haiku, est 11.4k tok, $0.050 left)
-  [1] ok (committed): 9.4k tok, $0.002, 12s
-> [5] Write README  (haiku, est 18.8k tok, $0.048 left)
-  [2] ok (committed): 10.3k tok, $0.002, 13s
+first the tests, on a copy of your last commit: python -m pytest
+they pass, in 0s, and fail once the code is broken. So they can judge the jobs
+> [1] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
+> [2] Add CI workflow  (haiku, est 6.2k tok, $0.050 left)
+> [3] Write tests for bookshop/stock.py  (haiku, est 11.4k tok, $0.050 left)
+> [4] Write tests for bookshop/pricing.py  (haiku, est 10.6k tok, $0.050 left)
     ...
-done: 12/12 jobs ok | spent $0.044 of $0.050 (88%) | all jobs done
-changes on branch laststand/20261228-042423  (git diff HEAD...laststand/20261228-042423)
+  [1] now the tests, with its work and all that has landed before
+  [1] ok (committed, tests pass): 12.2k tok, $0.003, 14s
+    ...
+> [11] Review the commits of this run  (haiku, est 30.2k tok, $0.025 left)
+  [11] ok: 26.1k tok, $0.008, 40s
+    ...
+done: 4 verified, 2 unverified, 0 parked, 4 reports, 2 without a change | spent $0.039 of $0.050 (78%) | all jobs done
+changes on branch laststand/20261228-190433  (git diff HEAD...laststand/20261228-190433)
 ```
 
-It took 104 seconds. The branch held eight commits: five bugs fixed, 84 tests that all pass, a README and a CI
-workflow. Three more jobs wrote a security audit, a code review and a dependency audit.
+It took 94 seconds. The branch holds six commits: five bugs fixed, 52 new tests, a README and a CI workflow. No test
+looks at those last two, so they count as unverified. The review of these commits says which ones to look at first. One
+of them, for example, changes what customers pay for exactly 5, 10 or 25 copies.
 
-Without `--test`, not every run ends that well. In another one, a job fixed a bug that the new tests of a second job
-had taken for granted. Both were reported as ok, and 1 of 81 tests failed on the branch. With `--test`, the later of
+Before there was a check with the tests, not every run ended that well. In one, a job fixed a bug that the new tests of
+a second job had taken for granted. Both were reported as ok, and 1 of 81 tests failed on the branch. Now the later of
 the two is parked: it stays off the branch, and you get its changes as a patch, with the name of the test that failed.
 
 | You want to | Run |
