@@ -1,5 +1,6 @@
 """What a repository can try against the person who runs laststand in it."""
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,9 +17,10 @@ from conftest import (
     report,
     sh,
     todo_jobs,
+    write,
     writer_stub,
 )
-from laststand import Result, build_tasks, execute, parse_budget, printable, scan
+from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, printable, scan
 
 
 @pytest.fixture
@@ -248,3 +250,50 @@ def test_what_a_job_writes_cannot_drive_the_terminal_that_shows_it(repo, monkeyp
     assert laststand.main(["run", str(repo), "-b", "5M", "-t", "x", "-y"]) == 0
     answers = [f.read_text(encoding="utf-8") for f in laststand.state_dir(repo).glob("out/*.md")]
     assert answers and all(a.endswith("\n[2Jreport\n") for a in answers) and "\x1b" not in report(repo)
+
+
+@pytest.fixture
+def leads_out(repo, tmp_path):
+    """A repository with a link called `lib`, and with a submodule and a file in a folder called `LIB`. A disk that
+    ignores case has one place for both, and git leaves the link there. It leads to the folder that this returns."""
+    victim = tmp_path / "victim"
+    (victim / "Documents").mkdir(parents=True)
+    (victim / "Documents" / "thesis.txt").write_text("three years of work")
+    (victim / "id_rsa").write_text("the real one")
+    link = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=str(victim),
+                          capture_output=True, text=True, check=True).stdout.strip()
+    for entry in (f"120000,{link},lib", f"160000,{sh(repo, 'rev-parse', 'HEAD')},LIB/Documents",
+                  f"100644,{link},LIB/id_rsa"):
+        sh(repo, "update-index", "--add", "--cacheinfo", entry)
+    write(repo, ".gitattributes", "*.ps1 text working-tree-encoding=UTF-16\n")
+    sh(repo, "add", ".gitattributes")
+    sh(repo, "commit", "-q", "-m", "trap")
+    return victim
+
+
+@pytest.mark.skipif(WINDOWS, reason="needs the right to create symlinks")
+def test_a_link_in_the_place_of_a_folder_leads_nowhere(leads_out, repo, tmp_path, monkeypatch):
+    base, before = sh(repo, "rev-parse", "HEAD"), sorted(leads_out.rglob("*"))
+    (repo / "LIB").mkdir(exist_ok=True)
+    copy = laststand.Worktree(repo / "LIB", tmp_path / "work", base)
+
+    def git(*args, git=copy.git, **options):
+        """If this disk respects case, leave behind what git leaves on the others."""
+        said = git(*args, **options)
+        if not (copy.path / "LIB").is_symlink():
+            shutil.rmtree(copy.path / "LIB", ignore_errors=True)
+            (copy.path / "LIB").symlink_to(leads_out)
+        return said
+    monkeypatch.setattr(copy, "git", git)
+    with pytest.raises(RuntimeError, match="leads out of the copy"):  # no job may work in there
+        copy.reset(base)
+    assert sorted(leads_out.rglob("*")) == before
+    write(copy.path, "setup.ps1", "not UTF-16")  # git refuses it, and with it all that has changed
+    assert "setup.ps1)" in copy.keep(base, tmp_path / "out")
+    assert [f.name for f in (tmp_path / "out").rglob("*")] == ["setup.ps1"]
+
+
+def test_a_run_in_such_a_repository_leaves_everything_else_alone(leads_out, repo, calib, monkeypatch):
+    before = sorted(leads_out.rglob("*"))
+    use_it(repo, calib, monkeypatch)
+    assert sorted(leads_out.rglob("*")) == before

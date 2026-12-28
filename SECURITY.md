@@ -37,8 +37,9 @@ credits you unless you prefer not to be named.
 - Every job is an isolated Claude Code session: no shell, only file tools confined to its working folder, and
   none of the hooks, plugins, skills or MCP servers of the user or the repository. The options are in
   `run_claude` in [laststand.py](laststand.py).
-- That folder is a git worktree outside your checkout, with committed files only. Reports, patches and records
-  are kept outside the repository too, where neither a repository nor a job can plant or change them.
+- That folder is a git worktree outside your checkout, with committed files only. A link in the repository leads
+  neither a job nor the clean-up after it out of there. Reports, patches and records are kept outside the
+  repository too, where neither a repository nor a job can plant or change them.
 - `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
 - Prompts go to Claude Code on standard input, never as arguments.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository

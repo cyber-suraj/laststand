@@ -1193,20 +1193,30 @@ class Worktree:
         self.ident = [] if known else ["-c", "user.name=laststand", "-c", "user.email=laststand@localhost"]
         sparse = git(path, "config", "core.sparseCheckout") == "true"
         self.add_all = ["add", "-A", *(["--sparse"] if sparse else [])]  # or it refuses what a job adds elsewhere
-        # They are empty here, and git looks into none of them, neither to commit what is new nor to clean it up.
-        self.submodules = [path / entry.partition("\t")[2] for entry in self.git("ls-files", "-s", "-z").split("\0")
-                           if entry.startswith("160000 ")]
 
     def git(self, *args: str, check: bool = True) -> str:
         """Names the git folder, instead of following the pointer to it that lies among the job's files."""
         return git(self.path, f"--git-dir={self.gitdir}", f"--work-tree={self.path}", *self.ident, *args, check=check)
 
+    def inside(self, path: Path) -> bool:
+        """Whether it is where its name says. A disk that ignores case has one place for a link called `lib` and a
+        folder called `LIB`. A hostile repository can have both, and then `LIB/x` can be any file of the user's."""
+        return path.resolve().is_relative_to(self.path.resolve())
+
+    def submodules(self) -> list:
+        """Their folders. They are empty here, and git looks into none of them, neither to commit what is new nor to
+        clean it up."""
+        return [folder for entry in self.git("ls-files", "-s", "-z").split("\0") if entry.startswith("160000 ")
+                and self.inside(folder := self.path / entry.partition("\t")[2])]
+
     def reset(self, commit: str) -> None:
         """A clean copy of a commit, without a trace of the job before."""
-        for folder in self.submodules:
+        for folder in self.submodules():
             shutil.rmtree(folder, ignore_errors=True)
         self.git("reset", "-q", "--hard", commit)
         self.git("clean", "-ffdxq")
+        if not self.inside(self.folder):
+            raise RuntimeError("a link in the place of the folder to work in leads out of the copy")
         self.folder.mkdir(parents=True, exist_ok=True)
         self.start = commit
 
@@ -1230,8 +1240,8 @@ class Worktree:
             else:
                 patch.unlink()
             names = self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
-            names += [str(f.relative_to(self.path)) for folder in self.submodules for f in folder.rglob("*")]
-            files = [Path(name) for name in names if (self.path / name).is_file()]
+            names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
+            files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
             for file in files:
                 (place / file).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
