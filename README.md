@@ -65,7 +65,6 @@ laststand run  . -b 300k -t "Research rate-limiting strategies for our API and r
 | `--lean` | Run jobs without your user-level settings, plugins and hooks. Much cheaper session start (see below). |
 | `--deadline` | Stop starting jobs after this long (`45m`, `2h`). A job is not started if a typical job could not finish in the time left. |
 | `--task-timeout` | Per-job wall clock limit, default `15m`. |
-| `--allow-bash` | Let editing jobs run shell commands (needed to actually run tests). Off by default. |
 | `--executor mock` | Dry run of the whole loop with fake spend. Touches nothing. |
 | `-y, --yes` | Do not ask before spending. |
 
@@ -87,7 +86,9 @@ settings are not loaded for those jobs.
 
 - Repo-editing jobs only run in a git repo with a clean working tree.
   Otherwise they are dropped, including editing jobs proposed by `--smart`,
-  and only report jobs run (override: `--unsafe-writes`).
+  and only report jobs run.
+- No job gets a shell. An editing job can read, search and edit files, nothing
+  else, so it cannot run your tests either: review its commits before you merge.
 - All edits happen on a new branch `laststand/<timestamp>`, one commit per job
   containing everything that job touched. Your original branch (or detached
   commit) is checked out again at the end. Nothing is merged or pushed.

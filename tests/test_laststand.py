@@ -419,7 +419,7 @@ def test_execute_mock_non_git_dir(plain, calib):
 def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         calls.append(write)
         if write:
             (Path(cwd) / f"gen_{len(calls)}.py").write_text("x = 1\n")
@@ -441,7 +441,7 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
 
 
 def test_execute_failing_stub_parks_changes_in_stash(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         if write:
             (Path(cwd) / "half_done.py").write_text("x = 1\n")
         return Result(False, tokens=40_000, usd=0.2, error="boom")
@@ -527,10 +527,11 @@ def test_main_drops_write_jobs_outside_git(plain, capsys):
     assert "edit stuff" not in [j["title"] for j in run["jobs"]]
 
 
-def test_main_unsafe_writes_keeps_write_jobs(plain, capsys):
-    assert laststand.main(["plan", str(plain), "-b", "2M", "--unsafe-writes"]) == 0
-    out = capsys.readouterr().out
-    assert "dropped" not in out and "Write tests for src/alpha.py" in out
+@pytest.mark.parametrize("flag", ["--unsafe-writes", "--allow-bash"])
+def test_no_flag_gives_a_job_a_shell_or_an_unprotected_tree(plain, capsys, flag):
+    with pytest.raises(SystemExit) as e:
+        laststand.main(["run", str(plain), "-b", "2M", flag, "-y"])
+    assert e.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------ regressions found by the first review
@@ -546,7 +547,7 @@ def test_scan_spec_prefixed_source_is_not_a_test(plain):
 
 
 def test_execute_reports_branch_when_agent_commits_itself(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / "w.py").write_text("x = 1\n")
         sh(cwd, "add", "-A")
         sh(cwd, "commit", "-q", "-m", "agent commit")
@@ -561,7 +562,7 @@ def test_execute_reports_branch_when_agent_commits_itself(repo, calib, monkeypat
 def test_execute_two_write_runs_same_second(repo, calib, monkeypatch):
     monkeypatch.setattr(laststand.time, "strftime", lambda *_: "20260101-000000")
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / f"w{len(list(Path(cwd).iterdir()))}.py").write_text("x = 1\n")
         return Result(True, tokens=40_000, usd=0.2, text="t")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -598,7 +599,7 @@ REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse
 QUIET = dict(say=lambda *_: None)
 
 
-def writer_stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+def writer_stub(prompt, cwd, model, write, max_usd, timeout):
     if write:
         (Path(cwd) / "w.py").write_text("x = 1\n")
     return Result(True, tokens=40_000, usd=0.2, text="t")
@@ -672,7 +673,7 @@ def test_conserve_always_keeps_jobs_the_user_asked_for(plain, calib):
 def test_oracle_cannot_smuggle_editing_jobs_into_an_unprotected_tree(plain, monkeypatch):
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         calls.append(write)
         if "planning oracle" in prompt:
             return Result(True, 100, 0.0, json.dumps({"scores": {}, "extra": [
@@ -749,7 +750,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     sh(top, "add", "-A")
     sh(top, "commit", "-q", "-m", "init")
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / "new.py").write_text("x = 1\n")
         (Path(cwd).parent / "keep.txt").write_text("changed by the job\n")
         return Result(True, tokens=40_000, usd=0.2, text="t")
@@ -765,7 +766,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
 
 
 def test_report_job_that_edits_files_is_parked_and_failed(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / "src" / "alpha.py").write_text("clobbered\n")
         return Result(True, tokens=1000, usd=0.01, text="t")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -812,8 +813,6 @@ def test_run_claude_sends_the_prompt_on_stdin_not_argv(monkeypatch, tmp_path):
     REAL_RUN_CLAUDE("p", tmp_path, "haiku", True, 0.5, 60)
     cmd = seen["cmd"]
     assert "acceptEdits" in cmd and cmd[cmd.index("--disallowedTools") + 1] == "Bash"
-    REAL_RUN_CLAUDE("p", tmp_path, "haiku", True, 0.5, 60, allow_bash=True)
-    assert "--disallowedTools" not in seen["cmd"] and "Bash" in seen["cmd"][seen["cmd"].index("--allowedTools") + 1]
 
 
 def test_lean_flag_drops_user_level_settings(repo, monkeypatch):
@@ -840,7 +839,7 @@ def test_branch_sharing_its_name_with_a_tag_is_restored(repo, calib, monkeypatch
 
 
 def test_job_that_switches_branch_is_not_committed_anywhere(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         sh(cwd, "checkout", "-q", "main")
         (Path(cwd) / "src" / "alpha.py").write_text("written on main\n")
         return Result(True, tokens=1000, usd=0.01, text="t")
@@ -855,7 +854,7 @@ def test_job_that_switches_branch_is_not_committed_anywhere(repo, calib, monkeyp
 
 
 def test_agent_commit_on_the_users_branch_is_called_out(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         sh(cwd, "checkout", "-q", "main")
         (Path(cwd) / "w.py").write_text("x = 1\n")
         sh(cwd, "add", "-A")
@@ -878,7 +877,7 @@ def test_conserve_does_not_exempt_oracle_extras(plain, calib):
 
 
 def test_interrupted_job_is_reported_charged_and_its_stash_named(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
         raise KeyboardInterrupt
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -893,7 +892,7 @@ def test_interrupted_job_is_reported_charged_and_its_stash_named(repo, calib, mo
 
 
 def test_crash_restores_the_repo_writes_the_report_and_reraises(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
         raise ValueError("boom")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -912,7 +911,7 @@ def test_rejected_commit_fails_the_job_and_drops_remaining_editing_jobs(repo, ca
     hook.chmod(0o755)
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, allow_bash=False):
+    def stub(prompt, cwd, model, write, max_usd, timeout):
         calls.append(write)
         if write:
             (Path(cwd) / "w.py").write_text("x = 1\n")

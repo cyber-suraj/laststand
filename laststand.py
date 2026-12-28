@@ -613,13 +613,10 @@ def parse_claude_json(stdout: str) -> Result:
                   error="" if ok else str(data.get("subtype") or "error"))
 
 
-def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
-               allow_bash: bool = False) -> Result:
+def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float) -> Result:
     if write:
-        tools = ["Read", "Glob", "Grep", "Edit", "Write"] + (["Bash"] if allow_bash else [])
-        perms = ["--permission-mode", "acceptEdits", "--allowedTools", ",".join(tools)]
-        if not allow_bash:
-            perms += ["--disallowedTools", "Bash"]
+        perms = ["--permission-mode", "acceptEdits", "--allowedTools", "Read,Glob,Grep,Edit,Write",
+                 "--disallowedTools", "Bash"]
     else:
         perms = ["--allowedTools", "Read,Glob,Grep",
                  "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
@@ -710,8 +707,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 
 def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
             mode: str = "burn", executor: str = "claude", deadline: float | None = None,
-            task_timeout: float = 900, allow_bash: bool = False, say=print,
-            unsafe_writes: bool = False) -> dict:
+            task_timeout: float = 900, say=print) -> dict:
     """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan."""
     root = Path(s.root)
     state = root / STATE_DIR
@@ -723,7 +719,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         stamp = f"{first}-{n}"
     mock = executor == "mock"
     clean = s.is_git and not s.dirty  # we can see what a job changed, and undo it
-    if not (mock or clean or unsafe_writes):  # never edit a tree we cannot protect
+    if not (mock or clean):  # never edit a tree we cannot protect
         tasks = [t for t in tasks if not t.write]
     watch = clean and not mock
     gitmode = watch and any(t.write for t in tasks)
@@ -796,7 +792,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 left_usd = budget.left if budget.unit == "usd" else budget.left * rate
                 timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
                 res = run_claude(task.prompt, root, opt.model, task.write,
-                                 min(4 * opt.usd, left_usd), timeout, allow_bash)
+                                 min(4 * opt.usd, left_usd), timeout)
             if res.known:
                 spent = res.usd if budget.unit == "usd" else float(res.tokens)
             else:  # timeout/crash: spend unknown, charge the estimate to stay safe
@@ -952,14 +948,10 @@ def main(argv=None) -> int:
         p.add_argument("--lean", action="store_true",
                        help="run jobs without your user-level settings, plugins and hooks: "
                             "a several times cheaper session start")
-        p.add_argument("--unsafe-writes", action="store_true",
-                       help="allow repo-editing jobs without a clean git tree (no branch, no commits)")
         if name == "run":
             p.add_argument("--deadline", help="stop starting jobs after this long (45m, 2h)")
             p.add_argument("--task-timeout", default="15m")
             p.add_argument("--executor", choices=["claude", "mock"], default="claude")
-            p.add_argument("--allow-bash", action="store_true",
-                           help="let editing jobs run shell commands (tests, builds)")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
     args = ap.parse_args(argv)
 
@@ -994,7 +986,7 @@ def main(argv=None) -> int:
         print(f"error: unknown model tier(s) {bad}; choose from {list(MODELS)}", file=sys.stderr)
         return 2
     calib = Calibration()
-    may_write = (s.is_git and not s.dirty) or args.unsafe_writes
+    may_write = s.is_git and not s.dirty
     per_kind, dropped = 5, 0
     while True:  # burn mode: widen the job pool until it can soak up the whole budget
         tasks = build_tasks(s, args.task, args.write_task, per_kind)
@@ -1008,8 +1000,7 @@ def main(argv=None) -> int:
         per_kind *= 2
     if dropped:
         why = "working tree is dirty" if s.is_git else "not a git repo (or no commits)"
-        print(f"note: {dropped} repo-editing jobs dropped: {why}. "
-              f"Commit/stash first, or pass --unsafe-writes.")
+        print(f"note: {dropped} repo-editing jobs dropped: {why}. Commit or stash first to allow them.")
     if not tasks:
         print("nothing to do here: no source files found. Add jobs with --task.")
         return 1
@@ -1047,8 +1038,7 @@ def main(argv=None) -> int:
     try:
         r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
                     deadline=time.time() + deadline_s if deadline_s is not None else None,
-                    task_timeout=task_timeout, allow_bash=args.allow_bash,
-                    unsafe_writes=args.unsafe_writes)
+                    task_timeout=task_timeout)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
