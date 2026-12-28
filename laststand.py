@@ -2287,7 +2287,7 @@ FAILED_RES = [re.compile(line, re.M) for line in (r"^(?![ \t]*=).*(?:\bFAIL|\bno
                                                   r"^.*(?:Error|\berror|\bERROR)\b.*$")]
 OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the last ones
 FLOOD = 100_000_000  # bytes that they may print
-LISTING = 1_000_000  # bytes that a command may print which lists what there is to do
+LISTING, LIST_TIME = 1_000_000, 300  # bytes that a command may print which lists what there is to do, and seconds
 
 
 def site_packages(path: tuple) -> list:
@@ -3374,7 +3374,7 @@ JOB = {
     "most": ("a whole number from 1 on", lambda value: a_number(value, 1)),
     "min-lines": ("a whole number from 0 on", lambda value: a_number(value, 0)),
     "difficulty": ("a number from 0 to 10", lambda value: a_measure(value, 10)),
-    "tokens": ("a whole number from 0 on", lambda value: a_number(value, 0)),
+    "tokens": ("a whole number from 1,000 to 999,999,999", lambda value: a_number(value, 1000)),
     "per-token": ("a number from 0 to 1,000", lambda value: a_measure(value, 1000)),
 }
 SOURCES = {"files": "path", "items": "1", "each": "1"}  # where jobs come from, and what is in the braces for each
@@ -3688,7 +3688,8 @@ def main(argv=None) -> int:
 def command(args, root: Path) -> int:
     began, s = time.time(), scan(root, args.exclude)
     s.only, s.skip = args.only, args.skip
-    find = functools.partial(find_targets, s, min(args.task_timeout, args.deadline or math.inf), args.cmd == "run")
+    limit = min(LIST_TIME, args.task_timeout, args.deadline or math.inf)
+    find = functools.partial(find_targets, s, limit, args.cmd == "run")
     s.test, told, theirs = args.test or "", "", ""
     # If nothing can be changed, there is nothing to test.
     changes = args.cmd == "scan" or args.write_task or args.max_commits and any(

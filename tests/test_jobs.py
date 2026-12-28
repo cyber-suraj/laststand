@@ -254,6 +254,7 @@ def test_a_built_in_kind_can_be_changed(shop):
     ('[job.x]\nprompt = "x"\nvalue = true', "[job.x] value takes a number"),
     ('[job.x]\nprompt = "x"\ndifficulty = 1000', "[job.x] difficulty takes a number from 0 to 10"),
     ('[job.x]\nprompt = "x"\nmost = 0', "[job.x] most takes a whole number from 1 on"),
+    ('[job.x]\nprompt = "x"\ntokens = 0', "[job.x] tokens takes a whole number from 1,000 to 999,999,999, not 0"),
     ('[job.x]\nprompt = "x"\nwords = [1]', "[job.x] words takes a list of words"),
     ('[job.x]\nprompt = "x"\nsource = "files"', "[job.x] source: there is no such key"),
     ('[job."a b"]\nprompt = "x"', "[job.a b]: a kind of job needs a short name of small letters"),
@@ -599,3 +600,49 @@ def test_the_time_that_it_takes_counts_for_the_deadline(shop, work, monkeypatch)
     began = time.time()
     go(shop, "--deadline", "5m")
     assert began + 299 < ends[0] < began + 302
+
+
+def test_what_a_killed_scan_has_left_is_cleaned_up(shop, capsys):
+    listing(shop, 'print("x")\n')
+    left = laststand.Worktree(shop, laststand.state_dir(shop) / "bench", sh(shop, "rev-parse", "HEAD")).path
+    write(left, "big.bin", "x")
+    assert not only_checkout(shop) and chores(said(capsys, "scan", shop)[1]) == ["chore: x"]
+    assert not left.exists() and nothing_left(shop)
+
+
+def test_it_gets_five_minutes_at_most(shop, capsys, monkeypatch):
+    """`scan` is something that people wait for."""
+    limits, options = [], (["scan"], ["run", "-b", "1M", "-y", "--no-test", "--deadline", "4m"])
+    monkeypatch.setattr(laststand.Bench, "listing", lambda self, k, limit: limits.append(limit) or ([], "nothing"))
+    listing(shop, "")
+    for given in options:
+        said(capsys, *given, shop, "--only", "chore")
+    assert limits == [300, 240]
+
+
+# ----------------------------------------------------------------- odd numbers, odd places
+
+@pytest.mark.parametrize("numbers", ["value = 0", "tokens = 1000\nper-token = 0", "value = 0\ntokens = 1000",
+                                     "difficulty = 0", "difficulty = 10", "value = 1000000", "per-token = 1000",
+                                     "tokens = 999999999"])
+def test_no_number_breaks_a_plan(shop, capsys, numbers):
+    """And no job is for free."""
+    ours(f'[job.x]\nprompt = "x"\n{numbers}\n'
+         f'[job.y]\nprompt = "{{path}}"\nfiles = ["*.py"]\nwrite = true\n{numbers}\n')
+    for budget in ("300", "2M", "$5"):
+        code, out = said(capsys, "plan", shop, "-b", budget, "--no-test", "--why")
+        assert code in (0, 1) and f"budget {budget if budget == '$5' else ''}" in out
+    s = scan(shop)
+    laststand.find_targets(s)
+    tasks = build_tasks(s)
+    laststand.price(tasks, "", laststand.parse_budget("2M"), ["haiku", "opus"], laststand.Calibration())
+    assert min(o.tokens for t in tasks for o in t.options) >= 1000
+    assert min(o.cost for t in tasks for o in t.options) >= 25
+
+
+def test_before_the_first_commit(tmp_path, capsys):
+    write(tmp_path / "new", "a.py", BODY)
+    sh(tmp_path / "new", "init", "-q")
+    ours('[job.list]\nitems = ["a.py", "b"]\nprompt = "{1}"\n[job.look]\nfiles = ["*.py"]\nprompt = "{path}"\n')
+    code, out = said(capsys, "scan", tmp_path / "new")
+    assert code == 0 and " list: a.py\n" in out and " list: b\n" in out and " look: a.py\n" in out
