@@ -887,3 +887,79 @@ def test_the_question_on_a_real_terminal(shop, trap):
         assert all(re.fullmatch(r"  \| .{1,55}", line) for line in command)
         assert "".join(line[4:] for line in command) == long
         assert sum(line.startswith("Do you agree") for line in lines) == 1
+
+
+# ----------------------------------------------------------------- a file to begin with
+
+def test_init_writes_an_example(shop, capsys):
+    before = said(capsys, "scan", shop, "--skip", "review")
+    code, out = said(capsys, "init", shop)
+    file = shop / "laststand.toml"
+    assert code == 0 and out == f"{file} is an example. Nothing in it counts before you remove the # in front of it\n"
+    assert laststand.read_file(file, "", own=False) == {}
+    file.write_text(file.read_text(encoding="utf-8").replace("# ", "#  "), encoding="utf-8")
+    code, out = said(capsys, "init", shop)
+    assert code == 2 and out == f"error: {file} is there already\n" and "#  What" in file.read_text(encoding="utf-8")
+    after = said(capsys, "scan", shop, "--skip", "review")
+    assert after[1].replace(", 1 files with uncommitted changes", "") == before[1]
+
+
+def test_all_of_the_example_is_right(shop, asked):
+    """Each of its settings, once the # is gone, and each table alone."""
+    lines = laststand.EXAMPLE.splitlines()
+    assert all(re.fullmatch(r"(# .*|#[^ #].*|)", line) for line in lines) and max(map(len, lines)) <= 120
+    text = "\n".join(line.removeprefix("#") for line in lines if not line.startswith("# "))
+    theirs(shop, text)
+    args, _ = asked(True)
+    assert args.files == ("laststand.toml (exclude, skip, max-commits, code, goal, test, [job.docstrings], "
+                          "[job.lint-fix])")
+    for table in re.findall(r"^\[job.*?(?=\n\n|\Z)", text, re.M | re.S):
+        theirs(shop, table)
+        assert asked(True)[0].files.count("[job.") == 1
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="a link needs special rights there")
+def test_init_does_not_write_through_a_link(shop, tmp_path, capsys):
+    (shop / "laststand.toml").symlink_to(tmp_path / "elsewhere")
+    assert said(capsys, "init", shop)[0] == 2 and not (tmp_path / "elsewhere").exists()
+
+
+# ----------------------------------------------------------------- the examples
+
+EXAMPLES = sorted((Path(laststand.__file__).resolve().parent / "examples").glob("*.toml"))
+# What a program of this name would print, and the jobs that come of it
+PRINTS = {
+    "ruff": ("api/orders.py:1:5: E741 Ambiguous name\nstock.py:3:9: F841 Unused\napi/orders.py:9:1: E302 Two lines\n",
+             {"Fix lint findings in api/orders.py": "api/orders.py:1:5: E741 Ambiguous name; api/orders.py:9:1: E302",
+              "Fix lint findings in stock.py": "does: stock.py:3:9: F841 Unused;\n"}),
+    "npx": ("web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+            {"Fix web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.": "TS2322"}),
+    "gh": ("7\tWrong total\tSteps:\\n1. Buy {2} apples\n9\tCrash\t\n",
+           {"Look into #7: Wrong total": "Text: Steps:\\n1. Buy {2} apples\n", "Look into #9: Crash": "Text: "}),
+}
+
+
+@pytest.mark.parametrize("file", EXAMPLES, ids=lambda file: file.stem)
+def test_the_examples_work(shop, asked, tmp_path, monkeypatch, file):
+    text = file.read_text(encoding="utf-8")
+    [(kind, table)] = laststand.tomllib.loads(text)["job"].items()
+    assert kind == file.stem and text.startswith("# ")
+    theirs(shop, text)
+    assert asked(True)[0].files == f"laststand.toml ([job.{kind}])"  # it can stand in either file
+    (shop / "laststand.toml").unlink()
+    if "each" not in table:
+        about = {"docstrings": ["api/orders.py"], "translations": ["locale/fr.po", "locale/de.po"]}
+        ours(text)
+        assert [t.file for t in offered(shop, kind)] == about.get(kind, [""])
+        return
+    if laststand.WINDOWS:
+        pytest.skip("the programs in here are shell scripts")
+    program = table["each"].split()[0]
+    write(tmp_path, f"bin/{program}", f"#!/bin/sh\ncat <<'EOF'\n{PRINTS[program][0]}EOF\n")
+    (tmp_path / "bin" / program).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    ours(text)
+    jobs = {t.title: t for t in offered(shop, kind)}
+    assert jobs.keys() == PRINTS[program][1].keys()
+    for title, said_ in PRINTS[program][1].items():
+        assert said_ in jobs[title].prompt and bool(jobs[title].file) == (program != "gh")

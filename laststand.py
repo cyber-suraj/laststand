@@ -3669,6 +3669,57 @@ def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
                                                              for option, value in found.items()})
 
 
+EXAMPLE = """\
+# What laststand should know about this repository. All of it is an example: remove the # in front of what you want.
+# https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md explains it.
+
+#[settings]
+
+# Files that no job may change, written as in a .gitignore:
+#exclude = ["*.lock", "/docs/api/", "migrations/"]
+
+# Kinds of jobs that nobody wants here. `laststand scan` shows what there is:
+#skip = ["ci", "deps"]
+
+# So many commits for each run at most, because somebody has to review them:
+#max-commits = 8
+
+# More types of files that are source code:
+#code = [".vue"]
+
+# What follows only counts once whoever runs laststand has seen it, and has agreed.
+
+# What matters most, in a few English words:
+#goal = "tests and types"
+
+# The command that runs the tests. Only work that passes lands:
+#test = "make check"
+
+# A kind of job of your own, one for each file that matches:
+#[job.docstrings]
+#files = ["src/**/*.py"]
+#prompt = "Add the docstrings that are missing in `{path}`. Change nothing else."
+#write = true
+
+# Another one, for each line that a command prints:
+#[job.lint-fix]
+#each = "ruff check -q --output-format concise . | cut -d: -f1 | sort -u"
+#title = "Fix lint findings in {1}"
+#prompt = "Fix every ruff finding in `{1}`. Do not change behaviour."
+#write = true
+"""
+
+
+def init(root: Path) -> None:
+    path = root / "laststand.toml"
+    try:
+        with path.open("x", encoding="utf-8") as fh:  # never over one that is there, nor through a link
+            fh.write(EXAMPLE)
+    except FileExistsError:
+        raise RuntimeError(f"{path} is there already") from None
+    print(f"{path} is an example. Nothing in it counts before you remove the # in front of it")
+
+
 # ----------------------------------------------------------------- command line
 
 def command_line() -> argparse.ArgumentParser:
@@ -3726,6 +3777,8 @@ def command_line() -> argparse.ArgumentParser:
             p.add_argument("--executor", choices=["claude", "mock"],
                            help="mock: go through the whole run without spending or changing anything")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
+    text = "write an example of a laststand.toml into the repository"
+    sub.add_parser("init", help=text, description=text).add_argument("repo", nargs="?", default=".", help="where to")
     return ap
 
 
@@ -3759,6 +3812,9 @@ def main(argv=None) -> int:
         return 2
     try:
         with stoppable():
+            if typed["cmd"] == "init":
+                init(root)
+                return 0
             args = settings(typed, root, agree if sys.stdin.isatty() and sys.stdout.isatty() else None)
             if args.cmd != "scan" and not args.budget:
                 raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
