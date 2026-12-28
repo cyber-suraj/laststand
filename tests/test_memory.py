@@ -382,10 +382,14 @@ def test_what_a_run_has_changed_itself_does_not_count_even_if_git_has_forgotten_
 
 # ------------------------------------------------------------ which runs count
 
-def test_a_run_that_only_pretended_does_not_count(shop, calib):
+def test_a_run_that_only_pretended_does_not_count(shop, calib, monkeypatch):
     s = scan(shop)
     r = execute(s, build_tasks(s), parse_budget("20M"), calib, "", ["opus"], executor="mock", **QUIET)
     assert {j["id"] for j in r["jobs"]} >= set(offered(shop)[0]) and not offered(shop)[1]
+    [done] = do(shop, calib, monkeypatch, "security")["jobs"]
+    execute(s, build_tasks(s), parse_budget("20M"), calib, "", ["opus"], executor="mock", **QUIET)
+    monkeypatch.setattr(laststand, "RUNS", 1)
+    assert [*offered(shop)[1]] == [done["id"]]
 
 
 @pytest.mark.parametrize("text", [
@@ -407,11 +411,11 @@ def test_a_record_that_is_not_whole_does_not_matter(shop, calib, monkeypatch, te
     assert not (shop / "x").exists()
 
 
-def test_a_run_whose_commits_have_no_proper_name_is_not_believed(shop, calib, monkeypatch):
+def test_a_run_whose_commits_or_branch_have_no_proper_name_is_not_believed(shop, calib, monkeypatch):
     """git would take the first one for an option."""
     r = do(shop, calib, monkeypatch, "security")
     [file] = laststand.state_dir(shop).glob("run-*.json")
-    for name, value in (("base", "--output=x"), ("tip", "HEAD")):
+    for name, value in (("base", "--output=x"), ("tip", "HEAD"), ("branch", "main"), ("branch", "laststand/1 --all")):
         write(file.parent, file.name, json.dumps({**r, name: value}))
         assert r["jobs"][0]["id"] in offered(shop)[0] and not (shop / "x").exists()
 
@@ -1024,6 +1028,7 @@ def test_there_is_nothing_to_save_in_a_copy_that_no_job_has_seen(shop, calib, mo
     assert said == kept == [] and only_checkout(shop) and not list(bench.iterdir())
 
 
+@pytest.mark.skipif(WINDOWS, reason="git deletes them there")
 def test_a_run_that_was_killed_while_it_deleted_its_copies_has_left_nothing(shop, calib, monkeypatch):
     """Files that are missing in there would pass for work."""
     def cut_off(path, **_):
@@ -1031,7 +1036,6 @@ def test_a_run_that_was_killed_while_it_deleted_its_copies_has_left_nothing(shop
             file.unlink()
         raise KeyboardInterrupt
     with monkeypatch.context() as during:
-        during.setattr(laststand, "WINDOWS", False)  # there, git deletes them
         during.setattr(laststand.shutil, "rmtree", cut_off)
         with pytest.raises(KeyboardInterrupt):
             do(shop, calib, monkeypatch, "todo")
