@@ -10,6 +10,7 @@ re-planning after every job using the real spend.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import functools
 import hashlib
 import json
@@ -17,12 +18,19 @@ import math
 import os
 import re
 import shlex
+import signal
 import statistics
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 VERSION = "0.1.0"
 STATE_DIR = ".laststand"
@@ -157,6 +165,55 @@ def printable(text: str) -> str:
     """Drop control and invisible characters: text that a model or a repo wrote must not
     be able to drive the terminal it is shown in."""
     return "".join(c for c in text if c in "\n\t" or c.isprintable())
+
+
+def say(text: str = "") -> None:
+    """print() that arrives at once and survives a closed terminal: the run must still clean up."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python fails at exit
+
+
+STOP_SIGNALS = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)]
+
+
+@contextlib.contextmanager
+def stoppable():
+    """Ctrl-C, `kill` and a closed terminal all end a run through the same clean-up, exactly once:
+    further signals are ignored, so that they cannot cut the clean-up short."""
+    stopping = []
+
+    def stop(*_):
+        if not stopping:  # a second signal can already be pending when the first is handled
+            stopping.append(True)
+            for sig in STOP_SIGNALS:
+                signal.signal(sig, signal.SIG_IGN)
+            raise KeyboardInterrupt
+    before = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
+@contextlib.contextmanager
+def run_lock(root):
+    """One run per repository at a time. The system drops the lock when the process ends, however
+    it ends, so there is never a stale one."""
+    common = git(root, "rev-parse", "--git-common-dir") if _git_can_protect(root) else ""
+    folder = Path(root) / (common or STATE_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / "laststand.lock", "a") as fh:
+        try:
+            if fcntl:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RuntimeError("another laststand run is using this repository") from None
+        yield
 
 
 @dataclass
@@ -803,7 +860,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 
 def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
             mode: str = "burn", executor: str = "claude", deadline: float | None = None,
-            task_timeout: float = 900, say=print, approved: dict | None = None) -> dict:
+            task_timeout: float = 900, say=say, approved: dict | None = None) -> dict:
     """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan.
     `approved` (job id -> model tiers) is what the user saw and agreed to. Nothing else runs."""
     root = Path(s.root)
@@ -849,6 +906,16 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         """Move every stray change into a stash. True when the tree is clean again."""
         git(root, *ident, "stash", "push", "-u", "-q", "-m", label)
         return not dirty_paths(root)
+
+    def save(stop: str, code: int) -> dict:
+        """The run record and the report. Written after every job: even a killed run leaves them."""
+        r = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
+                 budget=budget.total, spent=round(budget.spent, 4), stop=stop, exit=code, branch=work,
+                 value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
+                 jobs=log, skipped=[t.title for t in pending.values()] + held_back)
+        (state / f"run-{stamp}.json").write_text(json.dumps(r, indent=2))
+        (state / f"report-{stamp}.md").write_text(render_report(r, budget))
+        return dict(r, report=f"{STATE_DIR}/report-{stamp}.md")
 
     price(tasks, goal, budget, models, calib)
     allowed = allowed_tiers(tasks, mode) if approved is None else approved
@@ -950,6 +1017,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             entry["status"] = status
             done_per_kind[task.kind] = done_per_kind.get(task.kind, 0) + 1
             say(f"  {status}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
+            save("still running", 1)
             if stuck:
                 stop, code = "could not park a job's stray changes; stopped to protect the repo", 1
                 break
@@ -983,13 +1051,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             stop += " | " + note
     if not code and not any(j["status"].startswith("ok") for j in log):
         code = 1  # nothing was delivered
-    summary = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
-                   budget=budget.total, spent=round(budget.spent, 4), stop=stop, exit=code, branch=work,
-                   value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
-                   jobs=log, skipped=[t.title for t in pending.values()] + held_back)
-    (state / f"run-{stamp}.json").write_text(json.dumps(summary, indent=2))
-    (state / f"report-{stamp}.md").write_text(render_report(summary, budget))
-    summary["report"] = f"{STATE_DIR}/report-{stamp}.md"
+    summary = save(stop, code)
     if crash is not None:
         raise crash
     return summary
@@ -1075,6 +1137,20 @@ def main(argv=None) -> int:
     if not root.is_dir():
         print(f"error: {root} is not a directory", file=sys.stderr)
         return 2
+    if args.cmd != "run":
+        return command(args, root)
+    try:
+        with run_lock(root), stoppable():  # before the scan: never plan from another run's work branch
+            return command(args, root)
+    except KeyboardInterrupt:  # before the first job; during one, execute() handles it
+        say("interrupted, nothing was started")
+        return 130
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+def command(args, root: Path) -> int:
     s = scan(root)
     if args.cmd == "scan":
         tasks = build_tasks(s)
@@ -1158,21 +1234,17 @@ def main(argv=None) -> int:
         question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}? [y/N] "
         if input(question).strip().lower() not in ("y", "yes"):
             return 1
-    print()
-    try:
-        r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
-                    deadline=time.time() + deadline_s if deadline_s is not None else None,
-                    task_timeout=task_timeout,
-                    approved={t.id: allowed[t.id] for t, _ in picks + standby})
-    except RuntimeError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    say()
+    r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
+                deadline=time.time() + deadline_s if deadline_s is not None else None,
+                task_timeout=task_timeout,
+                approved={t.id: allowed[t.id] for t, _ in picks + standby})
     ok = sum(1 for j in r["jobs"] if j["status"].startswith("ok"))
-    print(f"\ndone: {ok}/{len(r['jobs'])} jobs ok | spent {budget.fmt(r['spent'])} of "
-          f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
+    say(f"\ndone: {ok}/{len(r['jobs'])} jobs ok | spent {budget.fmt(r['spent'])} of "
+        f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
     if r["branch"]:
-        print(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
-    print(f"report: {root / r['report']}")
+        say(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
+    say(f"report: {root / r['report']}")
     return r["exit"]
 
 

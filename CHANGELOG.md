@@ -28,6 +28,9 @@ settled.
 
 - An API outage, a usage limit, a missing CLI or a rejected login stops the run at once, books no spend
   that did not happen, and says why. It used to fail every remaining job and charge each one's estimate.
+- Closing the terminal or sending SIGTERM ends a run as cleanly as Ctrl-C: partial changes parked, branch
+  restored, report written. The run record is also saved after every job.
+- A second run in the same repository is refused instead of fighting over the checkout.
 - `--mode conserve` is frugal again: it ran every job on the most expensive model.
 - `laststand run` exits non-zero when nothing was delivered or the run was cut short.
 - Commits no longer go through the repository's hooks or commit signing. One rejecting hook used to drop

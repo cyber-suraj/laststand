@@ -1286,3 +1286,83 @@ def test_programs_are_never_taken_from_the_repo_or_a_relative_path_entry(tmp_pat
     monkeypatch.setenv("PATH", laststand.os.pathsep.join(["", ".", "bin"]))
     assert laststand.find_tool(tool) is None
     laststand.find_tool.cache_clear()
+
+
+# ------------------------------------------------------------ signals, lock, run record
+
+RUNNER = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {root!r})
+import laststand
+def job(prompt, cwd, model, write, max_usd, timeout, tools=None):
+    (Path(cwd) / "half.py").write_text("x = 1\\n")
+    Path({flag!r}).write_text("started")
+    time.sleep(60)
+laststand.run_claude = job
+laststand.preflight = lambda: ("a test", "")
+sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y"]))
+"""
+
+
+def start_run(repo, tmp_path, **popen):
+    """A real `laststand run` in its own process, stopped in the middle of its first job."""
+    flag = tmp_path / "started"
+    code = RUNNER.format(root=str(Path(laststand.__file__).parent), flag=str(flag), repo=str(repo))
+    env = dict(laststand.os.environ, LASTSTAND_HOME=str(tmp_path / "home"))
+    p = subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.PIPE, text=True, **popen)
+    for _ in range(300):
+        if flag.exists() or p.poll() is not None:
+            break
+        laststand.time.sleep(0.05)
+    assert flag.exists(), p.communicate()
+    return p
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send these signals to another process")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_signal_restores_the_repo_and_still_writes_the_report(repo, tmp_path, name):
+    import signal
+    p = start_run(repo, tmp_path, stdout=subprocess.PIPE)
+    p.stdout.close()  # the terminal is gone: printing fails from now on
+    p.send_signal(getattr(signal, name))
+    p.send_signal(signal.SIGTERM)  # a second signal must not cut the cleanup short
+    p.wait(20)
+    assert p.returncode == 130, p.stderr.read()
+    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
+    assert run["stop"].startswith("interrupted") and len(run["jobs"]) == 1
+    assert list((repo / ".laststand").glob("report-*.md"))
+    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo)
+    assert "laststand-interrupted" in sh(repo, "stash", "list")
+
+
+def test_a_second_run_in_the_same_repo_is_refused(repo, tmp_path, capsys):
+    p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL)
+    try:
+        assert laststand.main(["run", str(repo / "src"), "-b", "2M", "--executor", "mock", "-y"]) == 2
+        assert "another laststand run" in capsys.readouterr().err
+    finally:
+        p.kill()
+        p.communicate()
+    with laststand.run_lock(repo):  # a killed run leaves no stale lock behind
+        pass
+
+
+def test_the_run_record_is_written_after_every_job(repo, calib, monkeypatch):
+    seen = []
+
+    def stub(*a, **k):
+        records = [json.loads(f.read_text()) for f in (repo / ".laststand").glob("run-*.json")]
+        seen.append([(r["stop"], len(r["jobs"]), r["spent"]) for r in records])
+        return Result(True, 1000, 0.01, "t")
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    s = scan(repo)
+    execute(s, [t for t in build_tasks(s) if not t.write], parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert seen[0] == [] and seen[1] == [("still running", 1, 1000)]
+
+
+def test_signal_handlers_are_put_back(repo):
+    import signal
+    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock", "-y"]) == 0
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before

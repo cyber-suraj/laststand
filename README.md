@@ -119,9 +119,10 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
   run, or be a file a job has just edited. Your hooks and CI run when you merge.
 - If git refuses to commit, the job is failed, its changes are parked, and the
   remaining editing jobs are dropped.
-- Ctrl-C or a crash: the running job is charged its estimate, its partial
-  changes are parked in a named stash, your branch is restored and the report
-  is still written.
+- Ctrl-C, `kill`, a closed terminal or a crash: the running job is charged its
+  estimate, its partial changes are parked in a named stash, your branch is
+  restored and the report is still written.
+- One run per repository at a time: a second one is refused.
 - A directory that git ignores (a project inside a dotfiles repo, say) cannot
   be protected by a commit or stash, so it is treated like a non-git
   directory: report jobs only.
