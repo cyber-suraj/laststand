@@ -40,7 +40,7 @@ def offered(root, **options):
 
 def run(root, calib, tasks, **options):
     s = scan(root)
-    return execute(s, tasks, parse_budget("20M"), calib, "", ["opus"], past=Past(s), **{**QUIET, **options})
+    return execute(s, tasks, parse_budget("20M"), calib, "", ["opus"], **{**QUIET, **options})
 
 
 def works(folder, prompt, live):
@@ -114,6 +114,69 @@ def test_what_was_done_is_offered_again_once_a_tenth_of_it_has_changed(shop, cal
     assert offered(shop)[0][again].file == "src/a.py"
 
 
+def test_more_than_the_last_run_is_remembered_but_not_all(shop, calib, monkeypatch):
+    for kind in ("security", "docs", "deps"):
+        do(shop, calib, monkeypatch, kind)
+    assert not {"security", "docs", "deps"} & {t.kind for t in offered(shop)[0].values()}
+    monkeypatch.setattr(laststand, "RUNS", 2)
+    assert {"security", "docs", "deps"} & {t.kind for t in offered(shop)[0].values()} == {"security"}
+
+
+@pytest.mark.parametrize("lines, back", [(0, False), (10, False), (30, True)])
+def test_what_the_user_changes_in_a_file_that_the_run_has_rewritten(shop, calib, monkeypatch, lines, back):
+    """Only that counts, and not what the run has made of it."""
+    def rewrite(folder, prompt, live):
+        write(folder, "src/a.py", LONG.replace("return", "yield"))
+    [t] = [t for t in offered(shop)[0].values() if t.kind == "bughunt" and t.file == "src/a.py"]
+    Team(monkeypatch, work=rewrite)
+    r = run(shop, calib, [t])
+    sh(shop, "merge", "-q", r["branch"])
+    if lines:
+        change(shop, "src/a.py", lines)
+    assert (t.id in offered(shop)[0]) == back
+
+
+def test_if_git_cannot_tell_what_has_changed_the_job_is_offered(shop, calib, monkeypatch):
+    def forget():
+        sh(shop, "reflog", "expire", "--expire=now", "--all")
+        sh(shop, "gc", "-q", "--prune=now")
+    [job] = do(shop, calib, monkeypatch, "security")["jobs"]
+    assert job["id"] not in offered(shop)[0]
+    sh(shop, "commit", "-q", "--amend", "-m", "nobody can compare this with what was there before")
+    forget()
+    assert job["id"] in offered(shop)[0]
+
+    def rewrite(folder, prompt, live):
+        write(folder, "src/a.py", LONG.replace("return", "yield"))
+    r = do(shop, calib, monkeypatch, "bughunt", work=rewrite)
+    [mine] = [j["id"] for j in r["jobs"] if j["files"]]
+    sh(shop, "merge", "-q", "--squash", r["branch"])
+    sh(shop, "commit", "-q", "-m", "all of it")
+    sh(shop, "branch", "-D", r["branch"])
+    change(shop, "src/a.py", 1)  # after the run has changed all the others
+    assert mine not in offered(shop)[0]
+    forget()
+    assert mine in offered(shop)[0]
+
+
+def test_lines_that_are_gone_count_as_well(shop, calib, monkeypatch):
+    r = do(shop, calib, monkeypatch, "bughunt")
+    sh(shop, "merge", "-q", r["branch"])
+    text = (shop / "src/a.py").read_text().splitlines(keepends=True)
+    write(shop, "src/a.py", "".join(text[30:]))
+    commit(shop)
+    assert [t.file for t in offered(shop)[0].values() if t.kind == "bughunt"] == ["src/a.py"]
+
+
+def test_of_a_file_that_git_takes_for_a_picture_any_change_counts(shop, calib, monkeypatch):
+    write(shop, ".gitattributes", "src/a.py -diff\n")
+    commit(shop)
+    do(shop, calib, monkeypatch, "bughunt", work=lambda *_: None)
+    change(shop, "src/a.py", 1)
+    change(shop, "src/b.py", 1)
+    assert [t.file for t in offered(shop)[0].values() if t.kind == "bughunt"] == ["src/a.py"]
+
+
 def test_a_job_of_the_user_is_never_left_out(shop, calib, monkeypatch):
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
     s = scan(shop)
@@ -171,6 +234,10 @@ def test_only_new_commits_are_reviewed(shop, calib, monkeypatch):
         assert title() == [f"Review last {n} commit{'s' * (n > 1)}"]
     [job] = [t for t in offered(shop)[0].values() if t.kind == "review"]
     assert "note1.txt" in job.prompt and "note2.txt" in job.prompt and "requirements.txt" not in job.prompt
+    for n in range(3, 13):
+        write(shop, f"note{n}.txt", "new\n")
+        commit(shop, f"note {n}")
+    assert title() == ["Review last 10 commits"]
 
 
 def test_uncommitted_changes_are_reviewed_once(shop, calib, monkeypatch):
@@ -202,8 +269,11 @@ def test_jobs_about_all_of_the_code_come_back_once_a_tenth_of_it_has_changed(sho
 def test_what_a_run_has_changed_itself_does_not_count_even_if_git_has_forgotten_it(shop, calib, monkeypatch):
     """After a squash and two weeks, the commits of the run are gone."""
     def rewrite(folder, prompt, live):
-        write(folder, "src/a.py", LONG.replace("return", "yield"))
-    r = do(shop, calib, monkeypatch, "refactor", "bughunt", work=rewrite)
+        for name in "abc":
+            if f"src/{name}.py" in prompt:
+                write(folder, f"src/{name}.py", LONG.replace("return", "yield"))
+    r = do(shop, calib, monkeypatch, "bughunt", work=rewrite)
+    assert [j["verdict"] for j in r["jobs"]] == ["unverified"] * 3
     sh(shop, "merge", "-q", "--squash", r["branch"])
     sh(shop, "commit", "-q", "-m", "all of it")
     sh(shop, "branch", "-D", r["branch"])
@@ -220,13 +290,29 @@ def test_a_run_that_only_pretended_does_not_count(shop, calib):
     assert {j["id"] for j in r["jobs"]} >= set(offered(shop)[0]) and not offered(shop)[1]
 
 
-@pytest.mark.parametrize("text", ["", "{", "[]", "null", '{"jobs": 3}', '{"base": "-x", "jobs": [{"id": 5}]}'])
+@pytest.mark.parametrize("text", [
+    "", "{", "[]", "null", "{}", dict(began="soon"), dict(began=None), dict(jobs=3), dict(jobs=None), dict(jobs=[3]),
+    dict(jobs=[{}]), dict(left=None), dict(base=5), dict(base="--output=x"), dict(tip="HEAD"), dict(branch=7),
+])
 def test_a_record_that_is_not_whole_does_not_matter(shop, calib, monkeypatch, text):
-    r = do(shop, calib, monkeypatch, "security")
+    """It is left out, and the others count."""
+    r = do(shop, calib, monkeypatch, "security", "todo")
     folder = laststand.state_dir(shop)
+    if isinstance(text, dict):
+        text = json.dumps({**json.loads((folder / f"run-{r['stamp']}.json").read_text("utf-8")), **text})
     write(folder, "run-20990101-000000.json", text)
     jobs, why = offered(shop)
-    assert r["jobs"][0]["id"] in why and "security" not in [t.kind for t in jobs.values()]
+    assert {j["id"] for j in r["jobs"]} <= set(why) and not {"security", "todo"} & {t.kind for t in jobs.values()}
+    assert not (shop / "x").exists()
+
+
+def test_a_run_whose_commits_have_no_proper_name_is_not_believed(shop, calib, monkeypatch):
+    """git would take the first one for an option."""
+    r = do(shop, calib, monkeypatch, "security")
+    [file] = laststand.state_dir(shop).glob("run-*.json")
+    for name, value in (("base", "--output=x"), ("tip", "HEAD")):
+        write(file.parent, file.name, json.dumps({**r, name: value}))
+        assert r["jobs"][0]["id"] in offered(shop)[0] and not (shop / "x").exists()
 
 
 def test_records_of_older_versions_are_left_alone(shop, calib, monkeypatch):
@@ -259,15 +345,15 @@ def test_a_file_that_waits_for_review_is_not_edited_from_another_folder_either(s
 def test_in_a_subfolder_a_tenth_is_a_tenth_as_well(shop, calib, monkeypatch):
     write(shop, "web/src/a.py", LONG + "# TODO: x\n")
     commit(shop)
-    r = do(shop / "web", calib, monkeypatch, "todo")
+    r = do(shop / "web", calib, monkeypatch, "todo", "security")
+    ids = {j["id"] for j in r["jobs"]}
     sh(shop, "merge", "-q", r["branch"])
-    assert not {j["id"] for j in r["jobs"]} & set(offered(shop / "web")[0])
-    change(shop, "web/src/a.py", 30)
-    assert "bughunt" in [t.kind for t in offered(shop / "web")[0].values()]
     change(shop, "src/a.py", 200)  # another one with the same name
-    sh(shop, "checkout", "-q", "HEAD~2", "--", "web")
+    assert len(ids) == 2 and not ids & set(offered(shop / "web")[0])
+    change(shop, "web/src/a.py", 30)
+    write(shop, "web/src/a.py", (shop / "web/src/a.py").read_text() + "# TODO: y\n")
     commit(shop)
-    assert "bughunt" in [t.kind for t in offered(shop / "web")[0].values()]
+    assert ids <= set(offered(shop / "web")[0])
 
 
 def test_the_newest_run_decides(shop, calib, monkeypatch):
@@ -343,11 +429,26 @@ def test_a_kind_with_none_of_four_verified_ranks_lower(shop, calib, monkeypatch)
     s = scan(shop)
     s.test = f'"{sys.executable}" tests/check.py'
     hunts = [t for t in build_tasks(s, per_kind=7) if t.kind == "bughunt"]
-    past = Past(s)
-    r = execute(s, hunts, parse_budget("20M"), calib, "", ["opus"], past=past, **QUIET)
+    r = execute(s, hunts, parse_budget("20M"), calib, "", ["opus"], **QUIET)
     assert [j["verdict"] for j in r["jobs"]] == ["parked"] * 4
-    assert order(shop, calib, past)[0] == "todo"  # the same run already knows it
     assert order(shop, calib, Past(scan(shop)))[0] == "todo"
+
+
+@pytest.mark.parametrize("parked, order", [(False, "bughunt a, bughunt b, todo c"),
+                                           (True, "bughunt a, todo c, bughunt b")])
+def test_a_run_learns_from_its_own_jobs_too(shop, calib, monkeypatch, parked, order):
+    """The second bug hunt is worth more than the TODOs, unless the first one could not land."""
+    Team(monkeypatch, work=works)
+    commit_as_usual = laststand.Worktree.commit
+
+    def commit_or_not(copy, message, tip):
+        if parked and message.endswith("bughunt a"):
+            raise laststand.Misfit("no")
+        return commit_as_usual(copy, message, tip)
+    monkeypatch.setattr(laststand.Worktree, "commit", commit_or_not)
+    r = run(shop, calib, [Task(f"{kind}-{n}", kind, f"{kind} {n}", f"src/{n}.py", 1000, write=True, file=f"src/{n}.py")
+                          for kind, n in (("bughunt", "a"), ("bughunt", "b"), ("todo", "c"))])
+    assert ", ".join(j["title"] for j in r["jobs"]) == order
 
 
 @pytest.mark.parametrize("take", ["all", "one", "none"])
@@ -373,6 +474,78 @@ def test_work_that_was_taken_over_on_another_branch_or_waits_on_a_server_is_not_
     sh(shop, "merge", "-q", f"origin/{r['branch']}")
     sh(shop, "switch", "-q", "main")
     assert [good for *_, good in Past(scan(shop)).fared] == [True] * 3
+
+
+def test_work_that_was_squashed_on_the_server_was_taken_over(shop, calib, monkeypatch):
+    """The user has fetched that, but has not merged it yet. The branch of the run is deleted there and here."""
+    r = do(shop, calib, monkeypatch, "todo")
+    sh(shop, "switch", "-q", "-c", "elsewhere")
+    sh(shop, "merge", "-q", "--squash", r["branch"])
+    sh(shop, "commit", "-q", "-m", "all of it (#1)")
+    sh(shop, "update-ref", "refs/remotes/origin/main", "elsewhere")
+    sh(shop, "switch", "-q", "main")
+    sh(shop, "branch", "-D", "elsewhere", r["branch"])
+    assert [good for *_, good in Past(scan(shop)).fared] == [True] * 3
+
+
+@pytest.mark.parametrize("take", ["first", "both", "second"])
+def test_two_jobs_that_have_changed_the_same_file(shop, calib, monkeypatch, take):
+    def job(folder, prompt, live):
+        file = folder / "src/a.py"
+        top, bottom = "return x + 1\n", "return x + 49\n"
+        old = top if "Resolve" in prompt or "TODO" in prompt else bottom
+        file.write_text(file.read_text().replace(old, f"return {len(prompt)}\n"))
+    tasks = [t for t in offered(shop)[0].values() if t.kind in ("bughunt", "todo") and t.file == "src/a.py"]
+    Team(monkeypatch, work=job)
+    r = run(shop, calib, tasks)
+    first, second = r["jobs"]
+    assert first["files"].keys() == second["files"].keys() == {"src/a.py"} and first["files"] != second["files"]
+    if take == "both":
+        sh(shop, "merge", "-q", "--squash", r["branch"])
+        sh(shop, "commit", "-q", "-m", "both")
+    else:
+        sh(shop, "cherry-pick", {"first": first, "second": second}[take]["commit"])
+    sh(shop, "branch", "-D", r["branch"])
+    fared = {kind: good for kind, _, good in Past(scan(shop)).fared}
+    # Alone, the second one leaves a file that no run has seen. That is the price for not asking the user.
+    assert fared == {first["kind"]: take != "second", second["kind"]: take == "both"}
+
+
+def test_the_state_from_before_the_run_does_not_count_as_taken_over(shop, calib, monkeypatch):
+    """A job has put a file back to what it was once."""
+    write(shop, "src/a.py", LONG)
+    sh(shop, "add", "-A")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+    sh(shop, "commit", "-q", "-m", "without a TODO")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    write(shop, "src/a.py", LONG + "# TODO: round\n")
+    commit(shop)
+    r = do(shop, calib, monkeypatch, "todo", work=lambda folder, prompt, live: write(folder, "src/a.py", LONG)
+           if "src/a.py" in prompt else None)
+    assert "unverified" in [j["verdict"] for j in r["jobs"]]
+    assert f"waits for your review on {r['branch']}" in offered(shop)[1].values() and not Past(scan(shop)).fared
+
+
+def test_all_runs_that_count_are_looked_at_from_their_beginning(shop, calib, monkeypatch):
+    first = do(shop, calib, monkeypatch, "todo")
+    sh(shop, "merge", "-q", first["branch"])
+    sh(shop, "branch", "-D", first["branch"])
+    second = do(shop, calib, monkeypatch, "security")
+    file = laststand.state_dir(shop) / f"run-{second['stamp']}.json"
+    file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "began": time.time() + 1000}), "utf-8")
+    assert [good for *_, good in Past(scan(shop)).fared] == [True] * 3
+
+
+def test_settings_that_change_how_git_names_files_change_nothing(shop, calib, monkeypatch):
+    write(shop, "web/src/a.py", LONG + "# TODO: x\n")
+    commit(shop)
+    sh(shop, "config", "diff.relative", "true")
+    sh(shop, "config", "diff.noprefix", "true")
+    r = do(shop / "web", calib, monkeypatch, "todo")
+    sh(shop, "merge", "-q", r["branch"])
+    assert [j["files"].keys() for j in r["jobs"]] == [{"web/src/a.py"}]
+    assert [good for *_, good in Past(scan(shop / "web")).fared] == [True]
+    assert not {j["id"] for j in r["jobs"]} & set(offered(shop / "web")[0])
 
 
 def test_a_repository_without_tests_does_not_drift_away_from_editing(shop, calib, monkeypatch):
@@ -470,6 +643,7 @@ def test_why_a_job_has_its_value_and_its_size(shop, calib, monkeypatch, capsys):
             "x 0.333 for how such jobs have gone here so far\n") in out
     assert out.count("as number 2 of its kind") == 1 and "for the goal" not in out and "x 3 as measured" in out
     monkeypatch.setattr(laststand, "Past", lambda *a, **k: past)
+    assert "x 0.333 for how such jobs have gone here so far\n" in cli(capsys, "plan", shop, "-b", "20M", "--why")[1]
     out = cli(capsys, "plan", shop, "-b", "20M", "-g", "fix the bugs", "--why")[1]
     assert out.count("\n    value ") == out.count(" tokens = ") >= 5 and "x 3 for the goal" in out  # `fix` and `bugs`
 
@@ -544,6 +718,27 @@ def test_a_copy_cannot_lead_git_to_another_repository(shop, calib, monkeypatch, 
     _, said, kept = next_run(shop, calib, monkeypatch)
     assert picture(shop) == before and only_checkout(shop) and len(said) == 1 and "S-left-1.patch" in kept
     assert sh(home, "ls-files") == ""
+
+
+def test_what_has_landed_only_in_part_is_saved(shop, calib, monkeypatch):
+    with monkeypatch.context() as during:
+        during.setattr(laststand, "drop_worktree", lambda *_: None)
+        do(shop, calib, monkeypatch, "todo")
+    [copy] = laststand.state_dir(shop).glob("work/*")  # the last job has changed a file in there, and it has landed
+    write(copy, "src/late.py", "what the session has still written\n")
+    _, said, kept = next_run(shop, calib, monkeypatch)
+    assert len(said) == 1 and kept == ["S-left-1.patch"] and only_checkout(shop)
+
+
+def test_a_filter_that_does_not_work_does_not_keep_the_work_from_being_saved(shop, calib, monkeypatch):
+    write(shop, ".gitattributes", "*.bin filter=broken\n")
+    commit(shop)
+    sh(shop, "config", "filter.broken.clean", "false")
+    sh(shop, "config", "filter.broken.required", "true")
+    killed(shop, lambda copy: write(copy.path, "data.bin", "paid for\n"))
+    r, said, kept = next_run(shop, calib, monkeypatch)
+    assert len(said) == 1 and kept == ["S-left-1"] and only_checkout(shop)
+    assert (laststand.state_dir(shop) / "out" / f"{r['stamp']}-left-1/data.bin").read_text() == "paid for\n"
 
 
 def test_what_cannot_be_saved_stays_until_it_can(shop, calib, monkeypatch):

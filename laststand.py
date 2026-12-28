@@ -899,10 +899,10 @@ class Past:
         self.here, runs = git(s.root, "rev-parse", "--show-prefix"), []
         # By their time. A second run within a second has "-2" behind that.
         for file in sorted(state_dir(s.root).glob("run-*.json"), key=lambda f: f.stem.split("-"), reverse=True):
-            with contextlib.suppress(OSError, ValueError, LookupError, TypeError):  # not one of ours, or not whole
+            with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError):  # not a whole one
                 r = json.loads(file.read_text(encoding="utf-8"))
-                if not r["mock"] and int(r["began"]) and all(
-                        re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip")):
+                r.update(began=int(r["began"]), left=dict(r["left"]))
+                if not r["mock"] and all(re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip")):
                     runs.append(r)
             if len(runs) == RUNS:
                 break
@@ -911,11 +911,11 @@ class Past:
         ours = [r["branch"] for r in runs if r["branch"]]
         refs = git(s.root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines()
         # A commit that was squashed or cherry-picked has another name. But it leaves the same files.
-        log = git(s.root, "-c", "diff.relative=false", "log", "--raw", "-z", "--no-abbrev", "--no-renames",
-                  "--format=%H", f"--since={min(int(r['began']) for r in runs)}", "HEAD",
-                  *(f"--exclude={name}" for name in ours), "--branches",
-                  *(f"--exclude=*/{name}" for name in ours), "--remotes")
-        arrived = {*log.split("\0"), *((path, blob) for blob, path in ONE_FILE.findall(log))}
+        arrived = {(path, blob) for blob, path in ONE_FILE.findall(git(
+            s.root, "-c", "diff.relative=false", "log", "--raw", "-z", "--no-abbrev", "--no-renames", "--format=",
+            f"--since={min(r['began'] for r in runs)}", "HEAD",
+            *(f"--exclude={name}" for name in ours), "--branches",
+            *(f"--exclude=*/{name}" for name in ours), "--remotes"))}
         for r in reversed(runs):  # the newest one has the last word
             with contextlib.suppress(LookupError, TypeError, AttributeError):
                 self.learn(r, arrived, any(ref.endswith(f"/{r['branch']}") for ref in refs))
@@ -923,14 +923,14 @@ class Past:
             self.done, self.waiting = {}, {}
 
     def learn(self, r: dict, arrived: set, there: bool) -> None:
-        """From the record of a run. `arrived` has the commits, and the files in them, that are in any branch but those
-        of laststand. `there` says whether the branch of this run still is."""
+        """From the record of a run. `arrived` has the files, (path, blob), that commits in all branches but those of
+        laststand have left since. `there` says whether the branch of this run still is."""
         for j in r["jobs"]:
             fate = j["verdict"]
             if j["commit"]:
                 self.landed.update(j["files"].items())
                 versions = [*j["files"].items(), *((path, r["left"].get(path)) for path in j["files"])]
-                if j["commit"] in arrived or not arrived.isdisjoint(versions):
+                if not arrived.isdisjoint(versions):
                     fate = "kept"
                 elif there:
                     self.waiting.update(dict.fromkeys(j["files"], r["branch"]))
@@ -962,7 +962,7 @@ class Past:
             reasons[why] = reasons.get(why, 0) + 1
         return [f"{n} job{'s' * (n > 1)}: {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])]
 
-    def why_not(self, tid: str, key: str, about: dict, write: bool) -> str:
+    def why_not(self, tid: str, key: str, about: dict) -> str:
         """Why a job is not offered again, or "". `about` says how many lines each file has that it would look at."""
         if tid in self.done:
             run, fate = self.done[tid]
@@ -971,7 +971,7 @@ class Past:
             if sum(self.changed(run, self.here + path) for path in about) <= LITTLE * sum(about.values()):
                 day = time.strftime("%Y-%m-%d", time.localtime(run["began"]))
                 return f"done on {day}, and little has changed since"
-        branch = self.waiting.get(self.here + key) if write else None
+        branch = self.waiting.get(self.here + key)
         return f"{branch} has changed the same file, and waits for your review" if branch else ""
 
     def changed(self, run: dict, path: str) -> float:
@@ -1018,7 +1018,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         k = KINDS[kind]
         is_write = k.write if write is None else write
         tid = job_id(kind, key)
-        if about is not None and (why := past.why_not(tid, key, about, is_write)):
+        if about is not None and (why := past.why_not(tid, key, about)):
             past.skipped[tid] = title, why
             return
         body = prompt if prompt is not None else PROMPTS[kind].format(path=path or key)
@@ -1648,9 +1648,7 @@ def left_behind(root, path: Path) -> Worktree | None:
                 return None
             (note.parent / "index.lock").unlink(missing_ok=True)  # git was killed as well
             gitdir = str(note.parent.resolve())
-            copy = Worktree(root, path, git(root, f"--git-dir={gitdir}", "rev-parse", "HEAD", check=True), gitdir)
-            copy.patience = PATIENCE
-            return copy
+            return Worktree(root, path, git(root, f"--git-dir={gitdir}", "rev-parse", "HEAD", check=True), gitdir)
     return None  # git has let go of it, and only does that once a run is through with it
 
 
@@ -2039,14 +2037,14 @@ class Run:
     def __init__(self, s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
                  mode: str = "burn", executor: str = "claude", deadline: float | None = None,
                  task_timeout: float = 900, say=say, approved: dict | None = None, workers: int = 1,
-                 max_commits: int = MAX_COMMITS, past: Past | None = None):
+                 max_commits: int = MAX_COMMITS):
         """`approved` (job id -> model tiers) is what the user saw and agreed to. Nothing else runs."""
         self.s, self.budget, self.calib, self.goal, self.models, self.mode = s, budget, calib, goal, models, mode
         self.mock, self.deadline, self.task_timeout = executor == "mock", deadline, task_timeout
         self.say, self.workers, self.root, self.state = say, workers, Path(s.root), state_dir(s.root)
         (self.state / "out").mkdir(parents=True, exist_ok=True)
         first = time.strftime("%Y%m%d-%H%M%S")  # a second run can start within the same second
-        self.past, self.began, self.left = past or Past(s), time.time(), {}  # path -> blob, as this run leaves it
+        self.past, self.began, self.left = Past(s), time.time(), {}  # path -> blob, as this run leaves it
         self.stamp = next(stamp for n in itertools.count(1) if not (
             self.state / f"run-{(stamp := first if n == 1 else f'{first}-{n}')}.json").exists())
         if not (self.mock or s.is_git):  # without git, nothing would keep an edit apart from the user's own work
@@ -2929,7 +2927,7 @@ def command(args, root: Path) -> int:
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
                 deadline=time.time() + deadline_s if deadline_s is not None else None,
-                task_timeout=task_timeout, workers=workers, max_commits=args.max_commits, past=past,
+                task_timeout=task_timeout, workers=workers, max_commits=args.max_commits,
                 approved={t.id: allowed[t.id] for t, _ in picks + standby})
     say(f"\ndone: {counts(r['jobs'])} | spent {budget.fmt(r['spent'])} of "
         f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
