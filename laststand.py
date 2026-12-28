@@ -476,9 +476,11 @@ def _git(root, *args: str, patience: float = math.inf, **env) -> subprocess.Comp
 
 
 def git_top(root, limit: int, *args: str, **env) -> str:
-    """The first characters of what git prints. The rest is never read: a tiny repository can make it huge."""
+    """The first characters of what git prints. The rest is never read: a tiny repository can make it huge. In commits,
+    files of more than 5 MB are not compared line by line. That takes a while, and nobody could review it."""
     if not find_tool("git"):
         return ""
+    args = ("-c", "core.bigFileThreshold=5m", *args)
     with subprocess.Popen(**_git_call(root, args, env), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
         try:
             return p.stdout.read(limit)
@@ -831,7 +833,7 @@ def uncommitted(root) -> str:
     with tempfile.TemporaryDirectory() as folder:
         index = Path(folder) / "index"
         with contextlib.suppress(OSError):
-            shutil.copyfile(Path(root) / git(root, "rev-parse", "--git-path", "index"), index)
+            shutil.copy2(Path(root) / git(root, "rev-parse", "--git-path", "index"), index)  # with its time
         if shows_new_files(root):
             git(root, "add", "--intent-to-add", ".", GIT_INDEX_FILE=str(index))
         return git_top(root, DIFF_LIMIT, "diff", *PLAIN_DIFF, "-D", "HEAD", *NO_SECRETS, GIT_INDEX_FILE=str(index))

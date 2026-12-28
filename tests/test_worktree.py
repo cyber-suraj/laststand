@@ -1,4 +1,5 @@
 """Jobs run in a working copy of their own. Whatever they do there, the user's checkout stays as it is."""
+import os
 import sys
 from pathlib import Path
 
@@ -339,6 +340,28 @@ def test_folders_that_are_too_deep_do_not_cost_the_report(repo, calib, monkeypat
     assert run(repo, calib)["exit"] == 0
     [r] = records(repo)
     assert r["jobs"]
+
+
+def test_the_review_of_recent_commits_only_gets_the_name_of_a_huge_file(repo):
+    """git needs ten seconds to compare two versions of a data file of 60 MB, and nobody could review that."""
+    for text in ("[]\n", "{}\n"):
+        (repo / "data.json").write_text(text * 1_800_000)
+        sh(repo, "add", "-A")
+        sh(repo, "commit", "-q", "-m", "data")
+    prompt = review_prompt(repo)
+    assert "Binary files a/data.json and b/data.json differ" in prompt and "+{}" not in prompt
+
+
+def test_a_change_right_after_the_last_commit_is_reviewed(repo):
+    """git goes by the size and the time of a file, unless its own notes are not any newer."""
+    sh(repo, "config", "core.trustctime", "false")  # that one cannot be set here, and is another second now and then
+    for text in ("x = 1\n", "x = 2\n"):
+        (repo / "src/beta.py").write_text(text)
+        os.utime(repo / "src/beta.py", (1_700_000_000, 1_700_000_000))
+        if text == "x = 1\n":
+            sh(repo, "commit", "-q", "-am", "one")
+    os.utime(repo / ".git/index", (1_700_000_000, 1_700_000_000))
+    assert "+x = 2" in review_prompt(repo)
 
 
 def test_the_review_of_uncommitted_changes_has_new_files_but_no_secrets(repo):

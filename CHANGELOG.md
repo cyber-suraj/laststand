@@ -49,6 +49,11 @@ settled.
 - Estimates are corrected for each model by itself, as soon as there are jobs with it.
 - A full disk can no longer leave half a report or half a run record.
 
+### Fixed
+
+- The review of uncommitted changes missed a change that was made within a second of the last commit.
+- `scan` and `plan` no longer take ten seconds longer if one of the last commits has changed a data file of 60 MB.
+
 ## [0.1.2] - 2026-12-28
 
 laststand is on [PyPI](https://pypi.org/project/laststand/):
