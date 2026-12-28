@@ -304,18 +304,40 @@ def find_tool(name: str) -> str | None:
     return None
 
 
+# For every git call. No program that a repository names in its settings may run, nothing may wait for somebody
+# to type a passphrase, and git must not get in the way of the user, who may be using it here at the same time.
+GIT_SETTINGS = {"core.fsmonitor": "false", "safe.bareRepository": "explicit", "log.showSignature": "false",
+                "commit.gpgSign": "false", "maintenance.auto": "false", "core.quotePath": "false"}
+# A diff must not go through the user's own viewers either: some of them decrypt.
+PLAIN_DIFF = ("--no-ext-diff", "--no-textconv", "--submodule=short", "--no-color")
+DIFF_LIMIT = 200_000  # characters of a diff that go into a prompt
+
+
+def _git_call(root, args, env) -> dict:
+    """The arguments for subprocess. Hooks are off, too: one could reject or rewrite a job's commit, or be a
+    file that a job has just edited."""
+    settings = {**GIT_SETTINGS, "core.hooksPath": HOME / "no-hooks"}
+    return dict(args=[find_tool("git") or "git", "-C", str(root), "--no-optional-locks",
+                      *(x for name, value in settings.items() for x in ("-c", f"{name}={value}")), *args],
+                env={**os.environ, **env}, encoding="utf-8", errors="replace")
+
+
 def _git(root, *args: str, **env):
-    """Raw git call. None when git itself cannot be run.
-    Hooks and signing are off: a hook could reject or rewrite a job's commit, or be a file
-    that a job has just edited, and signing can wait for a passphrase nobody will type.
-    Optional locks are off: the user may be using git here at the same time."""
-    exe = find_tool("git")
-    quiet = ("--no-optional-locks", "-c", f"core.hooksPath={HOME / 'no-hooks'}", "-c", "commit.gpgsign=false")
+    """Raw git call. None when git itself cannot be run."""
     try:
-        return exe and subprocess.run([exe, "-C", str(root), *quiet, *args], capture_output=True,
-                                      encoding="utf-8", errors="replace", env={**os.environ, **env})
+        return find_tool("git") and subprocess.run(**_git_call(root, args, env), capture_output=True)
     except OSError:
         return None
+
+
+def git_top(root, limit: int, *args: str, **env) -> str:
+    """The first characters of what git prints. The rest is never read: a tiny repository can make it huge."""
+    if not find_tool("git"):
+        return ""
+    with subprocess.Popen(**_git_call(root, args, env), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        text = p.stdout.read(limit)
+        p.kill()
+    return text
 
 
 def git(root, *args: str, check: bool = False, **env) -> str:
@@ -512,7 +534,7 @@ def uncommitted(root) -> str:
             shutil.copyfile(Path(root) / git(root, "rev-parse", "--git-path", "index"), index)
         if shows_new_files(root):
             git(root, "add", "--intent-to-add", ".", GIT_INDEX_FILE=str(index))
-        return git(root, "diff", "-D", "--no-color", "HEAD", *NO_SECRETS, GIT_INDEX_FILE=str(index))
+        return git_top(root, DIFF_LIMIT, "diff", *PLAIN_DIFF, "-D", "HEAD", *NO_SECRETS, GIT_INDEX_FILE=str(index))
 
 
 def _has_test(f: FileInfo, tests: list) -> bool:
@@ -582,9 +604,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
             state = "before"
         else:
             what, key, signal = "last 10 commits", "recent", 0.9
-            diff = git(s.root, "log", "-p", "-10", "-D", "--no-color", *NO_SECRETS)
+            diff = git_top(s.root, DIFF_LIMIT, "log", *PLAIN_DIFF, "-p", "-10", "-D", *NO_SECRETS)
             state = "after"
-        diff = diff[:200_000]
         if diff.strip():
             add("review", key, f"Review {what}", len(diff) / 4, signal,
                 prompt=PROMPTS["review"].format(path=f"the {what} of this repo, shown below")
@@ -887,8 +908,8 @@ def claude_command() -> list:
 
 
 def claude_cli(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
-    """Ask the CLI something that costs nothing."""
-    return subprocess.run([*claude_command(), *args], stdin=subprocess.DEVNULL, capture_output=True,
+    """Ask the CLI something that costs nothing. Not from inside the repository, whose settings it would read."""
+    return subprocess.run([*claude_command(), *args], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True,
                           encoding="utf-8", errors="replace", timeout=timeout)
 
 
@@ -1115,7 +1136,7 @@ class Worktree:
     def save_patch(self, file: Path) -> bool:
         """Keep what a job changed as a patch for `git apply`. False if there is nothing to keep."""
         self.git("add", "-A", check=False)
-        self.git("diff-index", "--cached", "--binary", f"--output={file}", self.start, check=False)
+        self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={file}", self.start, check=False)
         kept = file.is_file() and file.stat().st_size > 0
         if not kept:
             file.unlink(missing_ok=True)
@@ -1381,6 +1402,10 @@ def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
+
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_NAMESPACE", "GIT_PREFIX"):
+        os.environ.pop(name, None)  # set if a git hook started us, and would send all work to that repository
 
     root = Path(args.repo).resolve()
     if not root.is_dir():
