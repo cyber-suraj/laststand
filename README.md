@@ -17,12 +17,16 @@ commit per job, and a report.
   should be worth. A job that is not listed never runs.
 - **It picks the best set, not the first one.** An optimiser chooses which jobs to run, and on which
   model, so that the budget buys as much as it can. It plans again after every job, with the real spend.
+- **It uses the time you have.** Up to four jobs run at a time, never two on the same file, and none starts
+  that would probably miss your deadline.
 - **Your files stay as they are.** Jobs work on a copy of your last commit, and their edits become commits
   on a branch of their own. They have no shell, and nothing is merged or pushed.
 
-**Status:** 0.1. It works on one repository at a time and runs one job after the other. Nothing checks
-the work yet, so read it before you merge. The next release brings parallel jobs, and a gate that lets
-only tested work through: see the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md).
+**Status:** 0.1. It works on one repository at a time. Nothing checks the work yet, so read it before you
+merge. The next release brings a gate that lets only tested work through: see the
+[roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md). On GitHub, this page describes the
+`main` branch, which can be ahead of the last release: see the
+[changelog](https://github.com/d3vn0mi/laststand/blob/main/CHANGELOG.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
 [![Version on PyPI](https://img.shields.io/pypi/v/laststand.svg)](https://pypi.org/project/laststand/)
@@ -60,33 +64,38 @@ laststand plan -b 2M -g "tests and bug fixes"                  # free: what 2M t
 laststand run  -b 2M -g "tests and bug fixes" --deadline 45m   # shows the plan, asks, then spends
 ```
 
-This is a real run with a budget of five cents, on a small demo project with a few bugs planted in it
-(shortened):
+This is a real run with a budget of five cents and two minutes, on a small demo project with a few bugs
+planted in it (shortened):
 
 ```text
-$ laststand run -b '$0.05' -g "tests and bug fixes" --models haiku --deadline 6m
-budget $0.050 | mode burn | reserve 5% | goal: tests and bug fixes
+$ laststand run -b '$0.05' --models haiku --deadline 2m
+budget $0.050 | mode burn | reserve 5% | goal: (repo health)
 paid by: your Claude plan
 dollar figures are estimates at API list prices; a Claude plan is not billed per token
 
- #  job                                            model    est tok   est $  value     value/$
- 1  Bug hunt in bookshop/orders.py                 haiku       7.7k   0.002    121     63000.0
- 2  Write tests for bookshop/orders.py             haiku      11.8k   0.003    115     39050.8
- 3  Write tests for bookshop/stock.py              haiku      11.4k   0.003     94     32868.9
+ #  job                                            model    est tok     est $  value     value/$
+ 1  Add CI workflow                                haiku       6.2k     0.002     33     21142.5
+ 2  Bug hunt in bookshop/orders.py                 haiku       7.7k     0.002     40     21000.0
+ 3  Write tests for bookshop/orders.py             haiku      11.8k     0.003     58     19525.4
     ...
+plan: 12 of 12 jobs | uses $0.028 of $0.048 spendable (58%) | expected value 392 | about 1 min, up to 4 jobs at a time
+
 Spend up to $0.048 now, paid by your Claude plan? [y/N] y
 
-> [1] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
-  ok (committed): 12.1k tok, $0.002, 12s
-> [2] Write tests for bookshop/orders.py  (haiku, est 18.5k tok, $0.048 left)
-  ok (committed): 21.7k tok, $0.006, 29s
+> [1] Add CI workflow  (haiku, est 6.2k tok, $0.050 left)
+> [2] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
+> [3] Security audit report  (haiku, est 7.1k tok, $0.050 left)
+> [4] Write tests for bookshop/stock.py  (haiku, est 11.4k tok, $0.050 left)
+  [1] ok (committed): 9.4k tok, $0.002, 12s
+> [5] Write README  (haiku, est 18.8k tok, $0.048 left)
+  [2] ok (committed): 10.3k tok, $0.002, 13s
     ...
-done: 11/11 jobs ok | spent $0.045 of $0.050 (90%) | nothing left that fits the remaining budget
-changes on branch laststand/20261228-020637  (git diff HEAD...laststand/20261228-020637)
+done: 12/12 jobs ok | spent $0.044 of $0.050 (88%) | all jobs done
+changes on branch laststand/20261228-042423  (git diff HEAD...laststand/20261228-042423)
 ```
 
-Four minutes later the branch held eight commits: 95 tests, all passing, fixes for every planted bug, a
-README and a CI workflow. Two more jobs wrote a security audit and a code review.
+It took 104 seconds. The branch held eight commits: five bugs fixed, 84 tests that all pass, a README and a CI
+workflow. Three more jobs wrote a security audit, a code review and a dependency audit.
 
 | You want to | Run |
 |---|---|
@@ -108,6 +117,7 @@ README and a CI workflow. Two more jobs wrote a security audit and a code review
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
+| `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
 | `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
 | `--task-timeout` | Stop a single job after this long. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
@@ -126,8 +136,9 @@ stopped it, `2` it did not start, `130` you interrupted it.
    its kind, from what the scan found, and from your goal. A weaker model is cheaper and worth less.
 4. **Optimise.** It solves a knapsack problem: at most one model per job, the highest total worth, a
    total cost that fits the budget.
-5. **Run and plan again.** The best value for its cost goes first. After each job it corrects its
-   estimates with the real spend, and optimises again for what is left.
+5. **Run and plan again.** The best value for its cost goes first, and jobs that cannot get in each other's
+   way run side by side. After each job it corrects its estimates with the real spend, and optimises again
+   for what is left.
 6. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
 
 [How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
@@ -154,8 +165,9 @@ Your own work is out of reach:
 - **All edits are commits on `laststand/<timestamp>`.** They skip your git hooks and commit signing, so run
   your own checks before you merge.
 - **Failed work is set aside, not lost.** What a failed or interrupted job changed is saved as a patch next
-  to the report, and files that git does not take are copied there. Ctrl-C ends a run just as cleanly, and so
-  does closing the terminal on Linux and macOS.
+  to the report, and files that git does not take are copied there. The same goes for a job that has changed
+  lines which another one has changed meanwhile. Ctrl-C ends a run just as cleanly, and so does closing the
+  terminal on Linux and macOS.
 - **Without git, nothing is edited.** Outside a repository, or before its first commit, only jobs that write
   reports run.
 
@@ -191,7 +203,6 @@ half as much as Opus, Haiku a fortieth.
 
 ## Limits today
 
-- Jobs run one after the other, so a short deadline leaves budget unused.
 - Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
   ignores, such as installed packages. Only the review job is shown what you have not committed yet.
 - It does not see how much of your plan's limit is left. See [Who pays](#who-pays).

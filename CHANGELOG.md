@@ -8,6 +8,20 @@ settled.
 
 ## [Unreleased]
 
+### Added
+
+- **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
+  each in a copy of its own. In conserve mode it is still one after the other. A budget of five cents that took four
+  minutes on the demo project now takes two.
+- The plan says how long the run will probably take.
+
+### Changed
+
+- With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
+  also those of earlier runs.
+- Every line about a job begins with its number.
+- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment. A second one breaks off what hangs.
+
 ## [0.1.2] - 2026-12-28
 
 laststand is on [PyPI](https://pypi.org/project/laststand/):

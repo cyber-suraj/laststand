@@ -8,6 +8,7 @@ import laststand
 from conftest import (
     QUIET,
     clean,
+    ctrl_c,
     kept_files,
     make_files,
     make_messy,
@@ -23,10 +24,11 @@ from conftest import (
 from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, scan
 
 
-def use(monkeypatch, behave):
-    """Let `behave(folder, prompt)` play every job. What it returns is the job's result; None means it went well."""
-    def stub(prompt, cwd, *a, **k):
-        return behave(Path(cwd), prompt) or Result(True, 40_000, 0.2, "done")
+def use(monkeypatch, behave, then=lambda live: Result(True, 40_000, 0.2, "done")):
+    """Let `behave(folder, prompt)` play every job. What it returns is the job's result. None: what `then` says,
+    and that is that it went well."""
+    def stub(prompt, cwd, *a, live, **k):
+        return behave(Path(cwd), prompt) or then(live)
     monkeypatch.setattr(laststand, "run_claude", stub)
 
 
@@ -58,10 +60,9 @@ def test_a_run_does_not_touch_the_checkout_however_it_ends(repo, calib, monkeypa
         wreck(folder)
         if ending == "crash":
             raise ValueError("boom")
-        if ending == "interrupt":
-            raise KeyboardInterrupt
-        return Result(ending == "ok", 40_000, 0.2, "t", error=ending, outage=ending == "outage")
-    use(monkeypatch, job)
+        if ending != "interrupt":
+            return Result(ending == "ok", 40_000, 0.2, "t", error=ending, outage=ending == "outage")
+    use(monkeypatch, job, then=ctrl_c)
     if ending == "crash":
         with pytest.raises(ValueError):
             run(repo, calib, build_tasks)
@@ -244,7 +245,7 @@ def test_work_is_kept_even_if_git_cannot_make_a_patch_of_it(repo, tmp_path):
     copy = laststand.Worktree(repo, tmp_path / "work", base)
     for name in ("tests/test_beta.py", "src/new.py"):
         write(copy.path, name)
-    said = copy.keep(base, tmp_path / "out")
+    said = copy.keep(tmp_path / "out", landed=False)
     assert "could be saved" not in said and not (tmp_path / "out.patch").exists()
     assert {f.name for f in (tmp_path / "out").rglob("*.py")} == {"test_beta.py", "new.py"}
 
@@ -256,7 +257,7 @@ def test_files_with_odd_names_are_kept_and_named_in_one_line(repo, tmp_path):
     write(copy.path, ".gitignore", "*.local\n")
     write(copy.path, " a.local")
     write(copy.path, "b\n  $0.00  all is well.local")
-    said = copy.keep(base, tmp_path / "out")
+    said = copy.keep(tmp_path / "out", landed=False)
     assert {f.name for f in (tmp_path / "out").iterdir()} == {" a.local", "b\n  $0.00  all is well.local"}
     assert "\n" not in said
 
@@ -360,12 +361,12 @@ def test_a_patch_of_failed_work_can_be_applied(repo, calib, monkeypatch):
 def test_an_interrupted_job_is_charged_and_its_changes_are_kept(repo, calib, monkeypatch):
     def job(folder, prompt):
         (folder / "src" / "alpha.py").write_text("half done\n")
-        raise KeyboardInterrupt
-    use(monkeypatch, job)
+    use(monkeypatch, job, then=ctrl_c)
     r = run(repo, calib)
     [j] = r["jobs"]
     assert r["stop"] == "interrupted" and r["exit"] == 130 and r["spent"] > 0 and r["value"] == 0
-    assert j["status"].startswith("interrupted (spend unknown") and "half done" in patch_of(r, j)
+    assert j["status"].startswith("failed: interrupted (spend unknown, its cap is booked) (its changes: out/")
+    assert "half done" in patch_of(r, j)
 
 
 def test_a_crash_is_reported_before_it_is_raised(repo, calib, monkeypatch):
@@ -463,7 +464,7 @@ def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, cap
             Path(sh(cwd, "rev-parse", "--absolute-git-dir"), "index.lock").write_text("")
         return Result(True, 1000, 0.01, "t")
     monkeypatch.setattr(laststand, "run_claude", job)
-    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "make it", "-t", "read it", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "make it", "-t", "read it", "-y", "-j", "1"]) == 1
     out = capsys.readouterr().out
     [r] = records(repo)
     assert "| stopped: git reset failed: " in out and r["stop"].startswith("stopped: git reset failed: ")

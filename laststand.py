@@ -28,7 +28,7 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,6 +56,7 @@ MODELS = {
 # What a token costs, as a multiple of the input price. A billable token of a typical session
 # comes to about 2.5; the rates seen in real runs replace that (see Calibration).
 OUTPUT, CACHE_WRITE, CACHE_READ, TYPICAL = 5.0, 2.0, 0.1, 2.5
+SPEED = 500  # tokens that a session gets through in a second, until real ones have been measured
 
 
 @dataclass(frozen=True)
@@ -196,6 +197,8 @@ def say(text: str = "") -> None:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python fails at exit
 
 
+# For whatever we start. In a group of its own it does not get the Ctrl-C that is meant for us.
+OWN_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
 STOP_SIGNALS = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, n)]
 
 
@@ -206,13 +209,16 @@ def ignore_signals() -> None:
 
 
 @contextlib.contextmanager
-def stoppable():
-    """Ctrl-C, `kill` and a closed terminal all end a run through the same clean-up, exactly once:
-    further signals are ignored, so that they cannot cut the clean-up short."""
+def stoppable(noted: threading.Event | None = None):
+    """Ctrl-C, `kill` and a closed terminal all raise KeyboardInterrupt, exactly once: further signals are
+    ignored, so that they cannot cut the clean-up short. With `noted`, the first one only sets that. A run then ends
+    in good order, whatever it is doing at that moment, and it takes a second one to break off what hangs."""
     stopping = []
 
     def stop(*_):
-        if not stopping:  # a second signal can already be pending when the first is handled
+        if noted and not noted.is_set():
+            noted.set()
+        elif not stopping:  # a second signal can already be pending when the first is handled
             stopping.append(True)
             ignore_signals()
             raise KeyboardInterrupt
@@ -347,7 +353,7 @@ def _git_call(root, args, env) -> dict:
     settings = {**GIT_SETTINGS, "core.hooksPath": HOME / "no-hooks"}
     return dict(args=[find_tool("git"), "-C", str(root), "--no-optional-locks",
                       *(x for name, value in settings.items() for x in ("-c", f"{name}={value}")), *args],
-                env={**os.environ, **GIT_OFFLINE, **env}, encoding="utf-8", errors="replace")
+                env={**os.environ, **GIT_OFFLINE, **env}, encoding="utf-8", errors="replace", **OWN_GROUP)
 
 
 def _git(root, *args: str, **env):
@@ -532,6 +538,7 @@ class Option:
     tokens: int
     usd: float
     value: float
+    seconds: float = 0.0  # how long it probably takes
 
     @property
     def roi(self) -> float:
@@ -547,6 +554,7 @@ class Task:
     target_tokens: int = 0
     signal: float = 1.0
     write: bool = False
+    file: str = ""  # what it is about. No other job edits that at the same time. Empty: nobody can say
     score: float | None = None  # 0-100 from the LLM oracle; replaces the keyword goal match
     est_override: int | None = None
     value: float = 0.0
@@ -597,7 +605,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
         body = prompt if prompt is not None else PROMPTS[kind].format(path=path or key)
         tid = f"{kind}-{hashlib.sha1(f'{kind}:{key}'.encode()).hexdigest()[:6]}"
         tasks.append(Task(tid, kind, title, body + rules(s, is_write),
-                          int(target_tokens), round(signal, 3), is_write, pinned=pinned))
+                          int(target_tokens), round(signal, 3), is_write, "" if kind == "custom" else key,
+                          pinned=pinned))
 
     code = [f for f in s.code if f.path not in s.dirty]  # what you are working on is yours alone
 
@@ -701,6 +710,13 @@ class Calibration:
             return prior
         return min(prior * 50, max(prior / 50, statistics.median(xs[-20:])))  # sanity band
 
+    def seconds(self, model: str, tokens: float) -> float:
+        """How long a job of this size probably takes, going by the jobs so far."""
+        seen = [(_num(r.get("tokens")) / _num(r.get("seconds")), r.get("model")) for r in self.rows
+                if _num(r.get("tokens")) > 0 and _num(r.get("seconds")) > 0]
+        xs = [x for x, m in seen if m == model] or [x for x, _ in seen] or [SPEED]
+        return tokens / statistics.median(xs[-20:])
+
     def record(self, **row) -> None:
         self.rows.append(row)
         try:
@@ -750,7 +766,7 @@ def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibrati
         for m in models:
             usd = tok * calib.usd_per_token(m)
             val = t.value * MODELS[m]["quality"] ** KINDS[t.kind].difficulty
-            t.options.append(Option(m, budget.cost(tok, usd, m), tok, usd, val))
+            t.options.append(Option(m, budget.cost(tok, usd, m), tok, usd, val, calib.seconds(m, tok)))
 
 
 def allowed_tiers(tasks: list, mode: str) -> dict:
@@ -883,7 +899,8 @@ class Live:
         self.doing = ""  # its last tool call
         self.stopped = ""  # why laststand ended it
         self.over = ""  # OVERAGE or LIMIT: no other session may start, however this one ends
-        self._answered = False  # its last response was the final one: there is nothing left to stop
+        self._answered = False  # its last response was the final one: only its result is missing
+        self._began = self._told = time.monotonic()
         self._response = self._proc = None
         self._lock = threading.Lock()
 
@@ -903,14 +920,14 @@ class Live:
             if event.get("type") == "message_start":
                 self._response = event["message"]["id"]
                 self.usage[self._response] = event["message"]["usage"]
+                if self._answered and self.stopped:  # it was left to end by itself, and goes on instead
+                    self._signal("SIGINT")
                 self._answered = False
-                if self.over:
-                    self.stop(self.over)
             elif event.get("type") == "message_delta":
                 self.usage[self._response] = {**self.usage[self._response], **event["usage"]}
                 self._answered = (event.get("delta") or {}).get("stop_reason") == "end_turn"
                 if self.tokens >= self.max_tokens:
-                    self._no_more(f"stopped at its cap of {human(self.max_tokens)} tokens")
+                    self.stop(f"stopped at its cap of {human(self.max_tokens)} tokens")
             elif e["type"] == "assistant":
                 for part in e["message"]["content"]:
                     if part["type"] == "tool_use":
@@ -923,15 +940,19 @@ class Live:
                 elif e["rate_limit_info"].get("status") == "rejected":
                     self.over = LIMIT
                 if self.over:
-                    self._no_more(self.over)
+                    self.stop(self.over)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass  # not an event we know, and the final one has the totals
         return None
 
-    def _no_more(self, why: str) -> None:
-        """No further response is wanted. One that was the last anyway is paid for: keep the work."""
-        if not self._answered:
-            self.stop(why)
+    def news(self) -> str:
+        """How it goes, once a minute. Otherwise nothing."""
+        now = time.monotonic()
+        if now - self._told < PROGRESS:
+            return ""
+        self._told = now
+        return (f"{(now - self._began) / 60:.0f} min, {human(self.tokens)} tok so far"
+                + (f", last step: {self.doing}" if self.doing else ""))
 
     def attach(self, proc) -> None:
         """The process that stop() has to end. None: it is over, and its number can become somebody else's."""
@@ -941,19 +962,18 @@ class Live:
             self.kill()
 
     def stop(self, why: str) -> None:
-        """End the session, once. Interrupted, the CLI still reports what it has spent. Windows cannot
-        interrupt it, so there the numbers seen so far have to do."""
+        """End the session, once. Interrupted, the CLI still reports what it has spent. Windows cannot interrupt it,
+        so there the numbers seen so far have to do. If the last response is complete, all of it is paid for: the
+        session gets a moment to end by itself, or its work would be lost."""
         with self._lock:
             first, self.stopped = not self.stopped, self.stopped or why
         if not first:
             return
-        if WINDOWS:
-            self.kill()
-        else:
+        if not self._answered:
             self._signal("SIGINT")
-            last_resort = threading.Timer(GRACE, self.kill)
-            last_resort.daemon = True
-            last_resort.start()
+        last_resort = threading.Timer(GRACE, self.kill)
+        last_resort.daemon = True
+        last_resort.start()
 
     def kill(self) -> None:
         self._signal("SIGKILL")
@@ -1035,15 +1055,13 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
             *(["--permission-mode", "acceptEdits"] if write else []),
             *extra_args()]
     live = live or Live()
-    # A group of its own: Ctrl-C in the terminal reaches laststand, which then ends the session itself.
-    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     final, t0 = None, time.monotonic()
     watchdog = threading.Timer(max(1.0, timeout), live.stop, [f"timeout after {timeout:.0f}s"])
     try:
         with tempfile.TemporaryFile() as log:
             with subprocess.Popen([*claude_command(), *args], cwd=str(cwd), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=log, encoding="utf-8", errors="replace",
-                                  **group) as p:
+                                  **OWN_GROUP) as p:
                 live.attach(p)
                 watchdog.start()
                 # The prompt goes in on stdin: no argv length limit, and text that looks like
@@ -1115,10 +1133,16 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     if cap_usd < 0.01:
         return "oracle skipped: the budget is too small to pay for it; using heuristic values"
     live = live or Live()
-    r, interrupted = attend(functools.partial(runner, prompt, s.root, model, False, cap_usd, 180, tools="", live=live),
-                            live, say)
-    if interrupted:
-        raise KeyboardInterrupt
+    with ThreadPoolExecutor(1) as pool:  # the main thread stays free for signals
+        try:
+            session = pool.submit(runner, prompt, s.root, model, False, cap_usd, 180, tools="", live=live)
+            while not wait([session], timeout=1).done:
+                if news := live.news():
+                    say(f"  {news}")
+        except KeyboardInterrupt:
+            live.stop("interrupted")
+            raise
+    r = session.result()
     if r.known:
         budget.spent += budget.cost(r.tokens, r.usd, model)
     elif not r.outage:
@@ -1150,30 +1174,6 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 
 # ----------------------------------------------------------------- execution loop
 
-def attend(session, live: Live, say) -> tuple[Result, bool]:
-    """Run a session in a thread, and say once a minute how it goes. The main thread stays free for
-    signals: one of them ends the session, whose real spend still gets booked.
-    Returns the session's result, and whether it was interrupted."""
-    job, interrupted = None, False
-    began = told = time.monotonic()
-    with ThreadPoolExecutor(1) as pool:
-        while True:
-            try:
-                job = job or pool.submit(session)
-                return job.result(timeout=1), interrupted
-            except TimeoutError:
-                now = time.monotonic()
-                if now - told >= PROGRESS:
-                    told = now
-                    say(f"  {(now - began) / 60:.0f} min, {human(live.tokens)} tok so far"
-                        + (f", last step: {live.doing}" if live.doing else ""))
-            except KeyboardInterrupt:
-                live.stop("interrupted")
-                if interrupted and job.done():  # not a signal: the session itself raised it
-                    raise
-                interrupted = True
-
-
 # Whatever git remembers about a worktree of ours. Twice: it stays locked if a run ends while git still makes it.
 FORCE = ("--force", "--force")
 
@@ -1185,6 +1185,10 @@ def drop_worktrees(root, folder: Path) -> None:
         if _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
             shutil.rmtree(path, ignore_errors=True)
             _git(root, "worktree", "remove", *FORCE, str(path))
+
+
+class Misfit(RuntimeError):
+    """Two jobs have changed the same lines, or one a file that the other has deleted."""
 
 
 class Worktree:
@@ -1202,9 +1206,10 @@ class Worktree:
         sparse = git(path, "config", "--type=bool", "core.sparseCheckout") == "true"
         self.add_all = ["add", "-A", *(["--sparse"] if sparse else [])]  # or it refuses what a job adds elsewhere
 
-    def git(self, *args: str, check: bool = True) -> str:
+    def git(self, *args: str, check: bool = True, at=None, **env) -> str:
         """Names the git folder, instead of following the pointer to it that lies among the job's files."""
-        return git(self.path, f"--git-dir={self.gitdir}", f"--work-tree={self.path}", *self.ident, *args, check=check)
+        at = at or self.path
+        return git(at, f"--git-dir={self.gitdir}", f"--work-tree={at}", *self.ident, *args, check=check, **env)
 
     def inside(self, path: Path) -> bool:
         """Whether it is where its name says. A disk that ignores case has one place for a link called `lib` and a
@@ -1228,31 +1233,56 @@ class Worktree:
         self.folder.mkdir(parents=True, exist_ok=True)
         self.start = commit
 
-    def commit(self, message: str) -> str:
-        """Commit all that a job changed. Returns the new commit, or "" if there is nothing to commit."""
+    def commit(self, message: str, tip: str) -> str:
+        """Commit all that a job changed on top of `tip`: the commit it has started from, or what other jobs have
+        made of that since. Returns the new commit, or "" if there is nothing to commit."""
         self.git(*self.add_all)
-        if self.git("diff", "--cached", "--name-only", "-z"):
-            self.git("commit", "-q", "-m", message)
-        head = self.git("rev-parse", "HEAD")
-        return head if head != self.start else ""
+        tree = self.git("write-tree")
+        if tip != self.start:
+            tree = self.merge(tip, tree)
+        if tree == self.git("rev-parse", f"{tip}^{{tree}}"):
+            return ""
+        return self.git("commit-tree", "-p", tip, "-m", message, tree)
 
-    def keep(self, delivered: str, place: Path) -> str:
-        """Save what a job changed and the commit `delivered` does not have: as a patch for `git apply`, and as
-        files where git does not take them. Returns what to say about it."""
-        said, patch = "", Path(f"{place}.patch")
+    def merge(self, tip: str, tree: str) -> str:
+        """What a job made of its commit, and what others have made of it, in one tree. This does what `git merge`
+        would do, except that a repository's settings can name programs for that one to run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            git = functools.partial(self.git, at=tmp, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+            git("read-tree", "-i", "-m", "--aggressive", self.start, tip, tree)
+            both: dict = {}  # path of a file that both have changed -> {"1": before, "2": theirs, "3": the job's}
+            for entry in filter(None, git("ls-files", "-u", "-z").split("\0")):
+                about, _, path = entry.partition("\t")
+                mode, blob, stage = about.split()
+                both.setdefault(path, {})[stage] = mode, blob
+            for path, versions in both.items():
+                files = [git("unpack-file", versions[stage][1]) for stage in "213" if stage in versions]
+                if len(files) < 3 or _git(tmp, "merge-file", "-q", *files).returncode:  # deleted, or made by both
+                    raise Misfit(f"another job has changed {one_line(path)} meanwhile")
+                before, theirs, mode = (versions[stage][0] for stage in "123")
+                mode = theirs if mode == before else mode
+                blob = git("hash-object", "-w", "--no-filters", files[0])
+                git("update-index", "--cacheinfo", f"{mode},{blob},{path}")
+            return git("write-tree")
+
+    def keep(self, place: Path, landed: bool) -> str:
+        """Save what a job changed and no commit has: all of it as a patch for `git apply` unless it has landed, and
+        as files what git does not take. Returns what to say about it."""
+        said, patch, names = "", Path(f"{place}.patch"), []
         try:
-            self.git(*self.add_all, check=False)
-            names = self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
+            if not landed:
+                self.git(*self.add_all, check=False)
+                try:
+                    self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", self.start)
+                    if patch.stat().st_size:
+                        said = f" (its changes: out/{patch.name})"
+                    else:
+                        patch.unlink()
+                except RuntimeError:  # the old version of a file is missing, as it can be in a partial clone
+                    patch.unlink(missing_ok=True)
+                    names = self.git("diff-index", "--cached", "--name-only", "-z", self.start).split("\0")
+            names += self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
             names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
-            try:
-                self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", delivered)
-                if patch.stat().st_size:
-                    said = f" (its changes: out/{patch.name})"
-                else:
-                    patch.unlink()
-            except RuntimeError:  # the old version of a file is missing, as it can be in a partial clone
-                patch.unlink(missing_ok=True)
-                names += self.git("diff-index", "--cached", "--name-only", "-z", delivered).split("\0")
             files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
             for file in files:
                 (place / file).parent.mkdir(parents=True, exist_ok=True)
@@ -1266,170 +1296,271 @@ class Worktree:
         return said
 
 
-def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
-            mode: str = "burn", executor: str = "claude", deadline: float | None = None,
-            task_timeout: float = 900, say=say, approved: dict | None = None) -> dict:
-    """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan.
-    `approved` (job id -> model tiers) is what the user saw and agreed to. Nothing else runs."""
-    root, state = Path(s.root), state_dir(s.root)
-    (state / "out").mkdir(parents=True, exist_ok=True)
-    first = stamp = time.strftime("%Y%m%d-%H%M%S")
-    n = 1
-    while (state / f"run-{stamp}.json").exists():  # second run within the same second
-        n += 1
-        stamp = f"{first}-{n}"
-    mock = executor == "mock"
-    if not (mock or s.is_git):  # without git, nothing would keep an edit apart from the user's own work
-        tasks = [t for t in tasks if not t.write]
-    copy: Worktree | None = None
-    tip, branch = s.base, ""  # the newest commit of this run, and the branch that leads to it
+WORKERS = {"burn": 4, "conserve": 1}  # jobs at a time. One by one, each is planned with the real cost of the last
 
-    def publish(commit: str) -> None:
+
+@dataclass
+class Job:
+    """A job at work."""
+    number: int
+    task: Task
+    opt: Option
+    cap: float  # in units of the budget: kept free for it until its cost is booked. Unknown cost is booked as this
+    entry: dict  # its line in the run record
+    live: Live
+    copy: Worktree | None
+    session: Future | None = None
+    landed: bool = False
+
+
+class Run:
+    """Start the jobs that are worth most for their cost, book what they really cost, plan the rest again."""
+
+    def __init__(self, s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
+                 mode: str = "burn", executor: str = "claude", deadline: float | None = None,
+                 task_timeout: float = 900, say=say, approved: dict | None = None, workers: int = 1):
+        """`approved` (job id -> model tiers) is what the user saw and agreed to. Nothing else runs."""
+        self.s, self.budget, self.calib, self.goal, self.models, self.mode = s, budget, calib, goal, models, mode
+        self.mock, self.deadline, self.task_timeout = executor == "mock", deadline, task_timeout
+        self.say, self.workers, self.root, self.state = say, workers, Path(s.root), state_dir(s.root)
+        (self.state / "out").mkdir(parents=True, exist_ok=True)
+        first = time.strftime("%Y%m%d-%H%M%S")  # a second run can start within the same second
+        self.stamp = next(stamp for n in itertools.count(1) if not (
+            self.state / f"run-{(stamp := first if n == 1 else f'{first}-{n}')}.json").exists())
+        if not (self.mock or s.is_git):  # without git, nothing would keep an edit apart from the user's own work
+            tasks = [t for t in tasks if not t.write]
+        price(tasks, goal, budget, models, calib)
+        self.allowed = allowed_tiers(tasks, mode) if approved is None else approved
+        self.pending = {t.id: t for t in tasks if t.id in self.allowed}
+        self.skipped = [t.title for t in tasks if t.id not in self.pending]
+        self.reserve = budget.total * RESERVE[mode]
+        self.tip, self.branch = s.base, ""  # the newest commit of this run, and the branch that leads to it
+        self.has_tests = bool(s.tests or s.absent_tests)
+        self.begun: dict = {}  # job kind -> how many have started: the next one is worth a little less
+        self.running: list = []
+        self.copies: list = []  # those that no job is using
+        self.log: list = []
+        self.notes: list = []
+        self.stop, self.code = "", 0  # why no other job starts, and the exit code
+        self.interrupted = threading.Event()
+        self.pool = ThreadPoolExecutor(workers)
+
+    def work(self) -> None:
+        """Keep as many jobs at work as allowed, until none is left that can start."""
+        waiting = False  # nothing else can start before a job has ended
+        while True:
+            if self.interrupted.is_set():
+                self.halt("interrupted", 130, "interrupted")
+            while not (self.stop or waiting) and len(self.running) < self.workers:
+                if choice := self.choose():
+                    self.start(*choice)
+                else:
+                    waiting = True
+            if not self.running:
+                return
+            done, _ = wait([job.session for job in self.running], timeout=1, return_when=FIRST_COMPLETED)
+            for job in list(self.running):
+                if job.live.over:
+                    self.halt(f"stopped: {job.live.over}", 1, job.live.over)
+                if job.session in done:
+                    self.finish(job)
+                    waiting = False
+                elif news := job.live.news():
+                    self.say(f"  [{job.number}] {news}")
+
+    def no_more(self, stop: str, code: int) -> None:
+        """Start no other job. The first reason for that is the one to report."""
+        if not self.stop:
+            self.stop, self.code = stop, code
+
+    def halt(self, stop: str, code: int, why: str) -> None:
+        """Start no other job, and end those at work."""
+        self.no_more(stop, code)
+        for job in self.running:
+            job.live.stop(why)
+
+    def choose(self) -> tuple | None:
+        """The next job to start, its model, and its cap. None if it has to wait for one at work to end."""
+        todo = list(self.pending.values())
+        price(todo, self.goal, self.budget, self.models, self.calib, self.begun)
+        late = False
+        if self.deadline is not None:  # a job that is cut off half way is pure waste
+            for t in todo:
+                in_time = [o for o in t.options if time.time() + o.seconds <= self.deadline]
+                late, t.options = late or len(in_time) < len(t.options), in_time
+        money = self.budget.left - self.reserve
+        picks = best_plan(todo, money - sum(job.opt.cost for job in self.running), self.allowed)
+        if not (picks or self.running):
+            self.no_more("deadline reached" if late else "nothing left that fits the remaining budget" if todo
+                         else "all jobs done", 0)
+        free = money - sum(job.cap for job in self.running)  # what one at work could still need is not for others
+        places = min(self.workers - len(self.running), len(picks))
+        queue = False  # a job waits for all other editing jobs to end: those behind it must not get in its way
+        for task, opt in picks:
+            if task.write and (queue or self.clashes(task)):
+                queue = queue or not task.file
+                continue
+            share = min(4.0, max(2.0, free / places / opt.cost), free / opt.cost)  # of its estimate: that is its cap
+            if self.running and share < 2:  # it would probably be cut off. The others will give something back
+                return None
+            return task, opt, share * opt.cost
+        return None
+
+    def clashes(self, task: Task) -> bool:
+        """Whether this job could change a file that another one is changing. Before there are any tests, two jobs
+        that write some could: the first one decides how they are set up."""
+        return any(not (task.file and other.file) or task.file == other.file
+                   or task.kind == other.kind == "tests" and not self.has_tests
+                   for other in (job.task for job in self.running) if other.write)
+
+    def start(self, task: Task, opt: Option, cap: float) -> None:
+        copy = None
+        if self.s.is_git and not self.mock:
+            try:
+                copy = self.copies.pop() if self.copies else Worktree(self.root, self.state / "work", self.s.base)
+                copy.reset(self.s.base if task.kind == "review" else self.tip)  # a review is about the user's changes
+            except RuntimeError as e:
+                self.no_more(f"stopped: {e}", 1)
+                return
+        del self.pending[task.id]
+        self.begun[task.kind] = self.begun.get(task.kind, 0) + 1
+        entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model, est_tokens=opt.tokens, tokens=0,
+                     usd=0.0, value=round(opt.value, 1), status="running", output="", seconds=0.0)
+        self.log.append(entry)
+        self.say(f"> [{len(self.log)}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
+                 f"{self.budget.fmt(self.budget.left)} left)")
+        live, share = Live(), cap / opt.cost
+        if self.mock:
+            session = functools.partial(run_mock, task, opt, share)
+        else:
+            timeout, cap_usd = self.task_timeout, share * opt.usd
+            if self.deadline is not None:
+                timeout = min(timeout, self.deadline - time.time())
+            if self.budget.unit == "tokens":  # counted here; the dollar cap, at the dearest rate, is a backstop
+                live = Live(share * opt.tokens)
+                cap_usd = live.max_tokens * MODELS[opt.model]["price"] * OUTPUT / 1e6
+            session = functools.partial(run_claude, task.prompt, copy.folder if copy else self.root, opt.model,
+                                        task.write, cap_usd, timeout, live=live)
+        job = Job(len(self.log), task, opt, cap, entry, live, copy)
+        self.running.append(job)
+        job.session = self.pool.submit(session)
+
+    def finish(self, job: Job) -> None:
+        """Book what a job has cost, keep what it has made, and write both down. If a signal breaks this off,
+        it is done again, and must not book anything twice."""
+        res, task, entry = job.session.result(), job.task, job.entry
+        cost = self.budget.cost(res.tokens, res.usd, job.opt.model)
+        if not res.known:
+            cost = 0.0 if res.outage else job.cap  # an outage: it never got to work
+        if job.cap:
+            self.budget.spent, job.cap = self.budget.spent + cost, 0.0
+        entry.update(tokens=res.tokens, usd=round(res.usd, 4), seconds=round(res.seconds, 1))
+        status = "ok" if res.ok else f"failed: {res.error}"
+        if not res.known:
+            status += f" (spend unknown, {'nothing' if res.outage else 'its cap'} is booked)"
+        if res.text:
+            out = self.state / "out" / f"{self.stamp}-{task.id}.md"
+            out.write_text(f"# {task.title}\n\n{printable(res.text)}\n", encoding="utf-8")
+            entry["output"] = f"out/{out.name}"
+        if job.copy and task.write and res.ok:
+            status = self.land(job)
+        entry["status"] = status + self.leftovers(job)
+        self.say(f"  [{job.number}] {entry['status']}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
+        if res.known and res.tokens > 0 and not self.mock:
+            self.calib.record(ts=self.stamp, kind=task.kind, model=job.opt.model, est=base_tokens(task),
+                              tokens=res.tokens, usd=res.usd, ok=res.ok, seconds=round(res.seconds, 1))
+        self.has_tests = self.has_tests or task.kind == "tests" and res.ok
+        self.running.remove(job)
+        if job.copy:
+            self.copies.append(job.copy)
+        self.save("still running", 1)
+        if res.outage:  # the CLI has already retried: every other job would fail the same way
+            self.no_more(f"stopped: {res.error}", 1)
+
+    def land(self, job: Job) -> str:
+        """Commit what an editing job did to the run's branch. Returns the job's status."""
+        try:
+            commit = job.copy.commit(f"laststand: {job.task.title}", self.tip)
+            if commit:
+                self.publish(commit)
+            job.landed = True
+            return "ok (committed)" if commit else "ok (nothing to commit)"
+        except Misfit as e:
+            return f"failed: {e}"
+        except RuntimeError as e:  # git would refuse the next one just the same
+            for t in [t for t in self.pending.values() if t.write]:
+                self.skipped.append(self.pending.pop(t.id).title)
+            self.notes.append("the remaining editing jobs were dropped: their work could not be committed either")
+            return f"failed: {e}"
+
+    def publish(self, commit: str) -> None:
         """Point the run's branch at its newest commit. It gets another name if the user has committed to it,
         or if git refuses: because it is checked out, or because a branch called `laststand` is in the way."""
-        nonlocal tip, branch
-        moved = (branch and git(root, "rev-parse", f"refs/heads/{branch}") == tip
-                 and _git(root, "branch", "-f", branch, commit).returncode == 0)
+        moved = (self.branch and git(self.root, "rev-parse", f"refs/heads/{self.branch}") == self.tip
+                 and _git(self.root, "branch", "-f", self.branch, commit).returncode == 0)
         if not moved:
-            for name in (f"laststand/{stamp}", *(f"laststand-{stamp}{end}" for end in ("", "-2", "-3", "-4"))):
-                if _git(root, "branch", name, commit).returncode == 0:
-                    branch = name
+            flat = f"laststand-{self.stamp}"
+            for name in (f"laststand/{self.stamp}", flat, *(f"{flat}-{n}" for n in (2, 3, 4))):
+                if _git(self.root, "branch", name, commit).returncode == 0:
+                    self.branch = name
                     break
             else:
                 raise RuntimeError("git cannot create a branch for the results")
-        tip = commit
+        self.tip = commit
 
-    def leftovers(task: Task) -> str:
+    def leftovers(self, job: Job) -> str:
         """Save what an editing job changed but did not deliver. Returns what to say about it."""
-        return copy.keep(tip, state / "out" / f"{stamp}-{task.id}") if copy and task.write else ""
+        if not (job.copy and job.task.write):
+            return ""
+        return job.copy.keep(self.state / "out" / f"{self.stamp}-{job.task.id}", job.landed)
 
-    def land(task: Task) -> str:
-        """Commit what an editing job did to the run's branch. Returns the job's status."""
-        try:
-            commit = copy.commit(f"laststand: {task.title}")
-            if commit:
-                publish(commit)
-            return "ok (committed)" if commit else "ok (nothing to commit)"
-        except RuntimeError as e:  # it would refuse the next one just the same
-            for t in [t for t in pending.values() if t.write]:
-                held_back.append(pending.pop(t.id).title)
-            notes.append("the remaining editing jobs were dropped: their work could not be committed either")
-            return f"failed: {e}"
+    def close(self) -> None:
+        """Clean up. A job that is still at work was cut off by a crash or a second signal."""
+        for job in self.running:
+            job.live.stop("interrupted")
+        for job in list(self.running):
+            try:
+                self.finish(job)
+            except Exception:  # this one has crashed
+                job.entry["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if job.cap else "")
+                                       + self.leftovers(job))
+                self.budget.spent += job.cap
+        self.pool.shutdown()
+        drop_worktrees(self.root, self.state / "work")  # this run's, and those of runs that were killed
 
-    def save(stop: str, code: int) -> dict:
+    def save(self, stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
-        r = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
-                 budget=budget.total, spent=round(budget.spent, 4), counting=budget.counting(models),
-                 stop=stop, exit=code, branch=branch,
-                 value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
-                 jobs=log, skipped=[t.title for t in pending.values()] + held_back)
-        (state / f"run-{stamp}.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
-        report = state / f"report-{stamp}.md"
+        budget = self.budget
+        r = dict(stamp=self.stamp, repo=str(self.root), goal=self.goal, mode=self.mode, unit=budget.unit,
+                 budget=budget.total, spent=round(budget.spent, 4), counting=budget.counting(self.models),
+                 stop=stop, exit=code, branch=self.branch,
+                 value=round(sum(j["value"] for j in self.log if j["status"].startswith("ok")), 1),
+                 jobs=self.log, skipped=[t.title for t in self.pending.values()] + self.skipped)
+        (self.state / f"run-{self.stamp}.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
+        report = self.state / f"report-{self.stamp}.md"
         report.write_text(render_report(r, budget), encoding="utf-8")
         return dict(r, report=str(report))
 
-    price(tasks, goal, budget, models, calib)
-    allowed = allowed_tiers(tasks, mode) if approved is None else approved
-    pending = {t.id: t for t in tasks if t.id in allowed}
-    held_back = [t.title for t in tasks if t.id not in pending]
-    done_per_kind: dict = {}
-    log: list = []
-    durations: list = []
-    notes: list = []
-    stop, crash, unpaid, code = "all jobs done", None, 0.0, 0
-    reserve = budget.total * RESERVE[mode]
+
+def execute(*args, **options) -> dict:
+    """Do a Run, and clean up behind it however it ends. Returns its record."""
+    run, crash = Run(*args, **options), None
     try:
-        if s.is_git and not mock:
-            copy = Worktree(root, state / "work", s.base)
-        while pending:
-            if deadline is not None:
-                need = statistics.median(durations) if durations else 30.0
-                if deadline - time.time() < need:  # a job cut off mid-way is pure waste
-                    stop = "deadline reached"
-                    break
-            todo = list(pending.values())
-            price(todo, goal, budget, models, calib, done_per_kind)
-            picks = best_plan(todo, budget.left - reserve, allowed)
-            if not picks:
-                stop = "nothing left that fits the remaining budget"
-                break
-            task, opt = picks[0]
-            if copy:
-                copy.reset(s.base if task.kind == "review" else tip)  # a review is about the user's own changes
-            del pending[task.id]
-            say(f"> [{len(log) + 1}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
-                f"{budget.fmt(budget.left)} left)")
-            entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model,
-                         est_tokens=opt.tokens, tokens=0, usd=0.0, value=round(opt.value, 1),
-                         status="running", output="", seconds=0.0)
-            log.append(entry)
-            share = min(4.0, (budget.left - reserve) / opt.cost)  # of its estimate: that is its cap
-            unpaid = share * opt.cost  # booked if nobody gets to know what it has spent
-            live = Live()
-            if mock:
-                res = run_mock(task, opt, share)
-            else:
-                timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
-                cap_usd = share * opt.usd
-                if budget.unit == "tokens":  # counted here; the dollar cap, at the dearest rate, is a backstop
-                    live = Live(share * opt.tokens)
-                    cap_usd = live.max_tokens * MODELS[opt.model]["price"] * OUTPUT / 1e6
-                res, interrupted = attend(functools.partial(
-                    run_claude, task.prompt, copy.folder if copy else root, opt.model, task.write, cap_usd, timeout,
-                    live=live), live, say)
-                if interrupted:
-                    stop, code = "interrupted", 130
-            if res.known:
-                spent = budget.cost(res.tokens, res.usd, opt.model)
-            else:
-                spent = 0.0 if res.outage else unpaid  # an outage: it never got to work
-            budget.spent += spent
-            unpaid = 0.0
-            entry.update(tokens=res.tokens, usd=round(res.usd, 4), seconds=round(res.seconds, 1))
-            if not mock and res.known:
-                if res.ok:
-                    durations.append(res.seconds)
-                if res.tokens > 0:
-                    calib.record(ts=stamp, kind=task.kind, model=opt.model, est=base_tokens(task),
-                                 tokens=res.tokens, usd=res.usd, ok=res.ok)
-            status = "ok" if res.ok else f"failed: {res.error}"
-            if not res.known:
-                status += f" (spend unknown, {'nothing' if res.outage else 'its cap'} is booked)"
-            if res.text:
-                out = state / "out" / f"{stamp}-{task.id}.md"
-                out.write_text(f"# {task.title}\n\n{printable(res.text)}\n", encoding="utf-8")
-                entry["output"] = f"out/{out.name}"
-            if copy and task.write and res.ok:
-                status = land(task)
-            entry["status"] = status + leftovers(task)
-            done_per_kind[task.kind] = done_per_kind.get(task.kind, 0) + 1
-            say(f"  {entry['status']}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
-            save("still running", 1)
-            if code:  # interrupted
-                break
-            if live.over or res.outage:  # the CLI has already retried: every further job would fail the same way
-                stop, code = f"stopped: {live.over or res.error}", 1
-                break
+        with stoppable(run.interrupted):
+            run.work()
     except KeyboardInterrupt:
-        stop, code = "interrupted", 130
-    except RuntimeError as e:  # git refuses to go on
-        stop, code = f"stopped: {e}", 1
+        run.no_more("interrupted", 130)
     except Exception as e:  # clean up and write the report first; re-raised below
-        crash, stop, code = e, f"crashed: {type(e).__name__}: {e}", 1
+        crash, run.stop, run.code = e, f"crashed: {type(e).__name__}: {e}", 1
     finally:
-        ignore_signals()  # until stoppable() ends: the first one may come only now, and must not cut this short
-        budget.spent += unpaid
-        for j in log:
-            if j["status"] == "running":
-                j["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if unpaid else "")
-                               + leftovers(task))
-        drop_worktrees(root, state / "work")  # this run's, and those of runs that were killed
-    if not code and not any(j["status"].startswith("ok") for j in log):
-        code = 1  # nothing was delivered
-    summary = save(" | ".join([stop, *notes]), code)
+        ignore_signals()  # until the stoppable() of main() ends: from here on, none must cut this short
+        run.close()
+    if not run.code and not any(j["status"].startswith("ok") for j in run.log):
+        run.code = 1  # nothing was delivered
+    record = run.save(" | ".join([run.stop, *run.notes]), run.code)
     if crash is not None:
         raise crash
-    return summary
+    return record
 
 
 def render_report(r: dict, budget: Budget) -> str:
@@ -1456,7 +1587,7 @@ def render_report(r: dict, budget: Budget) -> str:
 
 # ----------------------------------------------------------------- CLI
 
-def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float) -> None:
+def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float, workers: int) -> None:
     usd = budget.unit == "usd"
     takes, per, scale = ("est $", "value/$", 1) if usd else ("counts as", "value/100k", 1e5)
     print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{takes:>10}{'value':>7}{per:>12}")
@@ -1464,11 +1595,14 @@ def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity:
         print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}"
               f"{f'{o.usd:.3f}' if usd else human(o.cost):>10}{o.value:>7.0f}{o.roi * scale:>12.1f}")
     used = sum(o.cost for _, o in picks)
+    seconds = [o.seconds for _, o in picks] or [0.0]
+    minutes = math.ceil(max(*seconds, sum(seconds) / workers) / 60)
     listed = {t.id for t, _ in picks + standby}
     left_out = [t.title for t in tasks if t.id not in listed and not t.pinned]
     print(f"\nplan: {len(picks)} of {len(tasks)} jobs | uses {budget.fmt(used)} of "
           f"{budget.fmt(capacity)} spendable ({used / capacity if capacity > 0 else 0:.0%}) | "
-          f"expected value {sum(o.value for _, o in picks):.0f}")
+          f"expected value {sum(o.value for _, o in picks):.0f} | about {minutes} min, "
+          f"{f'up to {workers} jobs' if workers > 1 else 'one job'} at a time")
     if standby:
         print("\nstandby, only if the jobs above cost less than planned:")
         for t, o in standby:
@@ -1488,6 +1622,12 @@ def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity:
             print("\n".join(f"  | {line}" for line in t.prompt.splitlines() if line.strip()))
 
 
+def positive(text: str) -> int:
+    if int(text) < 1:
+        raise ValueError
+    return int(text)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="laststand", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--version", action="version", version=VERSION)
@@ -1505,6 +1645,8 @@ def main(argv=None) -> int:
                        help="burn (default): the budget expires, use it. conserve: it runs low, "
                             "buy only what is good value")
         p.add_argument("--models", default="haiku,sonnet,opus", help="models it may choose from (default: all three)")
+        p.add_argument("-j", "--jobs", type=positive, help="how many jobs may run at a time (default: "
+                       + ", ".join(f"{n} with {mode}" for mode, n in WORKERS.items()) + ")")
         p.add_argument("-t", "--task", action="append", default=[],
                        help="one more job that writes a report (repeatable)")
         p.add_argument("-w", "--write-task", action="append", default=[],
@@ -1626,7 +1768,8 @@ def command(args, root: Path) -> int:
     if budget.counting(models):
         print(budget.counting(models))
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
-    show_plan(picks, standby, tasks, budget, capacity)
+    workers = args.jobs or WORKERS[args.mode]
+    show_plan(picks, standby, tasks, budget, capacity, workers)
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. "
@@ -1645,7 +1788,7 @@ def command(args, root: Path) -> int:
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
                 deadline=time.time() + deadline_s if deadline_s is not None else None,
-                task_timeout=task_timeout,
+                task_timeout=task_timeout, workers=workers,
                 approved={t.id: allowed[t.id] for t, _ in picks + standby})
     ok = sum(1 for j in r["jobs"] if j["status"].startswith("ok"))
     say(f"\ndone: {ok}/{len(r['jobs'])} jobs ok | spent {budget.fmt(r['spent'])} of "

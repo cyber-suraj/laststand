@@ -1,0 +1,542 @@
+"""Several jobs at a time: a run gets more done before its deadline, and every promise still holds."""
+import os
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import laststand
+from conftest import QUIET, clean, only_checkout, patch_of, picture, records, sh, until, writer_stub
+from laststand import WINDOWS, Result, Task, build_tasks, execute, parse_budget, scan
+
+
+class Team:
+    """Plays every session, and notes which ones are at work together. The first `size` of them wait for each
+    other, so that they are for sure. `work(folder, prompt, live)` does a job; None means that it went well."""
+
+    def __init__(self, monkeypatch, size=1, work=None, pause=0.0):
+        self.work, self.pause, self.present, self.together = work, pause, set(), []
+        self.lock, self.meeting = threading.Lock(), threading.Barrier(size)
+        monkeypatch.setattr(laststand, "run_claude", self.session)
+
+    def session(self, prompt, cwd, model, write, max_usd, timeout, live, **_):
+        with self.lock:
+            self.present.add(prompt)
+            self.together.append(set(self.present))
+            early = len(self.together) <= self.meeting.parties
+        if early:
+            self.meeting.wait(20)
+        time.sleep(self.pause)
+        try:
+            return self.work and self.work(Path(cwd), prompt, live) or Result(True, 20_000, 0.1, "done")
+        finally:
+            with self.lock:
+                self.present.discard(prompt)
+
+    @property
+    def peak(self):
+        return max(map(len, self.together))
+
+
+def edits(*files):
+    """Editing jobs that are about these files, the best one first. "" is one of which nobody can say what it
+    will change."""
+    return [Task(f"custom-{i}", "custom", f"edit {i}", f"edit {i}", 10_000, write=True, file=f, score=90 - i)
+            for i, f in enumerate(files, 1)]
+
+
+def reports(n):
+    return [Task(f"custom-r{i}", "custom", f"read {i}", f"read {i}", 10_000, score=60 - i) for i in range(1, n + 1)]
+
+
+def run(root, calib, tasks, workers, budget="2M", **options):
+    options = {**QUIET, **options}
+    return execute(scan(root), tasks, parse_budget(budget), calib, "", ["opus"], workers=workers, **options)
+
+
+def statuses(r):
+    return {j["title"]: j["status"] for j in r["jobs"]}
+
+
+# ------------------------------------------------------------ who works beside whom
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_as_many_jobs_are_at_work_as_allowed(repo, calib, monkeypatch, workers):
+    team = Team(monkeypatch, workers, pause=0.05)
+    r = run(repo, calib, edits(*"abcdef"), workers)
+    assert team.peak == workers and len(r["jobs"]) == 6 and r["stop"] == "all jobs done" and r["exit"] == 0
+
+
+def test_two_editing_jobs_never_work_on_the_same_file(repo, calib, monkeypatch):
+    team, tasks = Team(monkeypatch, pause=0.1), build_tasks(scan(repo))
+    run(repo, calib, tasks, 4)
+    about = {t.prompt: t.file for t in tasks if t.write}
+    assert sorted(about.values()).count("src/alpha.py") == 3  # its tests, its TODOs, a bug hunt
+    for group in team.together:
+        files = [about[prompt] for prompt in group if prompt in about]
+        assert len(files) == len(set(files)), files
+    assert team.peak > 1
+
+
+def test_a_job_that_could_change_anything_has_no_other_editor_beside_it(repo, calib, monkeypatch):
+    team = Team(monkeypatch, 2, pause=0.1)
+    r = run(repo, calib, edits("", "a", "", "b", "c") + reports(3), 4)
+    assert len(r["jobs"]) == 8
+    for group in team.together:
+        editors = [p for p in group if p.startswith("edit")]
+        assert len(editors) == 1 or not {"edit 1", "edit 3"} & group, group
+    assert any({"edit 1", "read 1"} <= group for group in team.together)  # a job that only reads may work beside it
+
+
+def test_a_job_that_has_to_wait_for_all_others_is_not_overtaken(repo, calib, monkeypatch):
+    """It is worth more than the ones behind it. If they kept starting beside each other, it would come last."""
+    Team(monkeypatch, 2, pause=0.05)
+    r = run(repo, calib, edits("a", "b", "", "c", "d", "e", "f"), 2)
+    assert [j["title"] for j in r["jobs"]] == [f"edit {i}" for i in range(1, 8)]
+
+
+@pytest.mark.parametrize("has_tests", [True, False])
+def test_the_first_tests_of_a_repository_are_the_work_of_one_job(repo, calib, monkeypatch, has_tests):
+    """The others would each invent a layout of their own."""
+    if not has_tests:
+        sh(repo, "rm", "-q", "-r", "tests")
+        sh(repo, "commit", "-q", "-m", "no tests")
+    tasks = [Task(f"tests-{f}", "tests", f, f, 1000, write=True, file=f) for f in "abcd"]
+    team = Team(monkeypatch, 3 if has_tests else 1, pause=0.2)
+    run(repo, calib, tasks, 3)
+    assert len(team.together[1]) == (2 if has_tests else 1) and team.peak == 3
+
+
+# ------------------------------------------------------------ money
+
+def all_of_it(folder, prompt, live):
+    time.sleep(0.01)
+    return Result(True, int(live.max_tokens), 0.01, "t")
+
+
+@pytest.mark.parametrize("workers", [2, 4])
+@pytest.mark.parametrize("budget", ["45k", "150k", "400k", "3M"])
+def test_the_limit_holds_for_all_jobs_together(repo, calib, monkeypatch, workers, budget):
+    """Each of them takes all that it may. No job can count on money that one at work could still need."""
+    Team(monkeypatch, work=all_of_it)
+    r = run(repo, calib, edits(*"abcdef") + reports(6), workers, budget)
+    assert r["jobs"] and r["spent"] <= 0.95 * r["budget"]
+
+
+@pytest.mark.parametrize("budget", ["$0.3", "$2", "60k", "900k"])
+def test_spend_that_nobody_knows_is_booked_for_every_job(repo, calib, monkeypatch, budget):
+    Team(monkeypatch, work=lambda *_: Result(False, error="timeout", known=False))
+    r = run(repo, calib, reports(9), 4, budget)
+    assert r["jobs"] and 0 < r["spent"] <= 0.95 * r["budget"]
+
+
+def test_beside_others_a_job_needs_twice_its_estimate(repo, calib, monkeypatch):
+    """With less it would probably be cut off. It gets what the others leave, once they are done."""
+    team = Team(monkeypatch, pause=0.1)
+    r = run(repo, calib, reports(3), 3, "70k")  # 20k each: two would leave the third a cap of 26k at most
+    assert team.peak == 1 and len(r["jobs"]) == 3 and r["exit"] == 0
+
+
+def test_the_first_jobs_leave_room_for_others(repo, calib, monkeypatch):
+    """A cap of four times the estimate for the first one would leave three of four places empty."""
+    caps = []
+    Team(monkeypatch, 4, lambda folder, prompt, live: caps.append(live.max_tokens))
+    run(repo, calib, reports(4), 4, "190k")
+    assert len(caps) == 4 and all(cap >= 2 * 20_000 for cap in caps)
+
+
+def test_a_job_is_not_capped_below_what_it_will_probably_need(repo, calib, monkeypatch):
+    """Even if its share of the places is less: it would be cut off for sure."""
+    caps = {}
+    Team(monkeypatch, work=lambda folder, prompt, live: caps.update({prompt: live.max_tokens}))
+    jobs = [Task("custom-b", "custom", "big", "big", 30_000, score=90),
+            Task("custom-s", "custom", "small", "small", 100, score=5)]
+    run(repo, calib, jobs, 2, "60k")  # half of it is less than the 40k that the big one needs
+    assert caps["big"] >= 40_000 and "small" in caps
+
+
+def test_what_the_jobs_at_work_will_cost_is_not_planned_a_second_time(repo, calib, monkeypatch):
+    """Next to the first one there is no room for the other on Opus. It gets Haiku, instead of having to wait."""
+    Team(monkeypatch, 2)
+    jobs = [Task("custom-a", "custom", "a", "a", 10_000, pinned=True), Task("custom-b", "custom", "b", "b", 20_000)]
+    r = execute(scan(repo), jobs, parse_budget("48k"), calib, "", ["haiku", "opus"], workers=2,
+                approved={"custom-a": {"opus"}, "custom-b": {"haiku", "opus"}}, **QUIET)
+    assert [j["model"] for j in r["jobs"]] == ["opus", "haiku"]
+
+
+# ------------------------------------------------------------ results
+
+def test_the_work_of_all_jobs_ends_up_on_one_branch(repo, calib, monkeypatch):
+    def job(folder, prompt, live):
+        (folder / f"{prompt[-1]}.py").write_text(prompt)
+    Team(monkeypatch, 3, job)
+    before = picture(repo)
+    r = run(repo, calib, edits(*"abcdef"), 3)
+    assert set(statuses(r).values()) == {"ok (committed)"}
+    commits = sh(repo, "log", "--format=%s %P", "--name-only", f"main..{r['branch']}").replace("\n\n", " ").splitlines()
+    assert len(commits) == 6 and all(len(c.split()) == 5 for c in commits), commits  # one parent and one file each
+    assert {c.split()[-1] for c in commits} == {f"{i}.py" for i in range(1, 7)}
+    assert picture(repo) == before and only_checkout(repo)
+
+
+ALPHA = Path("src/alpha.py")
+
+
+def first_line(folder, text="# first\n"):
+    (folder / ALPHA).write_text(text + (folder / ALPHA).read_text())
+
+
+def last_line(folder):
+    (folder / ALPHA).write_text((folder / ALPHA).read_text() + "# last\n")
+
+
+def same_new_file(folder):
+    (folder / "tests" / "__init__.py").write_text("")
+
+
+def two(repo, calib, monkeypatch, one, other):
+    """Two jobs that begin with the same commit, and a third one that changes nothing."""
+    def job(folder, prompt, live):
+        {"edit 1": one, "edit 2": other}.get(prompt, lambda _: None)(folder)
+    Team(monkeypatch, 2, job)
+    return run(repo, calib, edits("a", "b", "c"), 2)
+
+
+def test_changes_in_different_places_of_a_file_are_put_together(repo, calib, monkeypatch):
+    r = two(repo, calib, monkeypatch, first_line, last_line)
+    text = sh(repo, "show", f"{r['branch']}:{ALPHA.as_posix()}")
+    assert text.startswith("# first\ndef f0") and text.endswith("# last") and "failed" not in str(statuses(r))
+    assert "# last" in sh(repo, "log", "-p", r["branch"])
+
+
+def test_the_same_change_twice_is_no_conflict(repo, calib, monkeypatch):
+    r = two(repo, calib, monkeypatch, same_new_file, same_new_file)
+    assert sorted(statuses(r).values()) == ["ok (committed)", "ok (nothing to commit)", "ok (nothing to commit)"]
+
+
+def other_first_line(folder):
+    first_line(folder, "# other\n")
+
+
+def delete(folder):
+    (folder / ALPHA).unlink()
+
+
+def binary(content):
+    return lambda folder: (folder / ALPHA).write_bytes(bytes(range(256)) + content)
+
+
+@pytest.mark.parametrize("one, other", [(first_line, other_first_line), (first_line, delete), (delete, first_line),
+                                        (binary(b"1"), binary(b"2"))])
+def test_a_change_that_no_longer_fits_is_kept_as_a_patch(repo, calib, monkeypatch, one, other):
+    """Only that job has failed. Its patch has its own changes, not the reverse of what others did meanwhile."""
+    r = two(repo, calib, monkeypatch, one, other)
+    ok, failed = sorted(statuses(r).values())[1], sorted(statuses(r).values())[0]
+    assert len(r["jobs"]) == 3 and ok == "ok (committed)", statuses(r)
+    assert failed.startswith("failed: another job has changed src/alpha.py meanwhile (its changes: out/")
+    [job] = [j for j in r["jobs"] if j["status"] == failed]
+    sh(repo, "apply", "--check", str(next(laststand.state_dir(repo).glob(f"out/*{job['id']}.patch"))))
+    assert patch_of(r, job).count("diff --git") == 1 and clean(repo) and only_checkout(repo)
+
+
+@pytest.mark.parametrize("one, other", [(delete, same_new_file), (same_new_file, delete)])
+def test_a_file_that_one_job_has_deleted_does_not_come_back(repo, calib, monkeypatch, one, other):
+    r = two(repo, calib, monkeypatch, one, other)
+    files = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
+    assert ALPHA.as_posix() not in files and "tests/__init__.py" in files and "failed" not in str(statuses(r))
+
+
+def test_line_endings_stay_as_the_repository_has_them(repo, calib, monkeypatch):
+    """With this setting git converts what it stores, except for files that it has stored like this before."""
+    (repo / "notes.txt").write_bytes(b"one\r\ntwo\r\nthree\r\nfour\r\n")
+    sh(repo, "-c", "core.autocrlf=false", "add", "-A")
+    sh(repo, "commit", "-q", "-m", "notes")
+    sh(repo, "config", "core.autocrlf", "true")
+
+    def replace(old, new):
+        return lambda folder: (folder / "notes.txt").write_bytes((folder / "notes.txt").read_bytes().replace(old, new))
+    r = two(repo, calib, monkeypatch, replace(b"one", b"1"), replace(b"four", b"4"))
+    p = subprocess.run(["git", "-C", str(repo), "cat-file", "blob", f"{r['branch']}:notes.txt"], capture_output=True)
+    assert p.stdout == b"1\r\ntwo\r\nthree\r\n4\r\n"
+
+
+def executable(folder):
+    first_line(folder)
+    (folder / ALPHA).chmod(0o755)
+
+
+@pytest.mark.skipif(WINDOWS, reason="there are no executable bits")
+@pytest.mark.parametrize("one, other", [(executable, last_line), (last_line, executable)])
+def test_a_new_mode_and_a_new_text_are_put_together(repo, calib, monkeypatch, one, other):
+    r = two(repo, calib, monkeypatch, one, other)
+    assert sh(repo, "ls-tree", r["branch"], ALPHA.as_posix()).startswith("100755")
+    assert sh(repo, "show", f"{r['branch']}:{ALPHA.as_posix()}").endswith("# last")
+
+
+def test_putting_changes_together_runs_no_program_that_the_repository_names(repo, calib, monkeypatch, trap):
+    command, sprung = trap
+    (repo / ".gitattributes").write_text("*.py merge=evil\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "merge")
+    sh(repo, "config", "merge.evil.driver", command)
+    r = two(repo, calib, monkeypatch, first_line, last_line)
+    assert "failed" not in str(statuses(r)) and not sprung()
+    sh(repo, "checkout", "-q", "-b", "other", "HEAD")
+    for branch, change in (("main", first_line), ("other", last_line)):  # to be sure that the trap works
+        sh(repo, "checkout", "-q", branch)
+        change(repo)
+        sh(repo, "commit", "-q", "-a", "-m", branch)
+    subprocess.run(["git", "-C", str(repo), "merge", "main"], capture_output=True)
+    assert sprung()
+
+
+# ------------------------------------------------------------ however it ends
+
+def at_work_until_stopped(folder, prompt, live):
+    """What a session does that is interrupted: it reports what it has used."""
+    writer_stub(prompt, folder, "opus", "edit" in prompt, 1, 1)
+    assert until(lambda: live.stopped)
+    return Result(False, 3000, 0.01, error=live.stopped)
+
+
+def test_a_signal_ends_all_sessions_and_books_each_of_them(repo, calib, monkeypatch):
+    before = picture(repo)
+
+    def job(folder, prompt, live):
+        if prompt == "edit 1":
+            signal.raise_signal(signal.SIGINT)
+        return at_work_until_stopped(folder, prompt, live)
+    Team(monkeypatch, 3, job)
+    r = run(repo, calib, edits(*"abcdef"), 3)
+    assert r["stop"] == "interrupted" and r["exit"] == 130 and r["spent"] == 9000
+    assert [j["status"].split(" (")[0] for j in r["jobs"]] == ["failed: interrupted"] * 3
+    assert all("w.py" in patch_of(r, j) for j in r["jobs"]) and len(r["skipped"]) == 3
+    assert picture(repo) == before and only_checkout(repo)
+
+
+def test_a_signal_while_work_is_being_committed_does_not_cost_it(repo, calib, monkeypatch):
+    commit = laststand.Worktree.commit
+
+    def unlucky(self, *args):
+        signal.raise_signal(signal.SIGINT)
+        return commit(self, *args)
+    monkeypatch.setattr(laststand.Worktree, "commit", unlucky)
+
+    def job(folder, prompt, live):
+        if prompt == "edit 1":
+            return writer_stub(prompt, folder, "opus", True, 1, 1)
+        return at_work_until_stopped(folder, prompt, live)
+    Team(monkeypatch, 2, job)
+    r = run(repo, calib, edits(*"abcd"), 2)
+    assert statuses(r)["edit 1"] == "ok (committed)" and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert r["stop"] == "interrupted" and len(r["jobs"]) == 2 and only_checkout(repo)
+
+
+def test_a_second_signal_breaks_off_what_hangs(repo, calib, monkeypatch):
+    """Two signals in the middle of a commit: git may wait for a filter of the user's that never answers."""
+    commit, broken_off = laststand.Worktree.commit, []
+
+    def hanging(self, *args):
+        if not broken_off:
+            broken_off.append(True)
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
+            pytest.fail("the second signal has done nothing")
+        return commit(self, *args)
+    monkeypatch.setattr(laststand.Worktree, "commit", hanging)
+    Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
+    r = run(repo, calib, edits("a", "b"), 1)
+    assert r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
+    assert statuses(r) == {"edit 1": "ok (committed)"} and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
+
+
+@pytest.mark.skipif(WINDOWS, reason="a program cannot press Ctrl-C there")
+def test_the_first_signal_does_not_break_off_git(repo, calib, monkeypatch, tmp_path):
+    """A git that is killed leaves a lock behind, and then nothing can be saved from that copy any more."""
+    (repo / ".gitattributes").write_text("w.py filter=slow\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "filter")
+    sh(repo, "config", "filter.slow.clean", f"touch '{tmp_path}/adding'; sleep 0.5; cat")
+
+    def press():
+        until((tmp_path / "adding").exists)
+        os.kill(os.getpid(), signal.SIGINT)
+    threading.Thread(target=press).start()
+    Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
+    r = run(repo, calib, edits("a", "b"), 1)
+    assert statuses(r) == {"edit 1": "ok (committed)"} and r["stop"] == "interrupted"
+
+
+def test_the_first_reason_to_stop_is_the_one_to_report(repo, calib, monkeypatch):
+    def job(folder, prompt, live):
+        time.sleep(0.3 * int(prompt[-1]))
+        return Result(False, error=f"outage {prompt[-1]}", known=False, outage=True)
+    Team(monkeypatch, 2, job)
+    assert run(repo, calib, reports(3), 2)["stop"] == "stopped: outage 1"
+
+
+def test_paid_usage_ends_all_sessions_at_once(repo, calib, monkeypatch):
+    def job(folder, prompt, live):
+        if prompt == "edit 2":
+            live.over = laststand.OVERAGE  # which came with its last response, so its own work is complete
+            return None
+        return at_work_until_stopped(folder, prompt, live)
+    Team(monkeypatch, 3, job)
+    r = run(repo, calib, edits(*"abcdef"), 3)
+    assert r["stop"] == "stopped: " + laststand.OVERAGE and r["exit"] == 1 and len(r["jobs"]) == 3
+    assert statuses(r)["edit 2"].startswith("ok")
+    assert all(s.startswith("failed: " + laststand.OVERAGE) for t, s in statuses(r).items() if t != "edit 2")
+
+
+def test_after_an_outage_no_job_starts_and_those_at_work_may_finish(repo, calib, monkeypatch):
+    refused = threading.Event()
+
+    def job(folder, prompt, live):
+        if prompt == "edit 1":
+            refused.set()
+            return Result(False, error="API error", known=False, outage=True)
+        assert refused.wait(20)
+        time.sleep(0.3)
+        assert not live.stopped
+        return writer_stub(prompt, folder, "opus", True, 1, 1)
+    Team(monkeypatch, 2, job)
+    r = run(repo, calib, edits(*"abcd"), 2)
+    assert r["stop"] == "stopped: API error" and r["exit"] == 1
+    assert statuses(r)["edit 2"] == "ok (committed)" and len(r["jobs"]) == 2
+
+
+def test_a_crash_ends_the_other_sessions_too(repo, calib, monkeypatch):
+    before = picture(repo)
+
+    def job(folder, prompt, live):
+        if prompt == "edit 1":
+            raise ValueError("boom")
+        return at_work_until_stopped(folder, prompt, live)
+    Team(monkeypatch, 3, job)
+    with pytest.raises(ValueError, match="boom"):
+        run(repo, calib, edits(*"abcd"), 3)
+    [r] = records(repo)
+    assert r["stop"] == "crashed: ValueError: boom" and len(r["jobs"]) == 3
+    assert statuses(r).pop("edit 1").startswith("interrupted (spend unknown, its cap is booked)")
+    assert sum(s.startswith("failed: interrupted (its changes: ") for s in statuses(r).values()) == 2
+    assert picture(repo) == before and only_checkout(repo)
+
+
+def test_a_copy_that_cannot_be_made_does_not_end_the_jobs_at_work(repo, calib, monkeypatch):
+    make = laststand.Worktree.__init__
+
+    def once(self, root, folder, commit):
+        if list(folder.glob("*")):
+            raise RuntimeError("git worktree failed: No space left on device")
+        make(self, root, folder, commit)
+    monkeypatch.setattr(laststand.Worktree, "__init__", once)
+    Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1), pause=0.2)
+    r = run(repo, calib, edits("a", "b", "c"), 2)
+    assert statuses(r) == {"edit 1": "ok (committed)"} and r["exit"] == 1
+    assert r["stop"] == "stopped: git worktree failed: No space left on device" and only_checkout(repo)
+
+
+# ------------------------------------------------------------ time
+
+def learned(calib, model, speed):
+    calib.rows.append(dict(kind="custom", model=model, est=20_000, tokens=20_000, usd=0.1, ok=True,
+                           seconds=20_000 / speed))
+
+
+def test_no_job_starts_that_would_miss_the_deadline(repo, calib, monkeypatch):
+    Team(monkeypatch)
+    learned(calib, "opus", 200)  # 100 seconds for one of these jobs
+    r = run(repo, calib, reports(2), 1, deadline=time.time() + 60)
+    assert r["jobs"] == [] and r["stop"] == "deadline reached" and r["exit"] == 1
+    r = run(repo, calib, reports(2), 1, deadline=time.time() + 200)
+    assert len(r["jobs"]) == 2
+
+
+def test_a_job_gets_no_more_time_than_the_deadline_leaves(repo, calib, monkeypatch):
+    limits = []
+
+    def session(prompt, cwd, model, write, max_usd, timeout, **_):
+        limits.append(timeout)
+        return Result(True, 20_000, 0.1, "done")
+    monkeypatch.setattr(laststand, "run_claude", session)
+    for longest in (900, 50):
+        run(repo, calib, reports(1), 1, deadline=time.time() + 100, task_timeout=longest)
+    assert 90 < limits[0] <= 100 and limits[1] == 50
+
+
+def test_a_faster_model_can_still_make_it(repo, calib, monkeypatch):
+    Team(monkeypatch)
+    learned(calib, "opus", 200)
+    learned(calib, "haiku", 2000)
+    r = execute(scan(repo), reports(1), parse_budget("2M"), calib, "", ["haiku", "opus"],
+                deadline=time.time() + 60, **QUIET)
+    assert [j["model"] for j in r["jobs"]] == ["haiku"]
+
+
+def test_the_time_that_jobs_take_is_learned(repo, calib, monkeypatch):
+    Team(monkeypatch, work=lambda *_: Result(True, 30_000, 0.1, "t", seconds=10.0))
+    run(repo, calib, reports(1), 1)
+    assert laststand.Calibration(calib.path).seconds("opus", 60_000) == pytest.approx(20)
+    assert calib.seconds("haiku", 60_000) == pytest.approx(20)  # better than no idea
+
+
+# ------------------------------------------------------------ the command line
+
+def test_the_plan_says_how_long_it_takes_and_how_many_jobs_run_at_a_time(repo, capsys):
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
+    many = capsys.readouterr().out
+    assert laststand.main(["plan", str(repo), "-b", "2M", "-j", "1"]) == 0
+    one = capsys.readouterr().out
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--mode", "conserve"]) == 0
+    assert "up to 4 jobs at a time" in many and "one job at a time" in one
+    assert "one job at a time" in capsys.readouterr().out
+    minutes = [float(out.split("about ")[1].split(" min")[0]) for out in (many, one)]
+    assert 0 < minutes[0] < minutes[1]
+
+
+def test_a_plan_takes_at_least_as_long_as_its_longest_job(capsys):
+    [task] = reports(1)
+    option = laststand.Option("opus", 60_000, 60_000, 1.0, 50.0, seconds=600.0)
+    laststand.show_plan([(task, option)], [], [task], parse_budget("2M"), 1.9e6, 4)
+    assert "about 10 min, up to 4 jobs at a time" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("number", ["0", "-1", "many"])
+def test_a_number_of_jobs_that_makes_no_sense_is_refused(repo, capsys, number):
+    with pytest.raises(SystemExit):
+        laststand.main(["run", str(repo), "-b", "2M", "-j", number, "-y"])
+    assert "--jobs" in capsys.readouterr().err
+
+
+def test_there_is_news_of_a_session_only_once_in_a_while(monkeypatch):
+    monkeypatch.setattr(laststand, "PROGRESS", 0.2)
+    live = laststand.Live()
+    assert live.news() == ""
+    time.sleep(0.25)
+    assert live.news() and live.news() == ""
+
+
+def test_every_line_says_which_job_it_is_about(repo, calib, monkeypatch):
+    monkeypatch.setattr(laststand, "PROGRESS", 0)
+    said = []
+
+    def job(folder, prompt, live):
+        live.doing = f"Read {prompt}"
+        time.sleep(1.5)
+    Team(monkeypatch, 2, job)
+    run(repo, calib, reports(2), 2, say=lambda text="": said.append(text))
+    for n in (1, 2):
+        about = [line for line in said if f"[{n}]" in line]
+        assert about[0].startswith(f"> [{n}] read {n}  (opus, est 20.0k tok")
+        assert f"last step: Read read {n}" in about[1]
+        assert about[-1].startswith(f"  [{n}] ok: 20.0k tok")
+
+
+@pytest.mark.skipif(WINDOWS, reason="process groups are a POSIX idea")
+def test_ctrl_c_does_not_reach_git(repo):
+    """In a terminal it goes to the whole group. git would drop a commit that it has half done."""
+    group = laststand.git(repo, "-c", "alias.group=!ps -o pgid= -p $$", "group")
+    assert int(group) != os.getpgrp()
