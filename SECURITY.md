@@ -76,7 +76,7 @@ credits you unless you prefer not to be named.
   above all changes to CI workflows, build scripts and dependencies.
 - Text in a repository that talks a model into a bad report or a bad edit within these limits.
 - What the code of the repository, or of a model, does once your `--test` command runs it. That includes making the
-  tests pass: *verified* means that they did, and not that the work is right or harmless.
+  tests pass: *verified* means that they did, and that they look at it, but not that the work is right or harmless.
 - A secret in a file whose name does not give it away, or in an environment variable that looks like any other.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
 - A filter (`filter.*`) in the `.git/config` of a repository that somebody handed you as a folder or an archive.

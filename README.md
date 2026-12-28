@@ -147,7 +147,8 @@ stopped it, `2` it did not start, for example because your tests fail already, `
    way run side by side. After each job it corrects its estimates with the real spend, and optimises again
    for what is left.
 6. **Test.** With `--test`, your tests run on the work of each editing job, together with all that has landed
-   before. What passes lands on the branch. The rest is parked as a patch.
+   before. What passes lands on the branch, and the report says whether your tests look at the code that has
+   changed at all. The rest is parked as a patch.
 7. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
 
 [How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers

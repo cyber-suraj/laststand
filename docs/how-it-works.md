@@ -157,12 +157,16 @@ laststand breaks every source file in that copy, and they must fail. If they pas
 work from bad. Often they look at an installed version of the project, and not at the files next to them. In both cases
 no job starts: the run ends with exit code 2, the last lines that the tests have printed, and a hint.
 
+For your tests this is as if somebody had made a typing error in every file. Most just fail. A careless script could go
+on, and delete `"$folder"/*` although nobody has set `$folder`. So laststand breaks shell scripts in a way that also
+ends the script which loads them. `set -eu` at the beginning of your own ones helps in all the other cases.
+
 **Then each editing job is put to the test**, one after the other: its work on top of all that has landed before. So
 the tests always see everything together. Two jobs can each pass them alone, and fail them together.
 
 | The tests | The work |
 |---|---|
-| pass | lands on the branch, and counts as *verified* |
+| pass | lands on the branch, as *verified* or *unverified* (see below) |
 | fail | is *parked*: kept as a patch next to the report. The status names the first thing that has failed, and says where to find what the tests have printed |
 | take more than three times as long as usual, plus a minute, or print more than 100 MB | is parked too |
 | are cut off by the deadline, by Ctrl-C or by a crash | is parked too, without a result |
@@ -173,10 +177,19 @@ for its tests as well.
 After two failures in a row laststand also runs the tests without any new work. If they fail then too, it is not the
 jobs' fault. Maybe a server is down that they need. No other editing job starts then, because its work could not land.
 
-**Verified means one thing: with this work in place, your command has ended with exit code 0.** It says nothing about
-what your tests do not check. A job can also change what judges it. If one has taken lines out of existing tests, or has
-changed a file that commonly decides how they are run, such as `package.json` or `conftest.py`, its status tells you to
-look at that. This is a hint, and not a guarantee: there are more such files than any list has.
+**Verified means two things: your tests pass with this work, and they fail once the code that it has changed is
+broken.** For that, laststand runs them a second time. So at least one of them looks at that code. All other work that
+lands is *unverified*, and its status says why:
+
+- The tests pass all the same. They never look at that code. Or the job has only written tests, and nothing runs them.
+- laststand cannot tell. The job has changed something else than code, such as a README or a CI workflow, or it has only
+  removed code. Or there was no time left for the second run.
+- The job has changed what judges it: it has taken lines out of existing tests, or has changed a file that commonly
+  decides how they are run, such as `package.json` or `conftest.py`. There are more such files than any list has, so do
+  not rely on this one.
+
+Even *verified* does not say that the work is right: no test checks everything. In a compiled language it says less
+than elsewhere, because broken code already fails to compile, whether a test looks at it or not.
 
 **What the copy contains.** Your last commit with the work of the jobs. Of the files that git ignores, only
 installed dependencies are copied there: `node_modules` next to a `package.json`, `vendor` next to a `composer.json`

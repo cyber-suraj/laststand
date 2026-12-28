@@ -13,7 +13,8 @@ settled.
 - **Your tests decide what lands.** `--test` names the command that runs them. Before anything is spent, they have to
   pass on your last commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
   job, together with all that has landed before. Work that fails is parked: you get it as a patch, with what the tests
-  have printed. Beware: they run what a model has just written, with your rights. That is
+  have printed. Work that passes is called verified only if the tests also notice it when the code that has changed is
+  broken. Beware: they run what a model has just written, with your rights. That is
   [not a sandbox](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
 - **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
   each in a copy of its own. In conserve mode it is still one after the other. A budget of five cents that took four
