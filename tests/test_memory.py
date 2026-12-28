@@ -804,10 +804,11 @@ def test_if_git_has_forgotten_where_a_run_began_nobody_is_judged(shop, calib, mo
     """What was there before the run would pass for something that has come later."""
     r = do(shop, calib, monkeypatch, "todo")
     sh(shop, "branch", "-D", r["branch"])
-    assert [good for *_, good in Past(scan(shop)).fared] == [False] * 3
     file = laststand.state_dir(shop) / f"run-{r['stamp']}.json"
-    file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "base": "1" * 40}), "utf-8")
-    assert not Past(scan(shop)).fared
+    for base, fared in ((r["base"], [False] * 3), ("1" * 40, [])):
+        record = {**json.loads(file.read_text("utf-8")), "base": base, "began": time.time() + 200_000}
+        file.write_text(json.dumps(record), "utf-8")
+        assert [good for *_, good in Past(scan(shop)).fared] == fared
 
 
 def test_settings_that_change_how_git_names_files_change_nothing(shop, calib, monkeypatch):
@@ -1102,13 +1103,13 @@ def test_a_link_in_the_place_of_a_copy_leads_nowhere(shop, calib, monkeypatch, t
     assert (tmp_path / "mine/diary.txt").read_text() == "private\n"
 
 
-@pytest.mark.parametrize("deadline", [None, 1])
+@pytest.mark.parametrize("deadline", [None, 1, 3600])
 def test_what_is_left_is_saved_even_if_a_filter_never_answers(shop, calib, monkeypatch, deadline):
     write(shop, ".gitattributes", "*.bin filter=hangs\n")
     commit(shop)
     sh(shop, "config", "filter.hangs.clean", "sleep 100")
     killed(shop, lambda copy: write(copy.path, "data.bin", "paid for\n"))
-    monkeypatch.setattr(laststand, "PATIENCE", 100 if deadline else 1)  # less than that, once there is a deadline
+    monkeypatch.setattr(laststand, "PATIENCE", 100 if deadline == 1 else 1)  # or less, if the deadline comes first
     monkeypatch.setattr(laststand, "LEAST_PATIENCE", 1)
     Team(monkeypatch)
     began, said = time.monotonic(), []

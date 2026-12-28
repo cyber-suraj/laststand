@@ -67,9 +67,10 @@ def reports(n):
     return [Task(f"custom-r{i}", "custom", f"read {i}", f"read {i}", 10_000, score=60 - i) for i in range(1, n + 1)]
 
 
-def run(root, calib, tasks, workers, budget="2M", **options):
-    options = {**QUIET, **options}
-    return execute(scan(root), tasks, parse_budget(budget), calib, "", ["opus"], workers=workers, **options)
+def run(root, calib, tasks, workers, budget="2M", test="", **options):
+    s, options = scan(root), {**QUIET, **options}
+    s.test = test
+    return execute(s, tasks, parse_budget(budget), calib, "", ["opus"], workers=workers, **options)
 
 
 def statuses(r):
@@ -458,10 +459,11 @@ def test_a_copy_that_was_broken_off_by_the_user_is_not_an_error(repo, calib, mon
     assert r["jobs"] == [] and len(r["skipped"]) == 2
 
 
-@pytest.mark.parametrize("what, wait", [("clean", 3), ("clean", -1), ("smudge", 3)])
-def test_a_deadline_ends_a_git_that_hangs_as_well(repo, calib, monkeypatch, stuck, what, wait):
+@pytest.mark.parametrize("what, wait, test", [("clean", 3, ""), ("clean", -1, ""), ("smudge", 3, ""),
+                                              ("smudge", 3, "exit 0")])
+def test_a_deadline_ends_a_git_that_hangs_as_well(repo, calib, monkeypatch, stuck, what, wait, test):
     """The filter wants a password, perhaps, and at night nobody is there. A job may end just before the deadline, or
-    be ended by it."""
+    be ended by it. And it can be the copy for a job that cannot be made, or the one for the tests."""
     monkeypatch.setattr(laststand, "LEAST_PATIENCE", 1)
     monkeypatch.setattr(laststand.Calibration, "seconds", lambda *_: 0.1)  # or no job would start
 
@@ -473,7 +475,7 @@ def test_a_deadline_ends_a_git_that_hangs_as_well(repo, calib, monkeypatch, stuc
     if what == "smudge":
         stuck("smudge", signals=False)
     began, deadline = time.monotonic(), time.time() + 6
-    r = run(repo, calib, edits("a", "b"), 1, deadline=deadline)
+    r = run(repo, calib, edits("a", "b"), 1, deadline=deadline, test=test)
     assert time.monotonic() - began < 30 and only_checkout(repo)
     if what == "clean":
         [job] = r["jobs"]
@@ -481,6 +483,23 @@ def test_a_deadline_ends_a_git_that_hangs_as_well(repo, calib, monkeypatch, stuc
         assert kept_files(r, job)[ALPHA.as_posix()] == "# first\n" + (repo / ALPHA).read_text()
     else:
         assert r["jobs"] == [] and "it took too long" in r["stop"]
+
+
+def test_git_may_still_save_the_work_once_the_deadline_has_come(repo, calib, monkeypatch):
+    """That can take longer than a moment. The job was paid for."""
+    (repo / ".gitattributes").write_text("*.py filter=slow\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "filter")
+    monkeypatch.setattr(laststand.Calibration, "seconds", lambda *_: 0.1)
+
+    def job(folder, prompt, live):
+        first_line(folder)
+        sh(repo, "config", "filter.slow.clean", "sleep 2; cat")
+        until(lambda: time.time() > deadline + 0.5)
+    Team(monkeypatch, 1, job)
+    deadline = time.time() + 3
+    r = run(repo, calib, edits("a", "b"), 1, deadline=deadline)
+    assert [j["verdict"] for j in r["jobs"]] == ["unverified"] and r["stop"] == "deadline reached"
 
 
 @pytest.mark.parametrize("signals, least, most", [(1, 6, 14), (12, 0, 5)])
