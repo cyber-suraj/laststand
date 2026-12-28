@@ -295,7 +295,7 @@ def write_hist(path, rows):
 def test_calibration_ratio_median_and_clamp(tmp_path):
     p = tmp_path / "h.jsonl"
     rows = [dict(kind="tests", model="opus", est=100, tokens=t, usd=0.0, ok=True) for t in (100, 200, 300)]
-    rows += [dict(kind="tests", model="opus", est=100, tokens=9000, usd=0, ok=False)]  # failed: ignored
+    rows += [dict(kind="tests", model="opus", est=100, tokens=90, usd=0, ok=False)]  # failed early: ignored
     rows += [dict(kind="docs", model="opus", est=100, tokens=10_000, usd=0, ok=True)]
     rows += [dict(kind="ci", model="opus", est=1000, tokens=1, usd=0, ok=True)]
     write_hist(p, rows)
@@ -1115,3 +1115,94 @@ def test_ctrl_d_at_the_question_means_no(repo, capsys, monkeypatch):
     monkeypatch.setattr("builtins.input", closed)
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock"]) == 1
     assert not list((repo / ".laststand").glob("run-*.json"))
+
+
+# ------------------------------------------------------------ jobs the user asked for
+
+ASKED = "Research rate-limiting strategies for our API and recommend one"
+
+
+@pytest.fixture
+def busy(tmp_path):
+    """A repository with far more work than the budget can buy."""
+    root = tmp_path / "busy"
+    (root / "src").mkdir(parents=True)
+    for i in range(40):
+        (root / "src" / f"m{i:02}.py").write_text("def f(x):\n    return x  # TODO\n" * 40)
+    sh(root, "init", "-q", "-b", "main")
+    sh(root, "add", "-A")
+    sh(root, "commit", "-q", "-m", "init")
+    return root
+
+
+@pytest.mark.parametrize("flags", [["-b", "60k"], ["-b", "300k", "-g", "ship v1: tests and bug fixes"],
+                                   ["-b", "$0.05"], ["-b", "60k", "--mode", "conserve"]])
+def test_what_the_user_asks_for_runs_first(busy, capsys, flags):
+    _, run = run_mock_main(busy, capsys, *flags, "-t", ASKED, "-w", "Rename the project")
+    assert {j["title"] for j in run["jobs"][:2]} == {ASKED[:57] + "...", "Rename the project"}
+
+
+def test_the_plan_says_so_if_there_is_no_room_for_what_the_user_asks_for(busy, capsys):
+    assert laststand.main(["plan", str(busy), "-b", "20k", "--models", "opus", "-t", ASKED]) == 0
+    note = f"note: no room for this job of yours, which needs about 30.0k tok: {ASKED[:57]}..."
+    assert note in capsys.readouterr().out
+
+
+def test_smart_does_not_spend_before_a_run_that_nobody_can_confirm(repo, monkeypatch, capsys):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    assert laststand.main(["run", str(repo), "-b", "2M", "--smart"]) == 2  # run_claude would raise
+    assert "pass --yes" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------ which files have tests, and big repositories
+
+@pytest.mark.parametrize("source, test, tested", [
+    ("src/main/java/app/OrderService.java", "src/test/java/app/OrderServiceTest.java", True),
+    ("src/Billing/Invoice.cs", "tests/Billing.Tests/InvoiceTests.cs", True),
+    ("lib/Parser.scala", "test/ParserSpec.scala", True),
+    ("pkg/store.go", "pkg/store_test.go", True), ("lib/user.rb", "spec/user_spec.rb", True),
+    ("web/api.ts", "web/api.test.ts", True), ("src/util.py", "tests/test_util.py", True),
+    ("web/Button.tsx", "web/__tests__/Button.tsx", True),
+    ("src/api_client.py", "tests/test-api-client-errors.py", True),
+    ("src/Order.java", "src/test/java/OrderServiceTest.java", False), ("src/contest.py", "tests/test_con.py", False),
+])
+def test_a_file_that_has_a_test_is_recognised_by_its_name(plain, source, test, tested):
+    for f in (source, test):
+        (plain / f).parent.mkdir(parents=True, exist_ok=True)
+        (plain / f).write_text("line\n" * 60)
+    titles = [t.title for t in build_tasks(scan(plain), per_kind=50)]
+    assert (f"Write tests for {source}" not in titles) is tested
+
+
+def test_a_big_repository_is_planned_in_seconds():
+    s = laststand.RepoScan(".", files=[laststand.FileInfo(f"{d}/{p}a_{i}_b.py", 4000, 100, 0, d == "tests")
+                                       for i in range(6000) for d, p in (("src", ""), ("tests", "test_"))])
+    began = laststand.time.monotonic()
+    assert not any(t.kind == "tests" for t in build_tasks(s))
+    assert laststand.time.monotonic() - began < 5  # it took minutes
+
+
+def test_the_plan_says_so_if_a_repository_is_too_big_to_be_read_in_full(repo, monkeypatch, capsys):
+    monkeypatch.setattr(laststand, "MAX_FILES", 2)
+    for command in (["scan", str(repo)], ["plan", str(repo), "-b", "2M"]):
+        assert laststand.main(command) == 0
+        assert "note: this repository is big. Only its first 2 source files were looked at." in capsys.readouterr().out
+
+
+# ------------------------------------------------------------ refusals that do not look like the recorded ones
+
+@pytest.mark.parametrize("answer, why", [
+    ({"subtype": "success", "result": "You've hit your limit \u00b7 resets 3am"}, "You've hit your limit"),
+    ({"subtype": "error_during_execution", "result": None}, "the session broke off"),
+    ({"subtype": "something_new", "result": "No."}, "No."), ({"subtype": "success", "result": ""}, "API error"),
+])
+def test_a_session_that_never_got_to_work_counts_as_an_outage(answer, why):
+    """The answer at a used-up plan limit was never recorded. Whatever it is, the next job would get it too."""
+    r = read_result({"type": "result", "is_error": True, "modelUsage": {}, "usage": {}, **answer})
+    assert r.outage and not r.ok and r.error.startswith(why)
+
+
+def test_jobs_that_were_stopped_for_using_too_much_still_correct_the_estimate(tmp_path):
+    p = tmp_path / "h.jsonl"
+    write_hist(p, [dict(kind="tests", model="haiku", est=1000, tokens=t, usd=0.1, ok=False) for t in (3000, 200)])
+    assert Calibration(path=p).ratio("tests") == 3.0  # the one that failed early says nothing

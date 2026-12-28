@@ -202,6 +202,14 @@ def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo)
     assert 0 < run["spent"] < 3 * 5010 and clean(repo)
 
 
+def test_a_used_up_limit_ends_the_session():
+    live = Live()
+    live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}))
+    assert not live.stopped
+    live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}))
+    assert live.stopped == laststand.LIMIT
+
+
 def test_a_long_job_says_once_in_a_while_how_far_it_is(fake_claude, monkeypatch, plain, calib):
     monkeypatch.setattr(laststand, "PROGRESS", 0)
     fake_claude("stuck")
@@ -257,6 +265,18 @@ def test_a_signal_ends_the_session_keeps_its_changes_and_writes_the_report(repo,
     assert job["tokens"] == 3 * 1002  # what it really used, not the estimate
     assert "half.py" in patch_of(run, job) and "interrupted" in report(repo)
     assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo) and only_checkout(repo)
+
+
+@pytest.mark.skipif(WINDOWS, reason="nohup is a POSIX command")
+def test_nohup_keeps_its_promise(repo, tmp_path):
+    p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL,
+                  preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+    p.send_signal(signal.SIGHUP)
+    time.sleep(0.5)
+    assert p.poll() is None and records(repo) == []  # still at its first job
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=30)
+    assert p.returncode == 130
 
 
 def test_an_interrupt_while_a_session_is_being_started_does_not_wait_for_it(fake_claude, monkeypatch, tmp_path):

@@ -152,6 +152,7 @@ SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build", "target", "
              "third_party", "site-packages", "coverage"}
 CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".php", ".c",
             ".cc", ".cpp", ".h", ".hpp", ".cs", ".kt", ".swift", ".scala", ".sh", ".lua"}
+MAX_FILES = 20_000  # source files that a scan reads
 CONVENTIONS = ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"]  # isolated sessions do not load these
 MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
              "Gemfile", "pom.xml", "build.gradle", "composer.json"]
@@ -171,10 +172,14 @@ def human(n: float) -> str:
     return f"{n:.0f}"
 
 
+# Fillers and variation selectors count as printable, but nobody can see them.
+UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
+
+
 def printable(text: str) -> str:
-    """Drop control and invisible characters: text that a model or a repo wrote must not
-    be able to drive the terminal it is shown in."""
-    return "".join(c for c in text if c in "\n\t" or c.isprintable())
+    """Drop control and invisible characters. Text that a model or a repo wrote must not be able to drive the
+    terminal it is shown in, nor say more to a model than to the human who approves it."""
+    return UNSEEN.sub("", "".join(c for c in text if c in "\n\t" or c.isprintable()))
 
 
 def say(text: str = "") -> None:
@@ -205,7 +210,9 @@ def stoppable():
             stopping.append(True)
             ignore_signals()
             raise KeyboardInterrupt
-    before = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+    before = {sig: handler for sig in STOP_SIGNALS if (handler := signal.getsignal(sig)) != signal.SIG_IGN}
+    for sig in before:  # one that is ignored already stays so: this is what `nohup` does
+        signal.signal(sig, stop)
     try:
         yield
     finally:
@@ -440,7 +447,7 @@ def _candidate_files(root: Path, listed: list | None):
             yield Path(dp) / fn
 
 
-def scan(root, max_files: int = 4000) -> RepoScan:
+def scan(root) -> RepoScan:
     root = Path(root).resolve()
     s = RepoScan(str(root))
     listed = None
@@ -465,11 +472,11 @@ def scan(root, max_files: int = 4000) -> RepoScan:
         except OSError:
             continue
         rel = p.relative_to(root).as_posix()
-        if not rel.isprintable():  # it would end up in prompts and on the terminal
+        if not rel.isprintable() or rel != printable(rel):  # it would end up in prompts and on the terminal
             continue
         s.files.append(FileInfo(rel, size, text.count("\n") + 1,
                                 len(TODO_RE.findall(text)), is_test_path(rel)))
-        if len(s.files) >= max_files:
+        if len(s.files) >= MAX_FILES:
             s.truncated = True
             break
     for name in ("README.md", "README.rst", "README.txt", "README", "readme.md"):
@@ -538,10 +545,18 @@ def uncommitted(root) -> str:
         return git_top(root, DIFF_LIMIT, "diff", *PLAIN_DIFF, "-D", "HEAD", *NO_SECRETS, GIT_INDEX_FILE=str(index))
 
 
-def _has_test(f: FileInfo, tests: list) -> bool:
-    stem = re.escape(Path(f.path).stem.lower())
-    pat = re.compile(rf"(^|[_.\-]){stem}([_.\-]|$)")
-    return any(pat.search(Path(t.path).stem.lower()) for t in tests)
+def _words(stem: str) -> list:
+    return re.split(r"[_.\-]+", stem.lower())
+
+
+def tested_names(tests: list) -> set:
+    """What test files are about, going by their names: any run of words in `test_api_client.py`, and
+    `OrderServiceTest.java` without its ending."""
+    names = set()
+    for t in tests:
+        words = _words(re.sub(r"(?<=[a-z0-9])(Tests?|Spec)$", "", Path(t.path).stem))[:12]
+        names.update("_".join(words[a:b]) for a in range(len(words)) for b in range(a + 1, len(words) + 1))
+    return names
 
 
 def rules(s: RepoScan, write: bool) -> str:
@@ -573,7 +588,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
         return 0.6 + heat(f) / top  # 0.6 .. 1.6
 
     hot = sorted(code, key=heat, reverse=True)
-    for f in [f for f in hot if f.loc >= 20 and not _has_test(f, s.tests)][:per_kind]:
+    tested = tested_names(s.tests)
+    for f in [f for f in hot if f.loc >= 20 and "_".join(_words(Path(f.path).stem)) not in tested][:per_kind]:
         add("tests", f.path, f"Write tests for {f.path}", f.size / 4, sig(f))
     for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos)[:per_kind]:
         add("todo", f.path, f"Resolve {f.todos} TODO/FIXME in {f.path}", f.size / 4,
@@ -648,9 +664,10 @@ class Calibration:
 
     def ratio(self, kind: str) -> float:
         """actual / uncalibrated estimate. Falls back to the ratio seen across all
-        kinds, so one real job already corrects every estimate on this machine."""
+        kinds, so one real job already corrects every estimate on this machine. A failed job
+        counts if it had passed its estimate: that was too low, whatever else went wrong."""
         seen = [(_num(r.get("tokens")) / _num(r.get("est")), r.get("kind")) for r in self.rows
-                if r.get("ok") and _num(r.get("est")) > 0 and _num(r.get("tokens")) > 0]
+                if _num(r.get("est")) > 0 and _num(r.get("tokens")) > (0 if r.get("ok") else _num(r.get("est")))]
         xs = [x for x, k in seen if k == kind] or [x for x, _ in seen]
         return min(4.0, max(0.25, statistics.median(xs[-20:]))) if xs else 1.0
 
@@ -730,10 +747,15 @@ def allowed_tiers(tasks: list, mode: str) -> dict:
 
 
 def best_plan(tasks: list, capacity: float, allowed: dict) -> list:
-    """The most valuable set of allowed (job, tier) pairs that fits, best value per cost first."""
+    """The most valuable set of allowed (job, tier) pairs that fits: first among the jobs that the user has
+    asked for, then among the rest for what is left. Each part starts with the best value per cost."""
+    picks: list = []
     for t in tasks:
         t.options = [o for o in t.options if o.model in allowed.get(t.id, ())]
-    return knapsack([t for t in tasks if t.options], capacity)
+    for asked_for in (True, False):
+        left = capacity - sum(o.cost for _, o in picks)
+        picks += knapsack([t for t in tasks if t.options and t.pinned == asked_for], left)
+    return picks
 
 
 def knapsack(tasks: list, capacity: float, buckets: int = 2000) -> list:
@@ -816,14 +838,18 @@ def read_result(data: dict) -> Result:
     tokens = sum(billable(u) for u in per_model.values() if isinstance(u, dict)) or billable(data.get("usage") or {})
     ok = not data.get("is_error") and data.get("subtype", "success") == "success"
     text, error = str(data.get("result") or ""), str(data.get("subtype") or "error")
-    outage = not ok and data.get("terminal_reason") == "api_error"  # its subtype still says "success"
+    # An API error says so in `terminal_reason`, while its subtype is "success". Not every refusal has been
+    # recorded, so a session that ended badly without having used anything counts as one too.
+    outage = not ok and (data.get("terminal_reason") == "api_error" or error == "success" or not tokens)
     if outage:
-        text, error = "", " ".join(printable(text).split())[:200] or "API error"
+        said = " ".join(printable(text).split())[:200]
+        text, error = "", said or ENDINGS.get(error, "API error")
     return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), text,
                   error="" if ok else ENDINGS.get(error, error), outage=outage)
 
 
 OVERAGE = "paid usage beyond your plan has begun"
+LIMIT = "your usage limit is reached"
 
 
 class Live:
@@ -864,8 +890,11 @@ class Live:
                         target = str(part["input"].get("file_path") or part["input"].get("pattern") or "")
                         name = target.replace("\\", "/").rsplit("/", 1)[-1]
                         self.doing = printable(f"{part['name']} {name}").strip()
-            elif e["type"] == "rate_limit_event" and e["rate_limit_info"].get("isUsingOverage"):
-                self.stop(OVERAGE)
+            elif e["type"] == "rate_limit_event":
+                if e["rate_limit_info"].get("isUsingOverage"):
+                    self.stop(OVERAGE)
+                elif e["rate_limit_info"].get("status") == "rejected":
+                    self.stop(LIMIT)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass  # not an event we know, and the final one has the totals
         return None
@@ -997,7 +1026,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     else:
         r = Result(False, error=f"claude exited {p.returncode}: {said or 'no output'}", known=False, outage=True)
     if live.stopped and not r.ok:
-        r.error, r.outage = live.stopped, live.stopped == OVERAGE
+        r.error, r.outage = live.stopped, live.stopped in (OVERAGE, LIMIT)
     r.seconds = time.monotonic() - t0
     return r
 
@@ -1049,7 +1078,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
                 continue
             title = " ".join(printable(str(e["title"])).split())[:60]
             est = max(10_000, min(2_000_000, int(e.get("est_tokens") or 60_000)))
-            extras.append(Task(f"custom-{hashlib.sha1(title.encode()).hexdigest()[:6]}", "custom", title,
+            extras.append(Task(f"proposed-{len(extras) + 1}", "custom", title,
                                printable(str(e["prompt"])) + rules(s, write), write=write,
                                score=min(100.0, max(0.0, float(e.get("score", 50)))), est_override=est,
                                proposed_by=model))
@@ -1347,7 +1376,7 @@ def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity:
               f"{f'{o.usd:.3f}' if usd else human(o.cost):>10}{o.value:>7.0f}{o.roi * scale:>12.1f}")
     used = sum(o.cost for _, o in picks)
     listed = {t.id for t, _ in picks + standby}
-    left_out = [t.title for t in tasks if t.id not in listed]
+    left_out = [t.title for t in tasks if t.id not in listed and not t.pinned]
     print(f"\nplan: {len(picks)} of {len(tasks)} jobs | uses {budget.fmt(used)} of "
           f"{budget.fmt(capacity)} spendable ({used / capacity if capacity > 0 else 0:.0%}) | "
           f"expected value {sum(o.value for _, o in picks):.0f}")
@@ -1356,13 +1385,18 @@ def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity:
         for t, o in standby:
             print(f"  {t.title} ({o.model}, {human(o.tokens)} tok)")
         print()
+    for t in tasks:
+        if t.pinned and t.id not in listed:
+            needs = f", which needs about {budget.fmt(min(o.cost for o in t.options))}" if t.options else ""
+            print(f"note: no room for this job of yours{needs}: {t.title}")
     if left_out:
         print("left out: " + "; ".join(left_out[:6]) + (" ..." if len(left_out) > 6 else ""))
     print("After each job the rest is planned again with the real spend: jobs can move, be skipped or change "
           "model.\nA job that is not listed here never runs.")
     for t in tasks:
         if t.proposed_by:  # nobody has read this prompt yet: show all of it before it can be approved
-            print(f"\nproposed by {t.proposed_by} [{'edit' if t.write else 'read'}] {t.title}\n{t.prompt}")
+            print(f"\nproposed by {t.proposed_by} [{'edit' if t.write else 'read'}] {t.title}")
+            print("\n".join(f"  | {line}" for line in t.prompt.splitlines() if line.strip()))
 
 
 def main(argv=None) -> int:
@@ -1423,6 +1457,8 @@ def main(argv=None) -> int:
 
 def command(args, root: Path) -> int:
     s = scan(root)
+    if s.truncated:
+        print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
     if args.cmd == "scan":
         tasks = build_tasks(s)
         calib = Calibration()
@@ -1450,6 +1486,9 @@ def command(args, root: Path) -> int:
     payer, problem = ("nobody, this is a mock run", "") if mock else preflight()
     if problem and args.cmd == "run":
         print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if args.cmd == "run" and not args.yes and not sys.stdin.isatty():  # before --smart spends anything
+        print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
         return 2
     calib = Calibration()
     per_kind, dropped = 5, 0
@@ -1504,9 +1543,6 @@ def command(args, root: Path) -> int:
         return 0 if picks else 1
 
     if not args.yes:
-        if not sys.stdin.isatty():
-            print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
-            return 2
         question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}? [y/N] "
         try:
             answer = input(question)
