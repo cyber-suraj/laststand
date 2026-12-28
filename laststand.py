@@ -399,10 +399,12 @@ def _git(root, *args: str, **env) -> subprocess.CompletedProcess:
             with subprocess.Popen(**_git_call(root, args, env), stdout=out, stderr=err) as p:
                 began = time.monotonic()
                 try:
-                    while p.returncode is None and not gave_up:
-                        with contextlib.suppress(subprocess.TimeoutExpired):
+                    while not gave_up:
+                        try:
                             p.wait(1)  # in steps, since no signal gets in on Windows while Python waits
-                        gave_up = bool(HURRY) and time.monotonic() - max(began, HURRY[0]) > GRACE / len(HURRY)
+                            break
+                        except subprocess.TimeoutExpired:
+                            gave_up = bool(HURRY) and time.monotonic() - max(began, HURRY[0]) > GRACE / len(HURRY)
                 finally:
                     if p.returncode is None:
                         signal_all(p, "SIGTERM")  # told to end, git leaves no lock behind

@@ -776,6 +776,17 @@ def test_a_git_that_cannot_be_started_has_failed(repo, monkeypatch):
         laststand.git(repo, "status", check=True)
 
 
+def test_a_git_that_has_ended_by_itself_is_not_said_to_be_broken_off(repo, monkeypatch):
+    """However late it was: what it says is what the user has to know."""
+    wait = subprocess.Popen.wait
+    monkeypatch.setattr(subprocess.Popen, "wait", lambda self, timeout=None: wait(self))  # it ends within one step
+    monkeypatch.setattr(laststand, "GRACE", 0)
+    monkeypatch.setattr(laststand, "HURRY", [time.monotonic()])
+    with pytest.raises(RuntimeError, match="'nonsense' is not a git command"):
+        laststand.git(repo, "nonsense", check=True)
+    assert len(laststand.HURRY) == 1
+
+
 def test_a_git_that_fails_without_a_word_is_not_said_to_be_broken_off(repo):
     with pytest.raises(RuntimeError, match="git quiet failed: exit code 3$"):
         laststand.git(repo, "-c", "alias.quiet=!exit 3", "quiet", check=True)
