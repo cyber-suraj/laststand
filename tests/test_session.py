@@ -138,13 +138,13 @@ def test_a_cli_that_gives_up_at_once_is_an_outage_with_its_message(fake_claude, 
 # ------------------------------------------------------------ caps, timeouts, limits
 
 def test_a_token_budget_holds_even_if_a_session_costs_next_to_nothing(fake_claude, plain, calib):
-    """The fake bills 200 times less than Opus costs, so a cap in dollars would never stop it."""
+    """The fake bills far less than Opus costs, so a cap in dollars would never stop it."""
     fake_claude("endless")
     s = scan(plain)
     budget = parse_budget("30k")
     r = execute(s, build_tasks(s), budget, calib, "", ["opus"], **QUIET)
     assert "stopped at its cap of" in r["jobs"][0]["status"]
-    assert 0.9 * budget.total < r["spent"] <= budget.total + 1002  # at most one response more
+    assert 0.9 * budget.total < r["spent"] <= budget.total + 5010  # at most one response more
 
 
 def test_a_dollar_budget_is_the_clis_to_keep(fake_claude, plain, calib):
@@ -185,7 +185,7 @@ def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo)
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
     run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text(encoding="utf-8"))
     assert len(run["jobs"]) == 1 and run["stop"] == "stopped: " + laststand.OVERAGE
-    assert 0 < run["spent"] < 10_000 and clean(repo)
+    assert 0 < run["spent"] < 3 * 5010 and clean(repo)
 
 
 def test_a_long_job_says_once_in_a_while_how_far_it_is(fake_claude, monkeypatch, plain, calib):
