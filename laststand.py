@@ -189,6 +189,11 @@ def one_line(text: str) -> str:
     return " ".join(printable(text).split())
 
 
+def some(names: list) -> str:
+    """The first of these file names, and how many more there are."""
+    return one_line(", ".join(names[:3])) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+
+
 def say(text: str = "") -> None:
     """print() that arrives at once and survives a closed terminal: the run must still clean up."""
     try:
@@ -1354,9 +1359,7 @@ class Worktree:
             (place / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
         if files:
-            said += (f" (kept in out/{place.name}, because git does not take it: "
-                     + one_line(", ".join(f.as_posix() for f in files[:3]))
-                     + (f" and {len(files) - 3} more)" if len(files) > 3 else ")"))
+            said += f" (kept in out/{place.name}, because git does not take it: {some([f.as_posix() for f in files])})"
         return said
 
 
@@ -1364,18 +1367,29 @@ class Worktree:
 # code that a model has just written.
 PRIVATE = re.compile(r"^(anthropic|claude|laststand)|key|token|secret|passw|passphrase|_pwd|credential|auth(?!or_)"
                      r"|dsn|webhook|connection_?string|(^|_)pat$", re.I)
-HAS_PASSWORD = re.compile(r"(?<!ssh)://([^/\s@]+|[^/\s@]*:[^\s@]+)@|\b(password|pwd|accountkey)=", re.I)
+HAS_PASSWORD = re.compile(r"(?<!ssh)://[^/\s@]+@|://[^/\s@]*:[^\s@]+@|\b(password|pwd|accountkey)=", re.I)
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",), "Gemfile": ("vendor", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
 KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
-BROKEN = "laststand broke this file on purpose ((\n"  # no language takes that for a program
+# What goes into a file to break it. PHP would only print it if it did not begin like that. And a shell goes on after an
+# error in a script that it loads: without the variables from there, `rm -r "$folder/"` can mean the whole disk.
+BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
+          "": "<?php laststand broke this file on purpose ((\n"}
 # Files that commonly decide how the tests are run, or which program runs them.
 TEST_SETUP_RE = re.compile(
     r"(^|/)(package\.json|composer\.json|(gnu)?makefile|justfile|rakefile|cmakelists\.txt|cargo\.toml|pom\.xml"
-    r"|phpunit\.xml(\.dist)?|pyproject\.toml|\.?(setup|tox|pytest)\.(py|cfg|ini|toml)|\.\w+rc(\.\w+)?|\.rspec"
-    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+"
+    r"|phpunit\.xml(\.dist)?|pyproject\.toml|\.?(tox|pytest)\.(ini|toml)|\.\w+rc(\.\w+)?|\.rspec"
+    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+|([^/]+[._-])?setup\.\w+"
     r"|[^/]+\.(mk|gradle|gradle\.kts|config\.\w+|conf\.\w+|bat|cmd|exe))$", re.I)
+
+
+def can_break(path: str) -> bool:
+    """Whether tests that look at this file must fail once it is broken. Settings do not count: without those, tests
+    fail that never look at the code."""
+    return Path(path).suffix.lower() in CODE_EXT and not TEST_SETUP_RE.search(path)
+
+
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
 FAILED_RES = [re.compile(line, re.M) for line in (r"^(?!\s*=).*(?:\bFAIL|\bnot ok\b|[✖✕✗]).*$",
                                                   r"^.*(?:Error|\berror|\bERROR)\b.*$")]
@@ -1411,6 +1425,8 @@ class Trial:
     seconds: float
     cut: bool  # we have ended them
     alone: bool = False  # they do not pass without the work of that job either
+    doubt: str = ""  # they do, but why that may say little about it
+    more: float = 0.0  # seconds that it has taken to find that out
 
 
 class Bench:
@@ -1439,9 +1455,9 @@ class Bench:
         if self.spoilt:
             self.furnish()
         self.spoilt = not broken
-        for name in broken:
-            if (path := self.copy.folder / name).is_file() and self.copy.inside(path):
-                path.write_text(BROKEN, encoding="utf-8")
+        for path in broken:
+            if path.is_file() and self.copy.inside(path):
+                path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
         began = time.monotonic()
         with scratch_file() as out:  # not a pipe: a server that a test has left behind would keep that open
             with subprocess.Popen(self.command, shell=True, cwd=self.copy.folder, env=self.env,
@@ -1515,12 +1531,10 @@ class Job:
     over: bool = False  # its session is, and what that has cost is booked
     commit: str = ""  # what it has made, on top of all that has landed before
     landed: str = ""  # its verdict, once all that it has changed is on the run's branch
-    note: str = ""  # what else to say about that
 
 
-# What a job that is done counts as, and how its status says it.
-LANDED = {"verified": "ok (committed, tests pass)", "unverified": "ok (committed, not tested)",
-          "unchanged": "ok (nothing to commit)"}
+# What a job that no test has looked at counts as, and how its status says it.
+LANDED = {"unverified": "ok (committed, not tested)", "unchanged": "ok (nothing to commit)"}
 
 
 class Run:
@@ -1770,8 +1784,7 @@ class Run:
         last commit, and fail once the code is broken."""
         base, problem, advice = self.s.base, "", ""
         self.say(f"first the tests, on a copy of your last commit: {one_line(self.s.test)}")
-        # Broken settings would make any tests fail, also some that never look at the code.
-        code = tuple(f.path for f in self.s.code if not TEST_SETUP_RE.search(f.path))
+        code = [f.path for f in self.s.code if can_break(f.path)]
         try:
             self.bench = Bench(self.s.test, self.root, Worktree(self.root, self.state / "work", base))
             trial = self.bench.run(base, self.test_limit(), Live(testing=True), tell=self.say)
@@ -1787,7 +1800,9 @@ class Run:
                 problem = f"the command installs the copy into {venv}"
                 advice = "Install your checkout there again. The command must run the tests, and install nothing. "
             elif code:
-                trial = self.bench.run(base, self.test_limit(), Live(testing=True), code, tell=self.say)
+                broken = tuple(self.bench.copy.folder / path for path in code)
+                trial = self.bench.run(base, self.test_limit(), Live(testing=True), broken, tell=self.say)
+                self.latest += trial.seconds
                 if not trial.why:
                     problem = "the tests pass even with broken code, so they cannot tell good work from bad"
                     advice = (f"{len(code)} source files were broken on purpose, and nothing has failed. Do the tests "
@@ -1812,37 +1827,49 @@ class Run:
         """In a thread: test what a job has made. If the one before has failed as well, also test what has landed
         without it: tests can begin to fail by themselves, and then every other job would be paid for in vain."""
         trial = self.bench.run(job.commit, self.test_limit(), job.live)
-        if trial.why and self.red:
+        if not trial.why:
+            trial.doubt = self.doubt(job, trial)
+        elif self.red:
             job.live = Live(testing=True)
             if not self.ended():
                 trial.alone = bool(self.bench.run(self.tip, self.test_limit(), job.live).why) and not self.ended()
         return trial
 
-    def own_judge(self, commit: str) -> str:
-        """What to say if a job has taken something out of the tests, or changed how they are run: that can be why its
-        work passes them."""
-        changes = self.bench.copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, commit)
-        lines = [change.split("\t", 2) for change in changes.split("\0") if change]
-        found = [one_line(path) for _, gone, path in lines
-                 if gone != "0" and is_test_path(path) or TEST_SETUP_RE.search(path)]
-        if not found:
-            return ""
-        more = f" and {len(found) - 3} more" if len(found) > 3 else ""
-        return f" (look at its changes to {', '.join(found[:3])}{more}: they decide what the tests say)"
+    def doubt(self, job: Job, trial: Trial) -> str:
+        """The tests pass with what a job has made. Why that may say little about it, or "". The job may have taken
+        something out of the tests, or changed how they are run. Or they do not look at it at all: then they still pass
+        once it is broken."""
+        copy = self.bench.copy
+        changes = copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, job.commit).split("\0")
+        changed = [(path, gone != "0") for _, gone, path in (change.split("\t", 2) for change in changes if change)]
+        if judges := [path for path, gone in changed if gone and is_test_path(path) or TEST_SETUP_RE.search(path)]:
+            return f", but look at its changes to {some(judges)}: they decide what the tests say"
+        code = [path for path, _ in changed if can_break(path)]
+        code = [path for path in code if not is_test_path(path)] or code
+        if broken := tuple(copy.path / path for path in code if (copy.path / path).is_file()):
+            job.live = Live(testing=True)
+            if not self.ended():
+                again = self.bench.run(job.commit, self.test_limit(), job.live, broken)
+                trial.more = again.seconds
+                if not again.why:
+                    return f", but they do not look at {some(code)}"
+                if not self.ended():
+                    return ""
+        return f", but laststand cannot tell whether they look at {some(code or [path for path, _ in changed])}"
 
     def judge(self, job: Job) -> None:
         """The tests have looked at what a job has made, together with all that has landed before."""
         try:
             trial = job.future.result()
             if not (trial.why or job.landed):
-                job.note = self.own_judge(job.commit)
                 self.publish(job.commit)
-                job.landed = "verified"
+                job.landed = "unverified" if trial.doubt else "verified"
         except (RuntimeError, OSError) as e:
             return self.refused(job, e)
         if job.landed:
-            self.red, self.latest, self.longest = False, trial.seconds, max(self.longest, trial.seconds)
-            return self.settle(job, LANDED[job.landed] + job.note, job.landed)
+            self.red, self.latest, self.longest = (False, trial.seconds + trial.more,
+                                                   max(self.longest, trial.seconds))
+            return self.settle(job, f"ok (committed, tests pass{trial.doubt})", job.landed)
         if trial.cut and (end := self.ended()):
             why = f"no test result ({end})"
         elif trial.alone:
@@ -1967,9 +1994,12 @@ def legend(r: dict) -> str:
     found = {j["verdict"] for j in r["jobs"]}
     said = ""
     if "verified" in found:
-        said += f" Verified: it is on the branch, and `{one_line(r['test'])}` passes with all of it together."
+        said += (f" Verified: it is on the branch. `{one_line(r['test'])}` passes with all of it together, and fails "
+                 "once the code that the job has changed is broken.")
     if "unverified" in found and r["branch"]:  # a mock run has none
-        said += " Unverified: it is on the branch, but nothing has tested it."
+        said += (" Unverified: it is on the branch, but "
+                 + ("the tests may say little about it. The status says why." if r["test"]
+                    else "nothing has tested it."))
     if "parked" in found:
         said += " Parked: it is done, but not on the branch. The status says why, and where the changes are."
     return said

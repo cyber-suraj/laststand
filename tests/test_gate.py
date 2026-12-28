@@ -105,7 +105,21 @@ def test_where_no_source_file_is_known_the_run_says_that_nobody_has_checked_the_
     Team(monkeypatch, work=lambda folder, *_: write(folder, "lib/new.ex"))
     said, say = heard()
     r = run(root, calib, edits("a"), test=f'{PYTHON} -c "pass"', say=say)
-    assert verdicts(r) == {"edit 1": "verified"} and "knows no source file here" in "\n".join(said)
+    assert verdicts(r) == {"edit 1": "unverified"} and "knows no source file here" in "\n".join(said)
+    assert statuses(r)["edit 1"].endswith("tests pass, but laststand cannot tell whether they look at lib/new.ex)")
+
+
+@pytest.mark.skipif(WINDOWS, reason="a shell script")
+def test_a_shell_script_stops_where_it_loads_a_broken_one(tested, calib, monkeypatch, tmp_path):
+    """After a syntax error it would go on without the variables from there. Then `rm -r "$folder/"` can be anything."""
+    write(tested, "src/common.sh", "folder=here\n")
+    write(tested, "tests/run.sh", f'. src/common.sh\necho "[$folder]" >> {tmp_path}/folders\n')
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "shell")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/common.sh", "folder=there\n"))
+    r = run(tested, calib, edits("a"), test="bash tests/run.sh")
+    assert verdicts(r) == {"edit 1": "verified"}
+    assert (tmp_path / "folders").read_text() == "[here]\n[there]\n"
 
 
 @pytest.fixture
@@ -179,7 +193,7 @@ def test_only_work_that_passes_the_tests_lands(tested, calib, monkeypatch, trial
     before = picture(tested)
     r = run(tested, calib, edits(*"abc") + reports(1))
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "verified", "read 1": "report"}
-    assert len(trials) == 5  # two before the first job, and one for each that has changed something
+    assert len(trials) == 2 + 2 + 1 + 2  # two before the first job, two for what passes, and one for what does not
     files = sh(tested, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
     assert "src/1.py" in files and "src/2.py" not in files and "src/3.py" in files
     bad = next(j for j in r["jobs"] if j["verdict"] == "parked")
@@ -202,6 +216,63 @@ def test_without_tests_all_work_lands_and_is_called_unverified(repo, calib, monk
     r = run(repo, calib, edits("a"), test="")
     assert verdicts(r) == {"edit 1": "unverified"} and statuses(r) == {"edit 1": "ok (committed, not tested)"}
     assert report(repo).splitlines()[2].startswith("**0 verified, 1 unverified, 0 parked.**")
+
+
+@pytest.mark.parametrize("files, seen", [
+    ({"src/a.py": "x = 1\n"}, None), ({"tests/test_a.py": "x = 1\n"}, "they do not look at tests/test_a.py"),
+    ({"src/a.py": "x = 1\n", "tests/test_a.py": "x = 1\n", "README.md": "new\n"}, None),
+    ({"lib/a.py": "x = 1\n"}, "they do not look at lib/a.py"),
+    ({f"lib/{n}.py": "x = 1\n" for n in "abcde"}, "they do not look at lib/a.py, lib/b.py, lib/c.py and 2 more"),
+    ({"README.md": "new\n"}, "laststand cannot tell whether they look at README.md"),
+])
+def test_work_that_no_test_looks_at_is_not_called_verified(tested, calib, monkeypatch, files, seen):
+    """The tests pass with it, but they would with anything."""
+    def job(folder, prompt, live):
+        for name, text in files.items():
+            write(folder, name, text)
+    Team(monkeypatch, work=job)
+    r = run(tested, calib, edits("a"))
+    assert verdicts(r) == {"edit 1": "unverified" if seen else "verified"}
+    assert statuses(r) == {"edit 1": f"ok (committed, tests pass{f', but {seen}' if seen else ''})"}
+    assert set(files) <= set(sh(tested, "ls-tree", "-r", "--name-only", r["branch"]).splitlines())
+    for name, text in files.items():
+        assert sh(tested, "show", f"{r['branch']}:{name}") == text.strip()
+
+
+def test_a_job_that_only_removes_code_is_not_called_verified(tested, calib, monkeypatch):
+    """There is nothing left to break. Perhaps a test should have missed it."""
+    Team(monkeypatch, work=lambda folder, *_: (folder / "src/alpha.py").unlink())
+    r = run(tested, calib, edits("a"))
+    assert verdicts(r) == {"edit 1": "unverified"}
+    assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/alpha.py)")
+
+
+def test_tests_that_hang_once_the_code_is_broken_have_noticed_it(tested, calib, monkeypatch):
+    monkeypatch.setattr(laststand.Run, "test_limit", lambda self: 2)
+    command = suite(tested, "import pathlib, time\nif any('broke this' in f.read_text() for f in pathlib.Path('src')"
+                            ".glob('new*')):\n    time.sleep(60)\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"), test=command)) == {"edit 1": "verified"}
+
+
+@pytest.mark.parametrize("end", ["interrupt", "deadline"])
+def test_work_that_has_passed_lands_even_if_there_is_no_time_to_look_closer(tested, calib, monkeypatch, trials, end):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    options = {"deadline": time.time() + 10_000} if end == "deadline" else {}
+    doubt = laststand.Run.doubt
+
+    def late(self, *args):
+        if end == "deadline":
+            self.deadline = time.time() - 1
+        else:
+            signal.raise_signal(signal.SIGINT)
+            assert until(lambda: laststand.HURRY)
+        return doubt(self, *args)
+    monkeypatch.setattr(laststand.Run, "doubt", late)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), **options)
+    assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/new.py)")
+    assert verdicts(r) == {"edit 1": "unverified"} and r["branch"] and len(trials) == 3
 
 
 def fixes_the_bug(folder):
@@ -230,23 +301,25 @@ def test_work_that_passes_alone_but_not_with_the_others_is_parked(tested, calib,
     Team(monkeypatch, work=job)
     said, say = heard()
     r = run(tested, calib, edits("a", "b"), 2, say=say)
-    assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked"}
+    assert verdicts(r) == {"edit 1": "verified" if first is fixes_the_bug else "unverified", "edit 2": "parked"}
     assert "FAILED src/shop.py x + 1" in statuses(r)["edit 2"]
 
 
 @pytest.mark.parametrize("name, text, told", [
     ("src/new.py", "x = 1\n", False), ("src/beta.py", "x = 1\n", False), ("src/config.py", "x = 1\n", False),
-    ("tests/more.py", "x = 1\n", False), ("tests/check.py", CHECK + "# more\n", False),
+    ("tests/check.py", CHECK + "# more\n", False),
     ("tests/check.py", "print('all well')\n", True), ("tests/conftest.py", "x = 1\n", True),
     ("package.json", "{}\n", True), ("web/jest.config.js", "x = 1\n", True), (".mocharc.yml", "a: 1\n", True),
     ("app/build.gradle.kts", "x\n", True), ("npm.cmd", "exit 0\n", True), ("src/arc.py", "x = 1\n", False),
+    ("web/jest.setup.ts", "x\n", True), ("src/test-setup.js", "x\n", True), ("src/setup.js", "x\n", True),
 ])
-def test_a_job_that_changes_what_judges_it_is_verified_with_a_note(tested, calib, monkeypatch, name, text, told):
+def test_a_job_that_changes_what_judges_it_is_not_called_verified(tested, calib, monkeypatch, name, text, told):
     """The easiest way to pass a test is to delete it."""
     Team(monkeypatch, work=lambda folder, *_: write(folder, name, text))
     r = run(tested, calib, edits("a"))
-    note = f" (look at its changes to {name}: they decide what the tests say)" if told else ""
-    assert statuses(r) == {"edit 1": "ok (committed, tests pass)" + note} and verdicts(r) == {"edit 1": "verified"}
+    note = f", but look at its changes to {name}: they decide what the tests say" if told else ""
+    assert statuses(r) == {"edit 1": f"ok (committed, tests pass{note})"}
+    assert verdicts(r) == {"edit 1": "unverified" if told else "verified"}
 
 
 def test_work_is_not_called_verified_if_nobody_can_say_what_it_has_changed(tested, calib, monkeypatch):
@@ -265,9 +338,10 @@ def test_work_is_not_called_verified_if_nobody_can_say_what_it_has_changed(teste
 
 def test_settings_are_not_broken_to_see_whether_the_tests_notice(tested, calib, monkeypatch):
     """These tests need the settings to be in order, and never look at the code."""
-    write(tested, "web/jest.config.js", "fine\n")
-    write(tested, "setup.py", "fine\n")
-    command = suite(tested, "import pathlib\nfor name in ('web/jest.config.js', 'setup.py'):\n"
+    names = "web/jest.config.js", "web/vitest.setup.ts", "setup.py", "sitecustomize.py"
+    for name in names:
+        write(tested, name, "fine\n")
+    command = suite(tested, f"import pathlib\nfor name in {names}:\n"
                             "    assert pathlib.Path(name).read_text() == 'fine\\n'\n")
     Team(monkeypatch, work=no_session)
     r = run(tested, calib, edits("a"), test=command)
@@ -299,6 +373,7 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     monkeypatch.setenv("DOCKER_HOST", "ssh://me@box")
     for name, value in (("PROD_DB", "postgres://shop:hunter2@db.example.org/shop"),
                         ("REDIS_URL", "redis://:hunter/2@cache"), ("PIP_INDEX_URL", "https://hunter2@pypi.example.org"),
+                        ("BACKUP", "ssh://me:hunter2@box"),
                         ("JDBC", "jdbc:postgresql://db/shop?user=shop&password=hunter2")):
         monkeypatch.setenv(name, value)
         secrets.append(name)
@@ -581,14 +656,15 @@ def test_two_bad_jobs_in_a_row_do_not_end_the_editing(tested, calib, monkeypatch
                                                               "x = 1\n" if int(prompt[-1]) > 4 else "def (\n"))
     r = run(tested, calib, edits(*"abcdef"))
     assert list(verdicts(r).values()) == ["parked"] * 4 + ["verified"] * 2 and r["stop"] == "all jobs done"
-    assert len(trials) == 2 + 6 + 2  # after the second and the fourth one, what has landed is tested without it
+    # After the second and the fourth one, what has landed is tested without it. After a good one, what notices it.
+    assert len(trials) == 2 + 6 + 2 + 2
 
 
 def test_a_good_job_between_two_bad_ones_shows_that_the_tests_still_work(tested, calib, monkeypatch, trials):
     Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py",
                                                               "x = 1\n" if prompt == "edit 2" else "def (\n"))
     r = run(tested, calib, edits(*"abc"))
-    assert list(verdicts(r).values()) == ["parked", "verified", "parked"] and len(trials) == 2 + 3
+    assert list(verdicts(r).values()) == ["parked", "verified", "parked"] and len(trials) == 2 + 3 + 1
 
 
 def test_an_interrupt_is_not_taken_for_tests_that_fail_by_themselves(tested, calib, monkeypatch, tmp_path, trials):
@@ -635,6 +711,24 @@ def test_other_jobs_go_on_meanwhile_but_none_on_the_same_file(tested, calib, mon
     Team(monkeypatch, work=job)
     r = run(tested, calib, edits("a", "b", "a"), 2, test=command)
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "verified", "edit 3": "verified"}
+
+
+def test_the_money_for_a_job_whose_tests_are_running_is_not_kept_back(tested, calib, monkeypatch, tmp_path):
+    """What it has cost is booked by then. There is enough for one more job, although not for twice its estimate."""
+    go = tmp_path / "go"
+    command = suite(tested, waits_for(go))
+
+    def job(folder, prompt, live):
+        if prompt == "edit 2":
+            go.touch()
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+        return Result(True, 1, 0.0, "done")
+    Team(monkeypatch, work=job)
+    [task] = tasks = edits("a")
+    price(tasks, "", parse_budget("2M"), ["opus"], calib)
+    budget = str(int(1.5 * task.options[0].cost / (1 - laststand.RESERVE["burn"])))
+    r = run(tested, calib, edits("a", "b"), 1, test=command, budget=budget)
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "verified"}
 
 
 def test_only_so_many_jobs_wait_for_the_tests(tested, calib, monkeypatch, tmp_path):
@@ -735,8 +829,8 @@ def session_time(calib):
 
 def test_an_editing_job_starts_only_if_there_is_time_for_its_tests_too(tested, calib, monkeypatch, trials):
     """And for those of all jobs at work, as the tests take one after the other."""
-    team, trials.takes = Team(monkeypatch, 2, pause=0.1), lambda n: 1000.0
-    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 2500)
+    team, trials.takes = Team(monkeypatch, 2, pause=0.1), lambda n: 1000.0  # two runs for each job
+    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 5000)
     assert team.peak == 2 and len(r["jobs"]) == 4 and r["stop"] == "all jobs done"
 
 
@@ -744,7 +838,7 @@ def test_once_the_tests_are_quick_more_jobs_fit(tested, calib, monkeypatch, tria
     """The first run of the tests may have to compile everything."""
     trials.takes = lambda n: 1000.0 if n < 3 else 1.0
     team = Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"), start=2)
-    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 1500)
+    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 2500)
     assert len(team.together[0]) == 1 and team.peak == 3 and len(r["jobs"]) == 4
 
 
@@ -818,12 +912,13 @@ def test_without_a_command_the_plan_says_that_nothing_checks_the_jobs(repo, monk
 
 
 def test_the_last_line_has_the_counts(fake_claude, tested, capsys):
-    """And all of it with a program in the place of the CLI. Each editing session leaves the same file behind."""
+    """And all of it with a program in the place of the CLI. Each editing session leaves the same file behind, and no
+    test looks at that."""
     fake_claude("replay")
     assert laststand.main(["run", str(tested), "-b", "2M", "-y", "-j", "2", "--test", SUITE]) == 0
     [r] = records(tested)
     changes = list(verdicts(r).values()).count("unchanged")
-    assert f"done: 1 verified, 0 unverified, 0 parked, {len(r['jobs']) - changes - 1} reports, {changes} without a" in (
+    assert f"done: 0 verified, 1 unverified, 0 parked, {len(r['jobs']) - changes - 1} reports, {changes} without a" in (
         said := capsys.readouterr().out) and "they pass, in 0s, and fail once the code is broken" in said
     assert "half.py" in sh(tested, "ls-tree", "--name-only", r["branch"])
 
