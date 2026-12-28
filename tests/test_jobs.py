@@ -34,6 +34,14 @@ def shop(tmp_path):
     return root
 
 
+@pytest.fixture
+def trap(trap):
+    """The other one is for the shell that git brings along. These commands go to cmd on Windows, which takes a single
+    quote for a part of the name."""
+    command, sprung = trap
+    return command.replace("'", '"'), sprung
+
+
 def commit(root):
     sh(root, "add", "-A")
     sh(root, "commit", "-q", "-m", "more")
