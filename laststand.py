@@ -903,6 +903,9 @@ class Live:
             if event.get("type") == "message_start":
                 self._response = event["message"]["id"]
                 self.usage[self._response] = event["message"]["usage"]
+                self._answered = False
+                if self.over:
+                    self.stop(self.over)
             elif event.get("type") == "message_delta":
                 self.usage[self._response] = {**self.usage[self._response], **event["usage"]}
                 self._answered = (event.get("delta") or {}).get("stop_reason") == "end_turn"

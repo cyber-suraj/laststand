@@ -271,6 +271,18 @@ def test_a_used_up_limit_ends_the_session():
     assert live.stopped == live.over == laststand.LIMIT
 
 
+@pytest.mark.parametrize("last", ["the limit", "the next response"])
+def test_a_limit_ends_a_session_that_goes_on_after_its_answer(last):
+    limit = {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}}
+    first, second = ({"event": {"type": "message_start", "message": {"id": n, "usage": {}}}} for n in (1, 2))
+    answer = {"event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}}
+    live, why = Live(), []
+    for event in (first, answer, *((second, limit) if last == "the limit" else (limit, second))):
+        live.read(json.dumps({"type": "stream_event", **event}))
+        why.append(live.stopped)
+    assert why == ["", "", "", laststand.OVERAGE]
+
+
 @pytest.mark.skipif(not WINDOWS, reason="only Windows looks for a program in the current folder first")
 def test_the_cli_does_not_find_its_interpreter_in_the_repository(fake_claude, monkeypatch, repo, tmp_path):
     """An installation with npm leaves a script that starts `node`, without saying where that is."""
