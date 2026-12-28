@@ -497,11 +497,11 @@ def test_work_that_cannot_be_saved_is_not_deleted(repo, calib, monkeypatch):
         r = run(repo, calib, edits("a", "b"), 1)
     [copy] = laststand.state_dir(repo).glob("work/*")
     assert statuses(r) == {"edit 1": f"failed: it broke (not all of its changes could be saved: [Errno 28] No space "
-                                     f"left on device. They are in {copy} until the next run)",
+                                     f"left on device. They are in {copy}, and the next run tries again)",
                            "edit 2": "ok (nothing to commit)"}  # in another copy
     assert (copy / "w.py").exists() and r["stop"] == "all jobs done"
-    run(repo, calib, edits("a"), 1)
-    assert only_checkout(repo)
+    r = run(repo, calib, edits("a"), 1)
+    assert only_checkout(repo) and "w.py" in (copy.parent.parent / "out" / f"{r['stamp']}-left-1.patch").read_text()
 
 
 @pytest.mark.parametrize("why", ["interrupted", "stopped: " + laststand.OVERAGE])
