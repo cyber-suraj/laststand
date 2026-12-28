@@ -63,6 +63,11 @@ def sh(root, *args):
                           check=True).stdout.strip()
 
 
+def write(folder, name, text="work that was paid for\n"):
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(text.encode())  # with line feeds, on every system
+
+
 def make_files(root):
     (root / "src").mkdir(parents=True)
     (root / "tests").mkdir()

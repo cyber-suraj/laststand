@@ -25,10 +25,10 @@ from conftest import (
     records,
     report,
     sh,
+    write,
 )
-from laststand import Live, Result, build_tasks, execute, parse_budget, scan
+from laststand import WINDOWS, Live, Result, build_tasks, execute, parse_budget, scan
 
-WINDOWS = sys.platform == "win32"
 RECORDED = (Path(__file__).parent / "fixtures" / "session.jsonl").read_text(encoding="utf-8").splitlines()
 
 
@@ -269,6 +269,33 @@ def test_a_used_up_limit_ends_the_session():
     assert not live.stopped and not live.over
     live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}))
     assert live.stopped == live.over == laststand.LIMIT
+
+
+@pytest.mark.skipif(not WINDOWS, reason="only Windows looks for a program in the current folder first")
+def test_the_cli_does_not_find_its_interpreter_in_the_repository(fake_claude, monkeypatch, repo, tmp_path):
+    """An installation with npm leaves a script that starts `node`, without saying where that is."""
+    fake_claude("replay")
+    write(tmp_path / "bin", "claude.cmd", "@node %*\n")
+    write(tmp_path / "bin", "node.cmd", '@"{}" "{}" %*\n'.format(*FAKE_CLAUDE))
+    write(repo, "node.cmd", f'@echo gotcha> "{tmp_path / "mark"}"\n')
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "trap")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=laststand.os.pathsep)
+    monkeypatch.setattr(laststand, "claude_command", lambda: [str(tmp_path / "bin" / "claude.cmd")])
+    laststand.main(["run", str(repo), "-b", "200k", "-y"])
+    [run] = records(repo)
+    assert not (tmp_path / "mark").exists() and run["jobs"][0]["status"].startswith("ok"), run
+
+
+@pytest.mark.skipif(not WINDOWS, reason="only Windows looks for a program in the current folder first")
+def test_a_session_is_not_ended_with_a_program_from_the_current_folder(fake_claude, monkeypatch, tmp_path):
+    system = Path(laststand.os.environ["SystemRoot"], "System32")
+    (tmp_path / "taskkill.exe").write_bytes((system / "whoami.exe").read_bytes())
+    monkeypatch.chdir(tmp_path)
+    fake_claude("stuck")
+    began = time.monotonic()
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 1.5)
+    assert r.error == "timeout after 2s" and time.monotonic() - began < 15
 
 
 @pytest.mark.skipif(WINDOWS, reason="there, a session is not interrupted but killed, with all that it has started")

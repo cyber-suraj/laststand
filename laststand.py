@@ -318,8 +318,10 @@ def find_tool(name: str) -> str | None:
 # Hooks are off as well: one could reject or rewrite a job's commit, or be a file that a job has just edited.
 HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-checkout", "post-index-change",
          "reference-transaction", "pre-auto-gc")  # all that the commands used here could set off
-GIT_SETTINGS = {"core.fsmonitor": "false", "safe.bareRepository": "explicit", "log.showSignature": "false",
-                "commit.gpgSign": "false", "maintenance.auto": "false", "core.quotePath": "false",
+GIT_SETTINGS = {"core.fsmonitor": "false", "safe.bareRepository": "explicit", "maintenance.auto": "false",
+                "core.quotePath": "false",
+                # git starts a program to make a signature, and to check one. A format can ask for a check as well.
+                "commit.gpgSign": "false", "log.showSignature": "false", "format.pretty": "medium",
                 # A job's work must get into a commit. These two can make git refuse it, or refuse to start over.
                 "core.safecrlf": "false", "submodule.recurse": "false",
                 **{f"hook.{event}.enabled": "false" for event in HOOKS}}  # those in the settings, since git 2.55
@@ -953,8 +955,9 @@ class Live:
         with self._lock:
             if self._proc is None:
                 return
-            if WINDOWS:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
+            if WINDOWS:  # by its full path: Windows looks for a program in the current folder first
+                taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+                subprocess.run([taskkill, "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
             else:
                 with contextlib.suppress(OSError):  # nothing of it is left
                     os.killpg(self._proc.pid, getattr(signal, name))
@@ -1502,6 +1505,8 @@ def main(argv=None) -> int:
 
     for name in GIT_CALLER:
         os.environ.pop(name, None)
+    # The CLI can be a script that starts `node`. Windows would look for that in the repository first.
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
 
     root = Path(args.repo).resolve()
     if not root.is_dir():

@@ -53,9 +53,10 @@ def sign(repo):
     sh(repo, "update-ref", "refs/heads/main", commit)
 
 
-@pytest.mark.parametrize("setting", ["core.fsmonitor", "diff.external", "diff.evil.textconv", "diff.evil.command",
-                                     "gpg.program"])
-def test_no_program_named_in_the_settings_of_a_repository_is_run(repo, calib, monkeypatch, trap, setting):
+@pytest.mark.parametrize("setting, also", [
+    ("core.fsmonitor", {}), ("diff.external", {}), ("diff.evil.textconv", {}), ("diff.evil.command", {}),
+    ("gpg.program", {"log.showSignature": "true"}), ("gpg.program", {"format.pretty": "%G? %s"})])
+def test_no_program_named_in_the_settings_of_a_repository_is_run(repo, calib, monkeypatch, trap, setting, also):
     """`textconv` is also how people read encrypted files: its output would send them to a model in the clear."""
     command, sprung = trap
     (repo / ".gitattributes").write_text("*.py diff=evil\n")
@@ -68,10 +69,11 @@ def test_no_program_named_in_the_settings_of_a_repository_is_run(repo, calib, mo
         script = repo.parent / "gpg.sh"
         script.write_text(f"#!/bin/sh\n{command}\nexit 1\n")
         script.chmod(0o755)
-        sh(repo, "config", "log.showSignature", "true")
-        sh(repo, "config", setting, str(script))
+        command = str(script)
     else:
-        sh(repo, "config", setting, command + "; false")
+        command += "; false"
+    for name, value in {setting: command, **also}.items():
+        sh(repo, "config", name, value)
     use_it(repo, calib, monkeypatch)
     assert not sprung()
     for args in (["status"], ["diff"], ["log", "-p"]):  # to be sure that the trap works

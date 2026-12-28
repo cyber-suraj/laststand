@@ -17,6 +17,7 @@ from conftest import (
     records,
     sh,
     todo_jobs,
+    write,
     writer_stub,
 )
 from laststand import Result, build_tasks, execute, parse_budget, scan
@@ -167,11 +168,6 @@ def with_submodule(repo, tmp_path):
     sh(repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library.as_uri(), "lib")
     sh(repo, "commit", "-q", "-m", "with a library")
     return repo
-
-
-def write(folder, name, text="work that was paid for\n"):
-    (folder / name).parent.mkdir(parents=True, exist_ok=True)
-    (folder / name).write_bytes(text.encode())  # with line feeds, on every system
 
 
 def two_edits(s):
