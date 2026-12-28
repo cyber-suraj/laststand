@@ -20,7 +20,7 @@ from conftest import (
     write,
     writer_stub,
 )
-from laststand import Result, build_tasks, execute, parse_budget, scan
+from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, scan
 
 
 def use(monkeypatch, behave):
@@ -234,6 +234,33 @@ def test_work_that_git_refuses_is_kept(repo, calib, monkeypatch):
     assert set(kept_files(r, j)) == {"setup.ps1", "src/alpha.py"} and only_checkout(repo)
 
 
+def test_work_is_kept_even_if_git_cannot_make_a_patch_of_it(repo, tmp_path):
+    """In a partial clone, the old version of a file can be missing."""
+    old, base = sh(repo, "rev-parse", "HEAD:tests/test_beta.py"), sh(repo, "rev-parse", "HEAD")
+    sh(repo, "sparse-checkout", "set", "src")
+    lost = repo / ".git" / "objects" / old[:2] / old[2:]
+    lost.chmod(0o600)  # Windows does not delete what is write-protected
+    lost.unlink()
+    copy = laststand.Worktree(repo, tmp_path / "work", base)
+    for name in ("tests/test_beta.py", "src/new.py"):
+        write(copy.path, name)
+    said = copy.keep(base, tmp_path / "out")
+    assert "could be saved" not in said and not (tmp_path / "out.patch").exists()
+    assert {f.name for f in (tmp_path / "out").rglob("*.py")} == {"test_beta.py", "new.py"}
+
+
+@pytest.mark.skipif(WINDOWS, reason="has no such names")
+def test_files_with_odd_names_are_kept_and_named_in_one_line(repo, tmp_path):
+    base = sh(repo, "rev-parse", "HEAD")
+    copy = laststand.Worktree(repo, tmp_path / "work", base)
+    write(copy.path, ".gitignore", "*.local\n")
+    write(copy.path, " a.local")
+    write(copy.path, "b\n  $0.00  all is well.local")
+    said = copy.keep(base, tmp_path / "out")
+    assert {f.name for f in (tmp_path / "out").iterdir()} == {" a.local", "b\n  $0.00  all is well.local"}
+    assert "\n" not in said
+
+
 @pytest.mark.parametrize("settings", [{"core.autocrlf": "true", "core.safecrlf": "true"},
                                       {"submodule.recurse": "true"}])
 def test_settings_of_the_users_do_not_keep_work_from_being_committed(with_submodule, calib, monkeypatch, settings):
@@ -244,8 +271,10 @@ def test_settings_of_the_users_do_not_keep_work_from_being_committed(with_submod
     assert [j["status"] for j in r["jobs"]] == ["ok (committed)"]
 
 
-def test_in_a_sparse_checkout_work_is_committed_wherever_it_is(repo, calib, monkeypatch):
+@pytest.mark.parametrize("yes", ["true", "1"])
+def test_in_a_sparse_checkout_work_is_committed_wherever_it_is(repo, calib, monkeypatch, yes):
     sh(repo, "sparse-checkout", "set", "src")
+    sh(repo, "config", "--worktree", "core.sparseCheckout", yes)
 
     def job(folder, prompt):
         assert (folder / "src" / "alpha.py").exists() and not (folder / "tests").exists()

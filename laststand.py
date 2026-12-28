@@ -183,6 +183,11 @@ def printable(text: str) -> str:
     return UNSEEN.sub("", "".join(c for c in text if c in "\n\t" or c.isprintable()))
 
 
+def one_line(text: str) -> str:
+    """The same for text that must not pass for further lines of ours: file names, titles, messages."""
+    return " ".join(printable(text).split())
+
+
 def say(text: str = "") -> None:
     """print() that arrives at once and survives a closed terminal: the run must still clean up."""
     try:
@@ -365,17 +370,17 @@ def git_top(root, limit: int, *args: str, **env) -> str:
 
 def git_failed(name: str, p) -> RuntimeError:
     """What git said about it, which can quote the settings and the file names of a repository."""
-    return RuntimeError(f"git {name} failed: {' '.join(printable(p.stderr).split())[:300] if p else 'git not found'}")
+    return RuntimeError(f"git {name} failed: {one_line(p.stderr)[:300] if p else 'git not found'}")
 
 
 def git(root, *args: str, check: bool = False, **env) -> str:
-    """Stripped stdout of a git command, '' on failure (or RuntimeError with check)."""
+    """What a git command prints, without the end of the last line. '' on failure (or RuntimeError with check)."""
     p = _git(root, *args, **env)
     if p is None or p.returncode:
         if check:
             raise git_failed(next(a for a in args if not a.startswith("-") and "=" not in a), p)
         return ""
-    return p.stdout.strip()
+    return p.stdout.rstrip("\n")
 
 
 def shows_new_files(root) -> bool:
@@ -859,7 +864,7 @@ def read_result(data: dict) -> Result:
     # recorded, so a session that ended badly without having used anything counts as one too.
     outage = not ok and (data.get("terminal_reason") == "api_error" or error == "success" or not tokens)
     if outage:
-        said = " ".join(printable(text).split())[:200]
+        said = one_line(text)[:200]
         text, error = "", said or ENDINGS.get(error, "API error")
     return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), text,
                   error="" if ok else ENDINGS.get(error, error), outage=outage)
@@ -908,7 +913,7 @@ class Live:
                     if part["type"] == "tool_use":
                         target = str(part["input"].get("file_path") or part["input"].get("pattern") or "")
                         name = target.replace("\\", "/").rsplit("/", 1)[-1]
-                        self.doing = printable(f"{part['name']} {name}").strip()
+                        self.doing = one_line(f"{part['name']} {name}")
             elif e["type"] == "rate_limit_event":  # it comes after the response that it is about
                 if e["rate_limit_info"].get("isUsingOverage"):
                     self.over = OVERAGE
@@ -1052,7 +1057,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
                     p.wait(GRACE)
                 live.kill()  # it has said all it had to say: whatever is left of it hangs
             log.seek(0)
-            said = " ".join(printable(log.read().decode("utf-8", "replace")).split())[-300:]
+            said = one_line(log.read().decode("utf-8", "replace"))[-300:]
     except OSError as e:
         return Result(False, error=str(e), outage=True)
     finally:
@@ -1124,7 +1129,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
             write = bool(e.get("write"))
             if write and not allow_write:  # same guard as the built-in editing jobs
                 continue
-            title = " ".join(printable(str(e["title"])).split())[:60]
+            title = one_line(str(e["title"]))[:60]
             est = max(10_000, min(2_000_000, int(e.get("est_tokens") or 60_000)))
             extras.append(Task(f"proposed-{len(extras) + 1}", "custom", title,
                                printable(str(e["prompt"])) + rules(s, write), write=write,
@@ -1191,7 +1196,7 @@ class Worktree:
         self.folder = path / git(root, "rev-parse", "--show-prefix")  # laststand can be given a subfolder
         known = git(root, "config", "user.email") and git(root, "config", "user.name")
         self.ident = [] if known else ["-c", "user.name=laststand", "-c", "user.email=laststand@localhost"]
-        sparse = git(path, "config", "core.sparseCheckout") == "true"
+        sparse = git(path, "config", "--type=bool", "core.sparseCheckout") == "true"
         self.add_all = ["add", "-A", *(["--sparse"] if sparse else [])]  # or it refuses what a job adds elsewhere
 
     def git(self, *args: str, check: bool = True) -> str:
@@ -1234,20 +1239,24 @@ class Worktree:
         said, patch = "", Path(f"{place}.patch")
         try:
             self.git(*self.add_all, check=False)
-            self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", delivered)
-            if patch.stat().st_size:
-                said = f" (its changes: out/{patch.name})"
-            else:
-                patch.unlink()
             names = self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
             names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
+            try:
+                self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", delivered)
+                if patch.stat().st_size:
+                    said = f" (its changes: out/{patch.name})"
+                else:
+                    patch.unlink()
+            except RuntimeError:  # the old version of a file is missing, as it can be in a partial clone
+                patch.unlink(missing_ok=True)
+                names += self.git("diff-index", "--cached", "--name-only", "-z", delivered).split("\0")
             files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
             for file in files:
                 (place / file).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
             if files:
                 said += (f" (kept in out/{place.name}, because git does not take it: "
-                         + printable(", ".join(f.as_posix() for f in files[:3]))
+                         + one_line(", ".join(f.as_posix() for f in files[:3]))
                          + (f" and {len(files) - 3} more)" if len(files) > 3 else ")"))
         except (RuntimeError, OSError) as e:
             said += f" (not all of its changes could be saved: {e})"
