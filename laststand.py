@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -111,8 +112,10 @@ deadline = "7h"
 # tokens, per-token: what a session costs in any case, and for each token of what it is about. They fit 20 real jobs
 #   with Haiku 5.5 in isolated sessions (2026-12-28), and are only a starting point: Calibration corrects them
 # words: a word in the goal that begins like one of these speaks for this kind
+# min-lines: a file with fewer lines is not worth a job of this kind
 [job.tests]
 title = "Write tests for {path}"
+min-lines = 20
 value = 60
 difficulty = 1.0
 write = true
@@ -126,6 +129,7 @@ one if none exists). Cover main paths and edge cases. Do not change production c
 
 [job.todo]
 title = "Resolve {todos} TODO/FIXME in {path}"
+min-lines = 1
 value = 45
 difficulty = 1.0
 write = true
@@ -138,6 +142,7 @@ say why. Remove the markers you resolve."""
 
 [job.bughunt]
 title = "Bug hunt in {path}"
+min-lines = 50
 value = 70
 difficulty = 2.0
 write = true
@@ -150,6 +155,7 @@ minimally and add a regression test where a test setup exists. Do not refactor."
 
 [job.refactor]
 title = "Simplify {path} ({loc} loc)"
+min-lines = 300
 value = 30
 difficulty = 2.0
 write = true
@@ -263,7 +269,7 @@ per-token = 1.0
 
 @dataclass(frozen=True)
 class Kind:
-    """A kind of job, as a table of the catalog describes it."""
+    """A kind of job, as a table of the catalog or of a settings file describes it."""
     title: str = ""
     prompt: str = ""
     value: float = 50
@@ -272,6 +278,14 @@ class Kind:
     tokens: int = 10_000
     per_token: float = 1.0
     words: list = field(default_factory=list)
+    min_lines: int = 0
+    most: int = 0  # so many are offered. 0: as many as of the others
+    # Those that are built in find by themselves what there is to do. For the others, a settings file says where the
+    # jobs come from. If it does not, there is one for the whole repository.
+    source: str = ""  # which of these it has
+    files: list = field(default_factory=list)  # patterns: one job for each file
+    items: list = field(default_factory=list)  # one for each of these lines
+    folder: str = ""  # where that settings file is, as git names it: patterns and lines name files from there
 
 
 BUILT_IN = tomllib.loads(CATALOG)
@@ -358,6 +372,12 @@ def printable(text: str) -> str:
 def one_line(text: str) -> str:
     """The same for text that must not pass for further lines of ours: file names, titles, messages."""
     return " ".join(printable(text).split())
+
+
+def short(text, most: int = 60) -> str:
+    """The same for a message or a title."""
+    text = one_line(text)
+    return text if len(text) <= most else f"{text[:most]}..."
 
 
 def quoted(text: str) -> str:
@@ -741,6 +761,9 @@ class RepoScan:
     root: str
     files: list = field(default_factory=list)
     is_git: bool = False
+    here: str = ""  # this folder, as git names it from the top of the repository: "api/", or "" for the top itself
+    listed: list | None = None  # all files in it that git names. None: nobody has asked, and looking takes a while
+    churn: dict = field(default_factory=dict)  # file -> how many commits have changed it lately
     base: str = ""  # the commit that jobs start from
     dirty: set = field(default_factory=set)  # files with uncommitted changes
     readme: str = ""  # its name
@@ -758,6 +781,7 @@ class RepoScan:
     off: set = field(default_factory=set)  # the files that match one of them
     barred: set = field(default_factory=set)  # kinds of jobs that could only change such files
     unused: list = field(default_factory=list)  # Patterns that match nothing. Somebody may have mistyped them
+    targets: dict = field(default_factory=dict)  # kind that a settings file describes -> what its jobs are about
 
     @property
     def code(self):
@@ -816,7 +840,7 @@ def look_at(root: Path, name: str) -> FileInfo | None:
 def _candidate_files(root: Path, listed: list | None):
     """Files worth looking at: those that git listed, or else all below this folder."""
     if listed is not None:
-        yield from (root / rel for rel in sorted(set(listed)) if rel and not is_foreign(rel))
+        yield from (root / rel for rel in sorted(set(listed)) if not is_foreign(rel))
         return
     for dp, dns, fns in os.walk(root):
         dns[:] = sorted(d for d in dns if d not in SKIP_DIRS and not d.startswith("."))
@@ -845,14 +869,14 @@ def set_limits(s: RepoScan, names: list, above: str) -> None:
 
 def scan(root, exclude=()) -> RepoScan:
     root = Path(root).resolve()
-    s = RepoScan(str(root), exclude=list(exclude))
-    listed, here = None, git(root, "rev-parse", "--show-prefix")
+    s = RepoScan(str(root), exclude=list(exclude), here=git(root, "rev-parse", "--show-prefix"))
     if _git_can_protect(root):
         s.is_git = bool(git(root, "rev-parse", "-q", "--verify", "HEAD:./"))  # this folder has been committed
         # Jobs work on a copy of the last commit, so what is not in there does not exist for them.
         # Before the first commit there are only jobs that read, right here: none is made for an ignored file.
-        listed = git(root, *(("ls-tree", "-r", "--name-only", "-z", "HEAD") if s.is_git else
-                             ("ls-files", "-co", "--exclude-standard", "-z")), check=True).split("\0")
+        s.listed = git(root, *(("ls-tree", "-r", "--name-only", "-z", "HEAD") if s.is_git else
+                               ("ls-files", "-co", "--exclude-standard", "-z")), check=True).split("\0")[:-1]
+    listed = s.listed
 
     def visible(name: str) -> bool:
         return name in listed if s.is_git else (root / name).is_file()
@@ -862,12 +886,12 @@ def scan(root, exclude=()) -> RepoScan:
     files = _candidate_files(root, listed)
     if exclude:
         files = list(files)
-        names = [p.relative_to(root).as_posix() for p in files] if listed is None else [name for name in listed if name]
+        names = [p.relative_to(root).as_posix() for p in files] if listed is None else listed
         if s.is_git:  # for git a submodule is a folder, and the only one that it lists
             tree = git(root, "ls-tree", "-r", "-z", "HEAD", check=True).split("\0")
             submodules = {entry.partition("\t")[2] for entry in tree if entry.startswith("160000 ")}
             names = [f"{name}/" if name in submodules else name for name in names]
-        set_limits(s, names, here)
+        set_limits(s, names, s.here)
     for p in files:
         if p.suffix.lower() not in CODE_EXT or p.is_symlink():
             continue
@@ -893,15 +917,56 @@ def scan(root, exclude=()) -> RepoScan:
     s.conventions = next((c for c in CONVENTIONS if visible(c)), "")
     if s.is_git:
         s.base = git(root, "rev-parse", "HEAD", check=True)
-        s.dirty = {f[len(here):] for f in dirty_paths(root) if f.startswith(here)}
-        churn: dict = {}
+        s.dirty = {f[len(s.here):] for f in dirty_paths(root) if f.startswith(s.here)}
         log = git(root, "log", "--since=180.days", "--name-only", "--pretty=format:", "--relative")
         for line in log.splitlines():
             if line:
-                churn[line] = churn.get(line, 0) + 1
+                s.churn[line] = s.churn.get(line, 0) + 1
         for f in s.files:
-            f.churn = churn.get(f.path, 0)
+            f.churn = s.churn.get(f.path, 0)
     return s
+
+
+def is_secret(name: str) -> bool:
+    """Whether no model may see this file, because of its name or of a folder that it is in."""
+    return any(fnmatch.fnmatchcase(part.lower(), glob.removeprefix("**/")) for part in name.split("/")
+               for glob in SECRETS)
+
+
+def find_targets(s: RepoScan) -> None:
+    """Find out what the jobs are about that a settings file describes. For each there is a line, and the file that it
+    begins with, or None if it does not begin with one."""
+    kinds = {name: k for name, k in KINDS.items() if k.source and s.wants(name)}
+    if not kinds:
+        return
+    known, root = {f.path: f for f in s.files}, Path(s.root)
+    listed = [s.here + name for name in (s.listed if s.listed is not None else [
+        p.relative_to(root).as_posix() for p in _candidate_files(root, None)])]
+    # A line can also name a file that is not in the folder that laststand was run for.
+    tracked = set(git(root, "ls-tree", "-r", "--name-only", "-z", "--full-tree", "HEAD", check=True).split("\0")
+                  if s.is_git else listed)
+
+    def look(path: str) -> FileInfo | None:
+        if path not in known:
+            known[path] = None
+            with contextlib.suppress(OSError):
+                known[path] = None if (root / path).is_symlink() else look_at(root, path)
+            if known[path]:
+                known[path].churn = s.churn.get(path, 0)
+        return known[path]
+
+    for name, k in kinds.items():
+        lines = k.items if k.source == "items" else matched(
+            root, [Pattern(text, k.folder, "") for text in k.files], listed)
+        s.targets[name] = []
+        for line in dict.fromkeys(lines):
+            place = line if k.source == "files" else posixpath.normpath(k.folder + line.split("\t")[0])
+            path = place[len(s.here):]
+            if place not in tracked:
+                s.targets[name].append((line, None))
+            elif (place.startswith(s.here) and path not in s.dirty | s.off and not is_secret(place)
+                    and (f := look(path)) and f.loc >= k.min_lines):
+                s.targets[name].append((path if k.source == "files" else line, f))
 
 
 # ----------------------------------------------------------------- how to run the tests
@@ -1314,21 +1379,22 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     past = past or Past()
     past.skipped, tasks, count = {}, [], {}
 
-    def add(kind, key, found, target_tokens, signal=1.0, about=None, most=1, below=""):
-        """`found` goes into the title and the prompt. `about` says which files a job looks at, and how many lines they
-        have. None: it is always offered."""
-        k, tid = KINDS[kind], job_id(kind, key)
+    def add(kind, key, found, target_tokens, signal=1.0, about=None, most=1, below="", file=None, names=None):
+        """`found` goes into the title and the prompt, or `names` into the title if that is not the same. `about` says
+        which files a job looks at, and how many lines they have. None: it is always offered. `file` is the one that it
+        may edit, if that is not the key."""
+        k, tid, file = KINDS[kind], job_id(kind, key), key if file is None else file
         if not s.wants(kind, tid):
             return
-        title = fill(k.title, found)
-        if about is not None and (why := past.why_not(tid, key if k.write else "", about)):
+        title = fill(k.title, names or found)
+        if about is not None and (why := past.why_not(tid, file if k.write else "", about)):
             past.skipped[tid] = title, why
             return
-        if count.get(kind, 0) >= most:
+        if count.get(kind, 0) >= (k.most or most):
             return
         count[kind] = count.get(kind, 0) + 1
         tasks.append(Task(tid, kind, title, fill(k.prompt, found) + below + rules(s, k.write), int(target_tokens),
-                          round(signal, 3), k.write, key))
+                          round(signal, 3), k.write, file))
 
     code = [f for f in s.code if f.path not in s.dirty]  # what you are working on is yours alone
 
@@ -1338,23 +1404,24 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     top = max((heat(f) for f in code), default=1.0) or 1.0
 
     def sig(f):
-        return 0.6 + heat(f) / top  # 0.6 .. 1.6
+        return 0.6 + min(1.0, heat(f) / top)  # a file that is not source can be longer than any that is
 
-    hot = sorted(code, key=heat, reverse=True)
+    hot, everything = sorted(code, key=heat, reverse=True), {f.path: f.loc for f in s.files}
     tested = tested_names([f.path for f in s.tests] + s.absent_tests)
-    for f in (f for f in hot if f.loc >= 20 and "_".join(_words(Path(f.path).stem)) not in tested):
+    least = {name: k.min_lines for name, k in KINDS.items()}
+    for f in (f for f in hot if f.loc >= least["tests"] and "_".join(_words(Path(f.path).stem)) not in tested):
         add("tests", f.path, {"path": f.path}, f.size / 4, sig(f), about={f.path: f.loc}, most=per_kind)
-    for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos):
+    for f in sorted((f for f in code if f.todos and f.loc >= least["todo"]), key=lambda f: -f.todos):
         add("todo", f.path, {"path": f.path, "todos": f.todos}, f.size / 4,
             0.6 + min(1.0, f.todos / 5), about={f.path: f.loc}, most=per_kind)
-    for f in (f for f in hot if f.loc >= 50):
+    for f in (f for f in hot if f.loc >= least["bughunt"]):
         add("bughunt", f.path, {"path": f.path}, f.size / 4, sig(f), about={f.path: f.loc},
             most=max(3, per_kind * 3 // 5))
-    for f in sorted((f for f in code if f.loc >= 300), key=lambda f: -f.loc):
+    for f in sorted((f for f in code if f.loc >= least["refactor"]), key=lambda f: -f.loc):
         add("refactor", f.path, {"path": f.path, "loc": f.loc}, f.size / 4,
             0.6 + min(1.0, f.loc / 1000), about={f.path: f.loc}, most=max(2, per_kind * 2 // 5))
     if code:
-        thin, everything = s.readme_bytes < 600, {f.path: f.loc for f in s.files}
+        thin = s.readme_bytes < 600
         if not any(f.lower().startswith("readme") for f in s.dirty):
             add("docs", s.readme or READMES[0], {"verb": "Write" if thin else "Refresh"},
                 min(s.tokens, 60_000), 1.6 if thin else 0.6, about=everything)
@@ -1381,6 +1448,23 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         if diff.strip() or about == {}:
             add("review", key, {"what": what, "state": state}, len(diff) / 4, signal, about,
                 below="\n\n```diff\n" + diff + "\n```")
+    for kind, k in KINDS.items():
+        if kind in BUILT_IN["job"]:
+            continue
+        if not k.source:  # without source files, any change makes it worth doing again
+            about = everything or dict.fromkeys(s.listed or (), 0)
+            add(kind, k.prompt, {}, min(s.tokens, 60_000), about=about, file="")
+        targets = s.targets.get(kind, [])
+        for line, f in sorted(targets, key=lambda x: -heat(x[1])) if k.source == "files" else targets:
+            slots = ["path"] if k.source == "files" else "123456789"
+            words = [one_line(word) for word in line.split("\t")[:9]]
+            names = [short(word, 100) for word in words]
+            if f:
+                words[0] = names[0] = f.path  # the line can name it in another way
+            add(kind, line, dict(zip(slots, words, strict=False)), f.size / 4 if f else 20_000,
+                sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
+                len(targets) if k.source == "items" else per_kind, file=f.path if f else "",
+                names=dict(zip(slots, names, strict=False)))
     for text, write in [(t, False) for t in custom] + [(t, True) for t in custom_write]:
         tasks.append(Task(job_id("custom", text), "custom", text if len(text) <= 60 else text[:57] + "...",
                           text + rules(s, write), 20_000, write=write, pinned=True))
@@ -3049,12 +3133,6 @@ def show_why(picks: list) -> None:
 
 # ----------------------------------------------------------------- settings
 
-def short(text) -> str:
-    """What a file or an option says, for a message."""
-    text = one_line(text)
-    return text if len(text) <= 60 else f"{text[:60]}..."
-
-
 def closest(name: str, names) -> str:
     """What to say about a name that does not exist."""
     near = difflib.get_close_matches(name, names, 1)
@@ -3076,14 +3154,20 @@ def a_text(value) -> str:
     return value
 
 
-def a_command(value) -> str | bool:
-    """What the plan shows on one line has to be all of it."""
-    if value is False:
-        return value
+def a_line(value) -> str:
+    """What laststand shows on one line has to be all of it."""
     if not a_text(value).strip():
         raise TypeError
     if printable(value) != value or "\n" in value:
         raise ValueError("it has to fit on one line, without characters that nobody can see")
+    return value.strip()
+
+
+def a_prompt(value) -> str:
+    if not a_text(value).strip():
+        raise TypeError
+    if printable(value) != value:
+        raise ValueError("it has characters that nobody can see")
     return value.strip()
 
 
@@ -3095,6 +3179,12 @@ def a_switch(value) -> bool:
 
 def a_part(value) -> float:
     if isinstance(value, bool) or not 0 <= value < 1:
+        raise TypeError
+    return float(value)
+
+
+def a_measure(value, most: int) -> float:
+    if isinstance(value, bool) or not 0 <= value <= most:
         raise TypeError
     return float(value)
 
@@ -3148,6 +3238,12 @@ def some_endings(value) -> list:
     return endings
 
 
+def some_items(value) -> list:
+    if not isinstance(value, list):
+        raise TypeError
+    return [a_line(item) for item in value]
+
+
 # Each goes by the name of the option that does the same, if there is one: what it takes, and what reads that.
 SETTINGS = {
     "budget": ("tokens or dollars", lambda value: parse_budget(str(value))),
@@ -3156,7 +3252,8 @@ SETTINGS = {
     "models": ("a list of models", some_models),
     "jobs": ("a whole number from 1 on", lambda value: a_number(value, 1)),
     "max-commits": ("a whole number from 0 on", lambda value: a_number(value, 0)),
-    "test": ("a command (for none: false in a file, or --no-test if you type it)", a_command),
+    "test": ("a command (for none: false in a file, or --no-test if you type it)",
+             lambda value: value is not False and a_line(value)),
     "smart": ("true or false", a_switch),
     "smart-model": ("the name of a model", lambda value: known(a_text(value), MODELS)),
     "deadline": ("a duration", lambda value: parse_duration(str(value))),
@@ -3172,6 +3269,22 @@ ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace wha
 # All others decide what you spend, and that is not for a repository to say. So does the price of a model.
 FOR_REPOSITORIES = ("max-commits", "only", "skip", "exclude", "code")
 TYPED_ONLY = ("yes", "again", "why", "executor", "task", "write-task")
+JOB = {
+    "prompt": ("a text", a_prompt),
+    "title": ("a line of text", a_line),
+    "write": ("true or false", a_switch),
+    "files": ("a list of patterns, as in a .gitignore", some_patterns),
+    "items": ("a list of lines", some_items),
+    "value": ("a number from 0 to 1,000,000", lambda value: a_measure(value, 1_000_000)),
+    "words": ("a list of words", lambda value: [word.lower() for word in a_list(value)]),
+    "most": ("a whole number from 1 on", lambda value: a_number(value, 1)),
+    "min-lines": ("a whole number from 0 on", lambda value: a_number(value, 0)),
+    "difficulty": ("a number from 0 to 10", lambda value: a_measure(value, 10)),
+    "tokens": ("a whole number from 0 on", lambda value: a_number(value, 0)),
+    "per-token": ("a number from 0 to 1,000", lambda value: a_measure(value, 1000)),
+}
+SOURCES = {"files": "path", "items": "1"}  # where jobs come from, and what stands in braces for each thing there
+TABLES = ("settings", "job", "mode", "model")
 MODEL = {"price": "dollars for a million input tokens, from 0.001 to 1,000,000",
          "quality": "a number from 0.001 to 1,000,000, such as 0.6 for haiku and 1 for opus"}
 MODEL_NAME = re.compile(r"[a-z0-9][\w.:/@-]{0,199}(\[1m\])?", re.I | re.A)  # it goes to a command line
@@ -3204,8 +3317,8 @@ def read_file(path: Path, name: str, own: bool) -> dict:
             form = "[settings]" if table == "settings" else f"[{table}.NAME]"
             if table in (*SETTINGS, *TYPED_ONLY) and not isinstance(content, dict):
                 raise ValueError(f"{table} has to stand below a line with [settings]")
-            if table not in ("settings", "mode", "model"):
-                raise ValueError(f"[{short(table)}]: {closest(table, ('settings', 'mode', 'model'))}")
+            if table not in TABLES:
+                raise ValueError(f"[{short(table)}]: {closest(table, TABLES)}")
             if table != "settings" and not own:
                 raise ValueError(not_here(form))
             if not isinstance(content, dict) or table != "settings" and not all(
@@ -3260,6 +3373,50 @@ def read_model(label: str, name: str, table: dict) -> dict:
     return model
 
 
+def read_job(label: str, name: str, table: dict, folder: str = "") -> dict:
+    """What a table says about a kind of job, each value checked. What it says about files begins at that folder."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name) or kind_of(name) != name or name == "commits-run":
+        raise RuntimeError(f"{label}: a kind of job needs a short name of small letters, digits and -, such as "
+                           "docstrings")
+    ours = BUILT_IN["job"].get(name)
+    keys = [key for key in JOB if ours is None or key in ours and key != "write"
+            or key == "most" and "min-lines" in ours]
+    found = {}
+    for key, value in table.items():
+        if key not in JOB:
+            raise RuntimeError(f"{label} {short(key)}: there is no such key. {closest(key, keys)}")
+        if key not in keys:
+            raise RuntimeError(f"{label} {key}: nobody can change that for a kind of job that is built in. Give yours "
+                               "another name")
+        found[key] = read_value(f"{label} ", key, value, JOB)
+    sources = [key for key in SOURCES if key in found]
+    if len(sources) > 1:
+        raise RuntimeError(f"{label}: both {sources[0]} and {sources[1]} say what the jobs are about. Take one of them")
+    return found | ({"source": sources[0], "folder": folder} if sources else {})
+
+
+def make_kind(label: str, name: str, *tables: dict) -> Kind:
+    """A kind of job, from what is built in and what these tables say about it. The last one counts most."""
+    ours, found = BUILT_IN["job"].get(name), {}
+    for table in (ours or {}, *tables):
+        found |= table
+    about = SOURCES.get(found.get("source", ""), "path" if ours and "{path}" in ours.get("prompt", "") else "")
+    if ours is None:
+        if "prompt" not in found:
+            near = difflib.get_close_matches(name, BUILT_IN["job"], 1)
+            raise RuntimeError(f"{label} needs a prompt, which says what is to be done"
+                               + (f". Or did you mean [job.{near[0]}]?" if near else ""))
+        found = {"title": f"{name}: {{{about}}}" if about else name, "per-token": 4.0 if found.get("write") else 1.0,
+                 "words": name.split("-")} | found
+    prompt = found.get("prompt", "")
+    if about and f"{{{about}}}" not in prompt:
+        raise RuntimeError(f"{label}: the prompt has to say {{{about}}}, or no job would know what it is about")
+    if not about and (stray := re.search(r"\{(path|1)\}", prompt)):
+        needs = "" if ours else f", unless there are {'files' if stray[1] == 'path' else 'items'}"
+        raise RuntimeError(f"{label}: nothing stands for {stray[0]} here{needs}")
+    return Kind(**{key.replace("-", "_"): value for key, value in found.items()})
+
+
 def less(option: str, had, wanted):
     """What a repository gets of what it wants: never more commits, nor other kinds of jobs, than there would be without
     it. Somebody else pays for them."""
@@ -3276,7 +3433,7 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     the repository says, then the user's other settings, and last what is built in. But a repository can only ask for
     less than there would be without it."""
     start_over()
-    built_in, nothing = BUILT_IN["settings"], {"settings": {}, "mode": {}, "model": {}}
+    built_in, nothing = BUILT_IN["settings"], dict.fromkeys(TABLES, {})
     own, theirs, folder, their_file = nothing, nothing, root, ""
     if not typed.get("no_config"):
         own = nothing | read_file(HOME / "config.toml", own_file(), own=True)
@@ -3285,6 +3442,9 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
         theirs = nothing | read_file(folder / "laststand.toml", their_file, own=False)
     for model, table in own["model"].items():
         MODELS[model] = read_model(f"{own_file()}: [model.{short(model)}]", model, table)
+    for name, table in own["job"].items():
+        label = f"{own_file()}: [job.{short(name)}]"
+        KINDS[name] = make_kind(label, name, read_job(label, name, table))
     for mode, table in own["mode"].items():
         label = f"{own_file()}: [mode.{short(mode)}]"
         if not re.fullmatch(r"[\w-]{1,40}", mode):
@@ -3331,7 +3491,8 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     listed = ((their_file, [option for option in theirs["settings"] if "theirs" in counts.get(option, ())]),
               (own_file(), [*(option for option in own["settings"] if "mine" in counts.get(option, ())),
                             *([f"[mode.{mode}]"] if any("mode" in places for places in counts.values()) else []),
-                            *(f"[model.{model}]" for model in dict.fromkeys(models) if model in own["model"])]))
+                            *(f"[model.{model}]" for model in dict.fromkeys(models) if model in own["model"]),
+                            *(f"[job.{name}]" for name in own["job"])]))
     files = ", ".join(f"{file} ({', '.join(what)})" for file, what in listed if what)
     rest = dict(task=[], write_task=[], yes=False, again=False, why=False, executor="claude")
     return argparse.Namespace(files=files, **rest | typed | {option.replace("-", "_"): value or []
@@ -3433,6 +3594,7 @@ def main(argv=None) -> int:
 def command(args, root: Path) -> int:
     s = scan(root, args.exclude)
     s.only, s.skip = args.only, args.skip
+    find_targets(s)
     s.test, told, theirs = args.test or "", "", ""
     # If nothing can be changed, there is nothing to test.
     changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
@@ -3459,13 +3621,14 @@ def command(args, root: Path) -> int:
         if args.files:
             print(f"settings: {args.files}")
         print(f"tests: {one_line(s.test) or 'none'}{by}")
+        wide = max([16, *(len(tid) for tid in [*(t.id for t in tasks), *past.skipped])])
         for t in tasks:
-            print(f"  {t.id:<16} {'edit' if t.write else 'read'}  "
+            print(f"  {t.id:<{wide}} {'edit' if t.write else 'read'}  "
                   f"~{human(estimate_tokens(t, calib)):>7} tok  {t.title}")
         if past.skipped:
             print("\nnot offered again, unless you say --again:")
         for tid, (title, why) in past.skipped.items():
-            print(f"  {tid:<16} {title}: {why}")
+            print(f"  {tid:<{wide}} {title}: {why}")
         return 0
 
     try:
@@ -3526,7 +3689,7 @@ def command(args, root: Path) -> int:
             print(f"error: {live.over}. No job was started", file=sys.stderr)
             return 1
     elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
-        print("note: goal matched no built-in job kind; values are generic. Try --smart.")
+        print("note: goal matched no kind of job; values are generic. Try --smart.")
     price(tasks, args.goal, budget, models, calib, past=past)
     capacity = budget.left - budget.total * args.reserve
     draft = best_plan([t for t in tasks if t.kind != "commits"], capacity, allowed_tiers(tasks, args.mode),

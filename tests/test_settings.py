@@ -302,7 +302,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ('[model.--yes]\nprice = 1\nquality = 1', "[model.--yes]"),
     ('[model."a b"]\nprice = 1\nquality = 1', "[model.a b]"),
     ("model = 1", "[model.NAME]"), ("settings = 1", "[settings]"),
-    ("[exclude]\na = 1", "[exclude]: There are: settings, mode, model"),
+    ("[exclude]\na = 1", "[exclude]: There are: settings, job, mode, model"),
     ("[settings]\njobs = 1\njobs = 2\n", "at line 3"), ("[settings\n", "at line 1"), ("jobs = " + "[" * 10_000, ""),
 ])
 def test_a_mistake_is_named(repo, capsys, text, message):
