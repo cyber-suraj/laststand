@@ -8,6 +8,8 @@ settled.
 
 ## [Unreleased]
 
+- Treat Rust source files with `#[cfg(test)]` inline tests as tested when planning new test-writing jobs.
+
 ## [0.1.1] - 2026-12-28
 
 The first public release. laststand scans a repository, plans the most valuable jobs that a token or dollar

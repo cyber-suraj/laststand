@@ -118,7 +118,8 @@ stopped it, `2` it did not start, `130` you interrupted it.
 ## How it decides
 
 1. **Scan.** It reads the repository on your machine, without a model: file sizes, how often files
-   change, TODO markers, source files without tests, a missing README or CI, dependency manifests.
+   change, TODO markers, source files without tests, a missing README or CI, dependency manifests. Rust files with a conventional
+   `#[cfg(test)]` attribute are treated as already tested by this heuristic.
 2. **Build jobs.** Write tests, resolve TODOs, hunt bugs, simplify, write the README or a CI workflow,
    audit security and dependencies, review recent changes, map the architecture, and your own jobs.
 3. **Price them.** The cost of a job comes from the size of what it works on. What it is worth comes from

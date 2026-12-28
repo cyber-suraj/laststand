@@ -408,6 +408,7 @@ class FileInfo:
     todos: int
     is_test: bool
     churn: int = 0
+    has_inline_tests: bool = False
 
 
 @dataclass
@@ -496,8 +497,10 @@ def scan(root) -> RepoScan:
             if is_test_path(rel):
                 s.absent_tests.append(rel)
             continue
+        # Rust unit tests commonly live alongside the implementation, behind #[cfg(test)].
+        inline = p.suffix.lower() == ".rs" and bool(re.search(r"(?m)^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", text))
         s.files.append(FileInfo(rel, size, text.count("\n") + 1,
-                                len(TODO_RE.findall(text)), is_test_path(rel)))
+                                len(TODO_RE.findall(text)), is_test_path(rel), has_inline_tests=inline))
         if len(s.files) >= MAX_FILES:
             s.truncated = True
             break
@@ -611,7 +614,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
 
     hot = sorted(code, key=heat, reverse=True)
     tested = tested_names([f.path for f in s.tests] + s.absent_tests)
-    for f in [f for f in hot if f.loc >= 20 and "_".join(_words(Path(f.path).stem)) not in tested][:per_kind]:
+    for f in [f for f in hot if f.loc >= 20 and not f.has_inline_tests
+              and "_".join(_words(Path(f.path).stem)) not in tested][:per_kind]:
         add("tests", f.path, f"Write tests for {f.path}", f.size / 4, sig(f))
     for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos)[:per_kind]:
         add("todo", f.path, f"Resolve {f.todos} TODO/FIXME in {f.path}", f.size / 4,
