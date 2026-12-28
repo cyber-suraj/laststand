@@ -34,6 +34,8 @@ settled.
   the diff a review job gets.
 - Jobs that `--smart` proposes are shown with their full prompt before you approve them, and the model
   that writes them has no tools.
+- `git` and `claude` are only started from absolute `PATH` entries, never from the current directory, which
+  Windows searches first.
 - Control characters in file names and in model output never reach a prompt or the terminal.
 
 ### Removed

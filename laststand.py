@@ -10,13 +10,13 @@ re-planning after every job using the real spend.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
 import os
 import re
 import shlex
-import shutil
 import statistics
 import subprocess
 import sys
@@ -198,11 +198,25 @@ def parse_duration(text: str) -> float:
     return seconds
 
 
+@functools.cache
+def find_tool(name: str) -> str | None:
+    """Full path of a program on PATH. Relative PATH entries and the current directory, which
+    Windows searches first, do not count: a hostile repository could ship its own `git`."""
+    endings = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if os.name == "nt" else [""]
+    for folder in filter(os.path.isabs, os.get_exec_path()):
+        for ending in endings:
+            path = os.path.join(folder, name + ending)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
+
+
 def _git(root, *args: str):
     """Raw git call. None when git itself cannot be run."""
+    exe = find_tool("git")
     try:
-        return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
-                              text=True, errors="replace")
+        return exe and subprocess.run([exe, "-C", str(root), *args], capture_output=True,
+                                      text=True, errors="replace")
     except OSError:
         return None
 
@@ -652,7 +666,7 @@ def parse_claude_json(stdout: str) -> Result:
 
 def claude_cli(args: list, prompt: str = "", cwd=None, timeout: float = 30) -> subprocess.CompletedProcess:
     """The one place that starts the `claude` CLI. FileNotFoundError when it is not installed."""
-    exe = shutil.which("claude")  # on Windows this also finds claude.cmd
+    exe = find_tool("claude")
     if not exe:
         raise FileNotFoundError("claude CLI not found on PATH")
     return subprocess.run([exe, *args], cwd=cwd, input=prompt, capture_output=True, text=True,

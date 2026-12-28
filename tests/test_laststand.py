@@ -1097,7 +1097,7 @@ def test_an_outage_in_the_middle_of_a_job_charges_what_was_measured(repo, calib,
 
 def test_a_missing_cli_is_an_outage(monkeypatch, tmp_path):
     monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
-    monkeypatch.setattr(laststand.shutil, "which", lambda *_: None)
+    monkeypatch.setattr(laststand, "find_tool", lambda name: None)
     r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
     assert r.outage and not r.ok and "not found" in r.error
 
@@ -1169,7 +1169,8 @@ def test_run_refuses_before_spending_when_no_job_could_start(repo, monkeypatch, 
 
 def test_planning_and_mock_runs_work_without_the_cli(repo, monkeypatch, capsys):
     monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
-    monkeypatch.setattr(laststand.shutil, "which", lambda *_: None)
+    find = laststand.find_tool
+    monkeypatch.setattr(laststand, "find_tool", lambda name: None if name == "claude" else find(name))
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
     assert "claude CLI not found" in capsys.readouterr().out
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 2
@@ -1191,3 +1192,21 @@ def test_secret_files_never_travel_inside_the_review_diff(repo, committed):
         sh(repo, "commit", "-q", "-am", "change")
     [review] = [t for t in build_tasks(scan(repo)) if t.kind == "review"]
     assert "visible = 1" in review.prompt and "zebra" not in review.prompt and "OLD=1" not in review.prompt
+
+
+@pytest.mark.parametrize("tool", ["claude", "git"])
+def test_programs_are_never_taken_from_the_repo_or_a_relative_path_entry(tmp_path, monkeypatch, tool):
+    name = tool + (".cmd" if sys.platform == "win32" else "")
+    for place in ("repo", "repo/bin", "real"):
+        (tmp_path / place).mkdir(exist_ok=True)
+        (tmp_path / place / name).write_text("#!/bin/sh\n")
+        (tmp_path / place / name).chmod(0o755)
+    monkeypatch.chdir(tmp_path / "repo")
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    laststand.find_tool.cache_clear()
+    monkeypatch.setenv("PATH", laststand.os.pathsep.join(["", ".", "bin", str(tmp_path / "real")]))
+    assert Path(laststand.find_tool(tool)).parent == tmp_path / "real"
+    laststand.find_tool.cache_clear()
+    monkeypatch.setenv("PATH", laststand.os.pathsep.join(["", ".", "bin"]))
+    assert laststand.find_tool(tool) is None
+    laststand.find_tool.cache_clear()
