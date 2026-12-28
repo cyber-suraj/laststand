@@ -131,11 +131,14 @@ left behind, and with it the changes of the jobs that were cut off.
 Two jobs that may edit never work on the same file at the same time. The built-in jobs are about one file each, and
 wait until another one on that file has ended. A job of yours that may edit, or one that `--smart` has proposed, could
 change any file, so no other editing job runs beside it. While a repository has no tests at all, only one job at a time
-writes some, because the first one decides how they are set up. Jobs that only read never have to wait for these.
+writes some, because the first one decides how they are set up. After that, only those for files of the same name wait
+for each other: the tests of `api/utils.py` and `web/utils.py` could end up in one file. Jobs that only read never have
+to wait for any of these.
 
 Still, a job can change more than the file it is about. When it is done, laststand puts its changes together with what
 others have committed meanwhile, file by file and line by line, as `git merge` would. If two of them have changed the
-same lines, the second one fails. Its changes are saved as a patch, and the run goes on.
+same lines, the second one fails. So it does if both have changed a file that must not be merged according to
+`.gitattributes`, such as a lock file. Its changes are saved as a patch, and the run goes on.
 
 More jobs at a time are not always faster. Each one is a process of Claude Code that takes about 200 MB of memory,
 and together they reach the limits of your plan sooner. With one job at a time, each is planned with the real cost of

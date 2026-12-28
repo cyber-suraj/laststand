@@ -335,6 +335,7 @@ GIT_SETTINGS = {"core.fsmonitor": "false", "safe.bareRepository": "explicit", "m
                 "commit.gpgSign": "false", "log.showSignature": "false", "format.pretty": "medium",
                 # A job's work must get into a commit. These two can make git refuse it, or refuse to start over.
                 "core.safecrlf": "false", "submodule.recurse": "false",
+                "index.sparse": "false",  # whole folders in one entry: jobs could not be put together file by file
                 **{f"hook.{event}.enabled": "false" for event in HOOKS}}  # those in the settings, since git 2.55
 # git must not fetch an object that is missing either: the settings also say by which command it would do that.
 GIT_OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}  # the first since git 2.45
@@ -1188,7 +1189,7 @@ def drop_worktrees(root, folder: Path) -> None:
 
 
 class Misfit(RuntimeError):
-    """Two jobs have changed the same lines, or one a file that the other has deleted."""
+    """What a job made does not fit what others have made meanwhile. Only that job has failed."""
 
 
 class Worktree:
@@ -1239,7 +1240,10 @@ class Worktree:
         self.git(*self.add_all)
         tree = self.git("write-tree")
         if tip != self.start:
-            tree = self.merge(tip, tree)
+            try:
+                tree = self.merge(tip, tree)
+            except RuntimeError as e:
+                raise Misfit(e) from None
         if tree == self.git("rev-parse", f"{tip}^{{tree}}"):
             return ""
         return self.git("commit-tree", "-p", tip, "-m", message, tree)
@@ -1247,7 +1251,7 @@ class Worktree:
     def merge(self, tip: str, tree: str) -> str:
         """What a job made of its commit, and what others have made of it, in one tree. This does what `git merge`
         would do, except that a repository's settings can name programs for that one to run."""
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             git = functools.partial(self.git, at=tmp, GIT_INDEX_FILE=str(Path(tmp) / "index"))
             git("read-tree", "-i", "-m", "--aggressive", self.start, tip, tree)
             both: dict = {}  # path of a file that both have changed -> {"1": before, "2": theirs, "3": the job's}
@@ -1257,8 +1261,10 @@ class Worktree:
                 both.setdefault(path, {})[stage] = mode, blob
             for path, versions in both.items():
                 files = [git("unpack-file", versions[stage][1]) for stage in "213" if stage in versions]
-                if len(files) < 3 or _git(tmp, "merge-file", "-q", *files).returncode:  # deleted, or made by both
-                    raise Misfit(f"another job has changed {one_line(path)} meanwhile")
+                whole = git("check-attr", "--cached", "merge", "--", path).endswith((": unset", ": binary"))
+                # Not line by line, if the repository says so. Not at all, if one has deleted it or both have made it.
+                if whole or len(files) < 3 or _git(tmp, "merge-file", "-q", *files).returncode:
+                    raise RuntimeError(f"another job has changed {one_line(path)} meanwhile")
                 before, theirs, mode = (versions[stage][0] for stage in "123")
                 mode = theirs if mode == before else mode
                 blob = git("hash-object", "-w", "--no-filters", files[0])
@@ -1407,10 +1413,11 @@ class Run:
         return None
 
     def clashes(self, task: Task) -> bool:
-        """Whether this job could change a file that another one is changing. Before there are any tests, two jobs
-        that write some could: the first one decides how they are set up."""
+        """Whether this job could change a file that another one is changing. Two that write tests could if those are
+        for files of the same name, and before there are any tests: the first one decides how they are set up."""
         return any(not (task.file and other.file) or task.file == other.file
-                   or task.kind == other.kind == "tests" and not self.has_tests
+                   or task.kind == other.kind == "tests"
+                   and (not self.has_tests or Path(task.file).stem == Path(other.file).stem)
                    for other in (job.task for job in self.running) if other.write)
 
     def start(self, task: Task, opt: Option, cap: float) -> None:

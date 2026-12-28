@@ -9,7 +9,18 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import QUIET, clean, only_checkout, patch_of, picture, records, sh, until, writer_stub
+from conftest import (
+    QUIET,
+    clean,
+    only_checkout,
+    patch_of,
+    picture,
+    records,
+    sh,
+    until,
+    write,
+    writer_stub,
+)
 from laststand import WINDOWS, Result, Task, build_tasks, execute, parse_budget, scan
 
 
@@ -94,8 +105,14 @@ def test_a_job_that_could_change_anything_has_no_other_editor_beside_it(repo, ca
 
 def test_a_job_that_has_to_wait_for_all_others_is_not_overtaken(repo, calib, monkeypatch):
     """It is worth more than the ones behind it. If they kept starting beside each other, it would come last."""
-    Team(monkeypatch, 2, pause=0.05)
-    r = run(repo, calib, edits("a", "b", "", "c", "d", "e", "f"), 2)
+    said = []
+
+    def job(folder, prompt, live):
+        if prompt == "edit 2":  # there is a free place beside it for a while
+            assert until(lambda: any("[1] ok" in line for line in said))
+            time.sleep(0.3)
+    Team(monkeypatch, 2, job)
+    r = run(repo, calib, edits("a", "b", "", "c", "d", "e", "f"), 2, say=lambda text="": said.append(text))
     assert [j["title"] for j in r["jobs"]] == [f"edit {i}" for i in range(1, 8)]
 
 
@@ -109,6 +126,15 @@ def test_the_first_tests_of_a_repository_are_the_work_of_one_job(repo, calib, mo
     team = Team(monkeypatch, 3, pause=0.2, start=1 if has_tests else 2)
     run(repo, calib, tasks, 3)
     assert len(team.together[1]) == (2 if has_tests else 1) and team.peak == 3
+
+
+def test_jobs_that_would_write_the_same_test_file_do_not_work_beside_each_other(repo, calib, monkeypatch):
+    """The tests of both `api/utils.js` and `web/utils.ts` could go into `tests/utils.test.js`."""
+    tasks = [Task(f"tests-{i}", "tests", f, f, 1000, write=True, file=f)
+             for i, f in enumerate(("api/utils.js", "web/utils.ts", "web/pool.ts"))]
+    team = Team(monkeypatch, 2, pause=0.1)
+    r = run(repo, calib, tasks, 3)
+    assert len(r["jobs"]) == 3 and not any({"api/utils.js", "web/utils.ts"} <= group for group in team.together)
 
 
 # ------------------------------------------------------------ money
@@ -241,6 +267,45 @@ def test_a_change_that_no_longer_fits_is_kept_as_a_patch(repo, calib, monkeypatc
     [job] = [j for j in r["jobs"] if j["status"] == failed]
     sh(repo, "apply", "--check", str(next(laststand.state_dir(repo).glob(f"out/*{job['id']}.patch"))))
     assert patch_of(r, job).count("diff --git") == 1 and clean(repo) and only_checkout(repo)
+
+
+@pytest.mark.parametrize("rule, fits", [("-merge", False), ("binary", False), ("merge=binary", False), ("text", True)])
+def test_a_file_that_must_not_be_merged_line_by_line_is_not(repo, calib, monkeypatch, rule, fits):
+    """Such as a lock file: the lines of two versions would make a third one, which no tool has ever written."""
+    write(repo, ".gitattributes", f"*.py {rule}\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "rules")
+    r = two(repo, calib, monkeypatch, first_line, last_line)
+    failed = [s for s in statuses(r).values() if s.startswith("failed: another job has changed src/alpha.py meanwhile")]
+    assert len(failed) == (0 if fits else 1) and len(r["jobs"]) == 3
+
+
+def test_new_files_outside_of_a_sparse_checkout_are_put_together(repo, calib, monkeypatch):
+    """With this kind of index, git has one entry for all of a folder that is not checked out."""
+    write(repo, "far/old.py")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "far")
+    sh(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "src")
+    r = two(repo, calib, monkeypatch, lambda f: write(f, "far/1.py"), lambda f: write(f, "far/2.py"))
+    files = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
+    assert {"far/old.py", "far/1.py", "far/2.py"} <= set(files) and "failed" not in str(statuses(r))
+
+
+def test_an_error_while_changes_are_put_together_costs_only_that_job(repo, calib, monkeypatch):
+    """It is about the files of this one. The next one changes others."""
+    merge, tried = laststand.Worktree.merge, []
+
+    def once(self, *args):
+        tried.append(args)
+        if len(tried) == 1:
+            raise RuntimeError("git write-tree failed: an odd name")
+        return merge(self, *args)
+    monkeypatch.setattr(laststand.Worktree, "merge", once)
+    Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"{prompt[-1]}.py"))
+    r = run(repo, calib, edits(*"abcde"), 3)
+    failed = [s for s in statuses(r).values() if s.startswith("failed")]
+    assert len(r["jobs"]) == 5 and len(failed) == 1 and r["stop"] == "all jobs done"
+    assert failed[0].startswith("failed: git write-tree failed: an odd name (its changes: out/")
 
 
 @pytest.mark.parametrize("one, other", [(delete, same_new_file), (same_new_file, delete)])
