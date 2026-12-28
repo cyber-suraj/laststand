@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
@@ -618,6 +619,7 @@ class Result:
     seconds: float = 0.0
     error: str = ""
     known: bool = True  # False when spend could not be measured
+    outage: bool = False  # the API, the limit or the CLI said no: the next job would fail too
 
 
 def billable(usage: dict) -> int:
@@ -636,8 +638,21 @@ def parse_claude_json(stdout: str) -> Result:
     per_model = data.get("modelUsage") or {}
     tokens = sum(billable(u) for u in per_model.values() if isinstance(u, dict)) or billable(data.get("usage") or {})
     ok = not data.get("is_error") and data.get("subtype", "success") == "success"
-    return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), str(data.get("result") or ""),
-                  error="" if ok else str(data.get("subtype") or "error"))
+    text, error = str(data.get("result") or ""), str(data.get("subtype") or "error")
+    outage = not ok and data.get("terminal_reason") == "api_error"  # its subtype still says "success"
+    if outage:
+        text, error = "", " ".join(printable(text).split())[:200] or "API error"
+    return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), text, error="" if ok else error,
+                  outage=outage)
+
+
+def claude_cli(args: list, prompt: str = "", cwd=None, timeout: float = 30) -> subprocess.CompletedProcess:
+    """The one place that starts the `claude` CLI. FileNotFoundError when it is not installed."""
+    exe = shutil.which("claude")  # on Windows this also finds claude.cmd
+    if not exe:
+        raise FileNotFoundError("claude CLI not found on PATH")
+    return subprocess.run([exe, *args], cwd=cwd, input=prompt, capture_output=True, text=True,
+                          errors="replace", timeout=timeout)
 
 
 def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
@@ -646,24 +661,24 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
         tools = EDIT_TOOLS if write else READ_TOOLS
     # The prompt goes in on stdin: no argv length limit, and text that looks like
     # a flag ("--foo") can never be parsed as a CLI option.
-    cmd = ["claude", "-p", "--output-format", "json", "--model", model,
-           "--max-budget-usd", f"{max(0.01, max_usd):.4f}", "--restricted", "--strict-mcp-config",
-           "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_FILES,
-           *(["--permission-mode", "acceptEdits"] if write else []),
-           *shlex.split(os.environ.get("LASTSTAND_CLAUDE_ARGS", ""))]
+    args = ["-p", "--output-format", "json", "--model", model,
+            "--max-budget-usd", f"{max(0.01, max_usd):.4f}", "--restricted", "--strict-mcp-config",
+            "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_FILES,
+            *(["--permission-mode", "acceptEdits"] if write else []),
+            *shlex.split(os.environ.get("LASTSTAND_CLAUDE_ARGS", ""))]
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, cwd=str(cwd), input=prompt, capture_output=True, text=True,
-                           errors="replace", timeout=max(5.0, timeout))
+        p = claude_cli(args, prompt, str(cwd), max(5.0, timeout))
     except subprocess.TimeoutExpired:
         return Result(False, seconds=time.time() - t0, error="timeout", known=False)
-    except OSError:
-        return Result(False, error="claude CLI not found on PATH", known=False)
+    except OSError as e:
+        return Result(False, error=str(e), outage=True)
     try:
         r = parse_claude_json(p.stdout)
     except (ValueError, StopIteration, AttributeError, TypeError):
-        tail = (p.stderr or p.stdout or "").strip()[-300:]
-        return Result(False, seconds=time.time() - t0, error=f"unparseable output: {tail}", known=False)
+        tail = " ".join(printable(p.stderr or p.stdout or "no output").split())[-300:]
+        return Result(False, seconds=time.time() - t0, error=f"claude exited {p.returncode}: {tail}",
+                      known=False, outage=True)
     r.seconds = time.time() - t0
     return r
 
@@ -787,7 +802,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
     log: list = []
     durations: list = []
     notes: list = []
-    stop, crash, unpaid = "all jobs done", None, 0.0
+    stop, crash, unpaid, code = "all jobs done", None, 0.0, 0
     reserve = budget.total * RESERVE[mode]
     try:
         while pending:
@@ -822,7 +837,9 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                                  min(4 * opt.usd, left_usd), timeout)
             if res.known:
                 spent = res.usd if budget.unit == "usd" else float(res.tokens)
-            else:  # timeout/crash: spend unknown, charge the estimate to stay safe
+            elif res.outage:  # it never got to work
+                spent = 0.0
+            else:  # timeout: spend unknown, charge the estimate to stay safe
                 spent = opt.cost
             if mock and spent > budget.left:  # the real CLI is capped per job: mirror that
                 scale = budget.left / spent
@@ -837,6 +854,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                     calib.record(ts=stamp, kind=task.kind, model=opt.model, est=base_tokens(task),
                                  tokens=res.tokens, usd=res.usd, ok=res.ok)
             status, stuck = ("ok" if res.ok else f"failed: {res.error}"), False
+            if res.outage and not res.known:
+                status += " (spend unknown, nothing booked)"
             if res.text:
                 out = state / "out" / f"{stamp}-{task.id}.md"
                 out.write_text(f"# {task.title}\n\n{res.text}\n")
@@ -874,12 +893,15 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             done_per_kind[task.kind] = done_per_kind.get(task.kind, 0) + 1
             say(f"  {status}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
             if stuck:
-                stop = "could not park a job's stray changes; stopped to protect the repo"
+                stop, code = "could not park a job's stray changes; stopped to protect the repo", 1
+                break
+            if res.outage:  # the CLI has already retried: every further job would fail the same way
+                stop, code = f"stopped, no job can run: {res.error}", 1
                 break
     except KeyboardInterrupt:
-        stop = "interrupted"
+        stop, code = "interrupted", 130
     except Exception as e:  # restore the repo and write the report first; re-raised below
-        crash, stop = e, f"crashed: {type(e).__name__}: {e}"
+        crash, stop, code = e, f"crashed: {type(e).__name__}: {e}", 1
     finally:
         budget.spent += unpaid
         for j in log:
@@ -901,8 +923,10 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             stop += f" | WARNING: {s.branch} itself moved during the run (it was at {base[:10]})"
         for note in notes:
             stop += " | " + note
+    if not code and not any(j["status"].startswith("ok") for j in log):
+        code = 1  # nothing was delivered
     summary = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
-                   budget=budget.total, spent=round(budget.spent, 4), stop=stop, branch=work,
+                   budget=budget.total, spent=round(budget.spent, 4), stop=stop, exit=code, branch=work,
                    value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
                    jobs=log, skipped=[t.title for t in pending.values()] + held_back)
     (state / f"run-{stamp}.json").write_text(json.dumps(summary, indent=2))
@@ -1072,7 +1096,7 @@ def main(argv=None) -> int:
     if r["branch"]:
         print(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
     print(f"report: {root / r['report']}")
-    return 0
+    return r["exit"]
 
 
 if __name__ == "__main__":

@@ -67,6 +67,10 @@ laststand run  . -b 300k -t "Research rate-limiting strategies for our API and r
 | `--executor mock` | Dry run of the whole loop with fake spend. Touches nothing. |
 | `-y, --yes` | Do not ask before spending. |
 
+Exit codes: `0` the run ended as planned and delivered something, `1` nothing was
+delivered or an outage, a limit or a crash stopped it, `2` bad input, `130`
+interrupted.
+
 Token budgets count *billable* tokens: input + output + cache writes + 10% of
 cache reads. With a token budget every model costs the same, so the best
 allowed model always wins. With a dollar budget the optimizer trades model
@@ -118,6 +122,8 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
   directory: report jobs only.
 - Prompts are sent to `claude` on stdin, so job text can never be parsed as a
   CLI flag.
+- An API outage, a usage limit or a rejected login stops the run at once. Nothing
+  is booked for jobs that never ran, and the rest is listed as not done.
 - Every job gets a hard `--max-budget-usd` cap of 4x its estimate, never more
   than what is left. A job whose spend cannot be measured (timeout, crash) is
   charged its full estimate.

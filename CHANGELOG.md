@@ -16,6 +16,12 @@ settled.
 - Editing jobs are told to follow the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`.
 - Token estimates start from measurements of isolated sessions.
 
+### Fixed
+
+- An API outage, a usage limit, a missing CLI or a rejected login stops the run at once, books no spend
+  that did not happen, and says why. It used to fail every remaining job and charge each one's estimate.
+- `laststand run` exits non-zero when nothing was delivered or the run was cut short.
+
 ### Security
 
 - Jobs cannot read `.env*`, `*.pem` or `*.key` files.

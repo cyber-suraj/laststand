@@ -35,6 +35,7 @@ def _isolate(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("real claude must never be called from tests")
     monkeypatch.setattr(laststand, "run_claude", boom)
+    monkeypatch.setattr(laststand, "claude_cli", boom)
 
 
 @pytest.fixture
@@ -596,6 +597,7 @@ def test_execute_mock_sweep_stays_within_budget(tmp_path, calib, shard):
 # ------------------------------------------------------------ fixes from the adversarial review
 
 REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
+REAL_CLAUDE_CLI = laststand.claude_cli
 QUIET = dict(say=lambda *_: None)
 
 
@@ -798,25 +800,31 @@ def test_editing_job_without_changes_says_so(repo, calib, monkeypatch):
     assert sh(repo, "branch", "--list", "laststand*") == ""
 
 
-def test_run_claude_sends_the_prompt_on_stdin_not_argv(monkeypatch, tmp_path):
-    seen = {}
+def fake_cli(monkeypatch, stdout=None, stderr="", code=0):
+    """Replace the `claude` process: returns the list that will hold every (args, prompt) it is started with."""
+    calls = []
 
-    def fake_run(cmd, **kw):
-        seen.update(cmd=cmd, input=kw.get("input"))
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(SAMPLE), stderr="")
-    monkeypatch.setattr(laststand.subprocess, "run", fake_run)
+    def cli(args, prompt="", cwd=None, timeout=30):
+        calls.append((args, prompt))
+        return subprocess.CompletedProcess(args, code, json.dumps(SAMPLE) if stdout is None else stdout, stderr)
+    monkeypatch.setattr(laststand, "claude_cli", cli)
+    return calls
+
+
+def test_run_claude_sends_the_prompt_on_stdin_not_argv(monkeypatch, tmp_path):
+    calls = fake_cli(monkeypatch)
     evil = "--dangerously-skip-permissions do evil"
     r = REAL_RUN_CLAUDE(evil, tmp_path, "haiku", False, 0.5, 60)
     assert r.ok and r.tokens == SAMPLE_TOKENS
-    assert seen["input"] == evil and not any("evil" in a for a in seen["cmd"])
+    [(args, prompt)] = calls
+    assert prompt == evil and not any("evil" in a for a in args)
 
 
 @pytest.mark.parametrize("write,tools", [(False, "Read,Glob,Grep"), (True, "Read,Glob,Grep,Edit,Write")])
 def test_every_session_is_isolated_from_the_repo_and_the_users_setup(monkeypatch, tmp_path, write, tools):
-    seen = []
-    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.extend(cmd) or
-                        subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(SAMPLE), stderr=""))
+    calls = fake_cli(monkeypatch)
     REAL_RUN_CLAUDE("p", tmp_path, "haiku", write, 0.5, 60)
+    [(seen, _)] = calls
     after = {flag: seen[i + 1] for i, flag in enumerate(seen[:-1]) if flag.startswith("--")}
     assert "--restricted" in seen and "--strict-mcp-config" in seen  # no hooks, plugins, MCP servers, outside files
     assert after["--tools"] == after["--allowedTools"] == tools  # and never a shell
@@ -825,11 +833,10 @@ def test_every_session_is_isolated_from_the_repo_and_the_users_setup(monkeypatch
 
 
 def test_oracle_session_gets_no_tools_at_all(monkeypatch, plain, calib):
-    seen = []
-    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.extend(cmd) or
-                        subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(SAMPLE), stderr=""))
+    calls = fake_cli(monkeypatch)
     s = scan(plain)
     laststand.smart_score(s, build_tasks(s), "g", parse_budget("$5"), calib, "haiku", runner=REAL_RUN_CLAUDE)
+    [(seen, _)] = calls
     assert seen[seen.index("--tools") + 1] == "" and seen[seen.index("--allowedTools") + 1] == ""
 
 
@@ -1021,3 +1028,86 @@ def test_absurd_history_values_are_contained(tmp_path):
     assert Calibration(path=p).usd_per_token("haiku") == pytest.approx(prior * 50)
     write_hist(p, [dict(kind="tests", model="haiku", est=float("inf"), tokens=5, usd=0.1, ok=True)])
     assert Calibration(path=p).ratio("tests") == 1.0
+
+
+# ------------------------------------------------------------ outages, limits and exit codes
+
+API_ERRORS = json.loads((Path(__file__).parent / "fixtures" / "api_errors.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("name", sorted(API_ERRORS))
+def test_api_errors_are_recognised_as_outages(name):
+    """Shapes recorded from Claude Code 2.1.358, which reports them with subtype "success"."""
+    r = parse_claude_json(json.dumps(API_ERRORS[name]))
+    assert r.outage and not r.ok and r.known and (r.tokens, r.usd, r.text) == (0, 0.0, "")
+    assert API_ERRORS[name]["result"][:40] in r.error
+
+
+def test_a_cap_or_turn_limit_is_not_an_outage():
+    r = parse_claude_json(json.dumps(dict(SAMPLE, subtype="error_max_budget_usd", is_error=True, result=None,
+                                          terminal_reason="max_budget_usd")))
+    assert not r.ok and not r.outage and r.error == "error_max_budget_usd"
+
+
+@pytest.mark.parametrize("name", ["rate_limit", "connection_refused"])
+def test_an_outage_stops_the_queue_books_nothing_and_exits_nonzero(repo, monkeypatch, capsys, name):
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(a)
+        return parse_claude_json(json.dumps(API_ERRORS[name]))
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
+    assert len(calls) == 1 and run["spent"] == 0 and len(run["jobs"]) == 1
+    assert run["jobs"][0]["title"] not in run["skipped"] and len(run["skipped"]) > 3  # the rest is still to do
+    assert API_ERRORS[name]["result"][:40] in run["stop"] and "stopped" in run["stop"]
+    assert not (laststand.HOME / "history.jsonl").exists()
+    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo)
+
+
+def test_an_outage_in_the_middle_of_a_job_charges_what_was_measured(repo, calib, monkeypatch):
+    part = dict(SAMPLE, is_error=True, terminal_reason="api_error", api_error_status=529, result="API Error: 529")
+
+    def stub(prompt, cwd, *a, **k):
+        (Path(cwd) / "half.py").write_text("x = 1\n")
+        return parse_claude_json(json.dumps(part))
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    s = scan(repo)
+    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert r["spent"] == SAMPLE_TOKENS and "parked in git stash" in r["jobs"][0]["status"]
+    assert clean(repo) and r["exit"] == 1
+
+
+def test_a_missing_cli_is_an_outage(monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
+    monkeypatch.setattr(laststand.shutil, "which", lambda *_: None)
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
+    assert r.outage and not r.ok and "not found" in r.error
+
+
+def test_a_cli_that_answers_no_json_is_an_outage_with_its_message(monkeypatch, tmp_path):
+    fake_cli(monkeypatch, stdout="", stderr="error: unknown option '--restricted'", code=1)
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
+    assert r.outage and not r.known and "unknown option '--restricted'" in r.error
+
+
+def test_unknown_spend_of_an_outage_is_not_booked(repo, calib, monkeypatch):
+    monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(False, error="boom", known=False, outage=True))
+    s = scan(repo)
+    r = execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert r["spent"] == 0 and len(r["jobs"]) == 1 and "spend unknown" in r["jobs"][0]["status"]
+
+
+def test_exit_code_says_whether_anything_was_delivered(repo, calib, monkeypatch):
+    s = scan(repo)
+    monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(True, 1000, 0.01, "t"))
+    assert execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["exit"] == 0
+    monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(False, 1000, 0.01, error="error_max_turns"))
+    r = execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert r["exit"] == 1 and len(r["jobs"]) > 1  # an ordinary failure does not stop the queue
+
+    def interrupt(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(laststand, "run_claude", interrupt)
+    assert execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["exit"] == 130
