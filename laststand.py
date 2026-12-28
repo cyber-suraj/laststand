@@ -295,6 +295,7 @@ MODELS: dict = {}  # name -> its price and its quality
 MODES: dict = {}  # name -> its settings
 KINDS: dict = {}  # name -> Kind
 CODE_EXT: set = set()  # the files that count as source: `code` in there
+FACTS: dict = {}  # what git has said about a folder: see fact()
 
 
 def start_over() -> None:
@@ -306,6 +307,7 @@ def start_over() -> None:
         table.update(content)
     CODE_EXT.clear()
     CODE_EXT.update(BUILT_IN["settings"]["code"])
+    FACTS.clear()
 
 
 start_over()
@@ -483,7 +485,7 @@ def write_whole(path: Path, text: str) -> None:
 def state_dir(root) -> Path:
     """Where everything about a repository is kept: run records, reports, working copies. Outside of it, since
     a repository could bring links along that lead what is written there to any file of the user's."""
-    common = git(root, "rev-parse", "--git-common-dir") if _git_can_protect(root) else ""
+    common = fact(root, "rev-parse", "--git-common-dir") if _git_can_protect(root) else ""
     place = (Path(root) / common).resolve()  # one place for all checkouts and subfolders of a repository
     name = re.sub(r"[^\w.-]", "_", (place.parent if common else place).name)[:40]
     return HOME / "repos" / f"{name}-{hashlib.sha1(str(place).encode()).hexdigest()[:8]}"
@@ -690,6 +692,14 @@ def git(root, *args: str, check: bool = False, **env) -> str:
     return p.stdout.rstrip("\n")
 
 
+def fact(root, *args: str) -> str:
+    """The same, for what does not change while laststand runs. That is asked for again and again, and on Windows each
+    start of git takes a while."""
+    if (question := (str(root), *args)) not in FACTS:
+        FACTS[question] = git(root, *args)
+    return FACTS[question]
+
+
 class Pattern(NamedTuple):
     """Files that somebody means."""
     text: str  # as somebody wrote it
@@ -739,7 +749,7 @@ def matched(root, patterns: list, paths: list) -> dict:
 def shows_new_files(root) -> bool:
     """Whether git may list files it does not track. Who has turned that off has a reason, such as a
     repository in the home folder, and does not want all the other files there read either."""
-    return git(root, "config", "status.showUntrackedFiles").lower() not in ("no", "false", "off", "0")
+    return fact(root, "config", "status.showUntrackedFiles").lower() not in ("no", "false", "off", "0")
 
 
 def dirty_paths(root) -> list[str]:
@@ -771,7 +781,7 @@ class RepoScan:
     here: str = ""  # this folder, as git names it from the top of the repository: "api/", or "" for the top itself
     listed: list | None = None  # all files in it that git names. None: nobody has asked, and looking takes a while
     churn: dict = field(default_factory=dict)  # file -> how many commits have changed it lately
-    base: str = ""  # the commit that jobs start from
+    base: str = ""  # the last commit, which jobs start from. Nothing if this folder has not been committed
     dirty: set = field(default_factory=set)  # files with uncommitted changes
     readme: str = ""  # its name
     readme_bytes: int = 0
@@ -789,6 +799,7 @@ class RepoScan:
     barred: set = field(default_factory=set)  # kinds of jobs that could only change such files
     unused: list = field(default_factory=list)  # Patterns that match nothing. Somebody may have mistyped them
     targets: dict = field(default_factory=dict)  # kind that a settings file describes -> what its jobs are about
+    diff: str | None = None  # what there is to review, once somebody has asked
 
     @property
     def code(self):
@@ -823,9 +834,7 @@ def is_test_path(rel: str) -> bool:
 def _git_can_protect(root) -> bool:
     """True when git tracks this directory, so jobs can work on a copy of it.
     False outside git, and inside a parent repo that ignores this directory."""
-    if git(root, "rev-parse", "--is-inside-work-tree") != "true":
-        return False
-    return _git(root, "check-ignore", "-q", ".").returncode != 0
+    return fact(root, "rev-parse", "--is-inside-work-tree") == "true" and not fact(root, "check-ignore", ".")
 
 
 def is_foreign(rel: str) -> bool:
@@ -876,9 +885,10 @@ def set_limits(s: RepoScan, names: list, above: str) -> None:
 
 def scan(root, exclude=()) -> RepoScan:
     root = Path(root).resolve()
-    s = RepoScan(str(root), exclude=list(exclude), here=git(root, "rev-parse", "--show-prefix"))
+    s = RepoScan(str(root), exclude=list(exclude), here=fact(root, "rev-parse", "--show-prefix"))
     if _git_can_protect(root):
-        s.is_git = bool(git(root, "rev-parse", "-q", "--verify", "HEAD:./"))  # this folder has been committed
+        s.base = git(root, "rev-parse", "HEAD", "HEAD:./").split("\n")[0]  # nothing if this folder is not in there
+        s.is_git = bool(s.base)
         # Jobs work on a copy of the last commit, so what is not in there does not exist for them.
         # Before the first commit there are only jobs that read, right here: none is made for an ignored file.
         s.listed = git(root, *(("ls-tree", "-r", "--name-only", "-z", "HEAD") if s.is_git else
@@ -923,7 +933,6 @@ def scan(root, exclude=()) -> RepoScan:
     s.manifests = [m for m in MANIFESTS if visible(m) and m not in s.off]
     s.conventions = next((c for c in CONVENTIONS if visible(c)), "")
     if s.is_git:
-        s.base = git(root, "rev-parse", "HEAD", check=True)
         s.dirty = {f[len(s.here):] for f in dirty_paths(root) if f.startswith(s.here)}
         log = git(root, "log", "--since=180.days", "--name-only", "--pretty=format:", "--relative")
         for line in log.splitlines():
@@ -1040,7 +1049,7 @@ RUST_TEST = r"#\[([a-z_]+::)*test"  # they are in the source files
 def folders_above(root: Path) -> list:
     """This folder, and those above it that belong to the same repository. Git says how many there are: it can spell
     their names in another way than the user, who may not even notice that on a Mac."""
-    return [root, *root.parents][:1 + git(root, "rev-parse", "--show-prefix").count("/")]
+    return [root, *root.parents][:1 + fact(root, "rev-parse", "--show-prefix").count("/")]
 
 
 def find_venv(root: Path) -> Path | None:
@@ -1297,7 +1306,7 @@ class Past:
         self.seen: dict = {}  # commit -> what has changed since
         if not (s and s.is_git):  # without git, nobody knows what has changed
             return
-        self.here, runs, count = git(s.root, "rev-parse", "--show-prefix"), [], {}
+        self.here, runs, count = s.here, [], {}
         # By their time. A second run within a second has "-2" behind that.
         for file in sorted(state_dir(s.root).glob("run-*.json"), key=lambda f: f.stem.split("-"), reverse=True):
             with contextlib.suppress(Exception):  # it is not a whole one, or not one of ours. The others still count
@@ -1486,18 +1495,19 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             about=dict.fromkeys(s.manifests, 0))  # any change of theirs counts
     if s.is_git:
         # Report jobs cannot run git, so the diff travels inside the prompt.
+        new, which = (0, []) if s.dirty else past.new_commits(job_id("review", "recent"))
+        if s.diff is None:
+            s.diff = uncommitted(s.root) if s.dirty else git_top(
+                s.root, DIFF_LIMIT, "log", *PLAIN_DIFF, "-p", "-10", "-D", *which, *NO_SECRETS)
         if s.dirty:
-            diff = uncommitted(s.root)
             what, signal, state, about = "uncommitted changes", 1.5, "before", {}
-            key = f"dirty {hashlib.sha1(diff.encode()).hexdigest()}"  # so each state of them is reviewed once
+            key = f"dirty {hashlib.sha1(s.diff.encode()).hexdigest()}"  # so each state of them is reviewed once
         else:
-            new, which = past.new_commits(job_id("review", "recent"))
             what = "last 10 commits" if new < 0 else f"{min(new, 10)} new commit{'s' * (new != 1)}"
             key, signal, state, about = "recent", 0.9, "after", None if new else {}
-            diff = git_top(s.root, DIFF_LIMIT, "log", *PLAIN_DIFF, "-p", "-10", "-D", *which, *NO_SECRETS)
-        if diff.strip() or about == {}:
-            add("review", key, {"what": what, "state": state}, len(diff) / 4, signal, about,
-                below="\n\n```diff\n" + diff + "\n```")
+        if s.diff.strip() or about == {}:
+            add("review", key, {"what": what, "state": state}, len(s.diff) / 4, signal, about,
+                below=f"\n\n```diff\n{s.diff}\n```")
     for kind, k in KINDS.items():
         if kind in BUILT_IN["job"]:
             continue
@@ -2087,7 +2097,8 @@ def is_elsewhere(path: Path) -> bool:
 def gitdir_of(root, path: Path) -> Path | None:
     """The folder in which git keeps what it knows of a working copy. The copy itself has a pointer to that, which could
     lead anywhere by now."""
-    for note in Path(root, git(root, "rev-parse", "--git-common-dir", check=True)).glob("worktrees/*/gitdir"):
+    where = ("rev-parse", "--git-common-dir")
+    for note in Path(root, fact(root, *where) or git(root, *where, check=True)).glob("worktrees/*/gitdir"):
         place = Path(note.parent, note.read_text(encoding="utf-8").strip()).parent
         if place.parent.resolve() / place.name == path.parent.resolve() / path.name:
             return note.parent.resolve()
@@ -2128,8 +2139,8 @@ class Worktree:
             git(root, "worktree", "add", "-q", *FORCE, "--detach", str(path), commit, check=True, patience=patience())
         self.path, self.start = path, commit
         self.gitdir = gitdir or git(path, "rev-parse", "--absolute-git-dir", check=True)
-        self.folder = path / git(root, "rev-parse", "--show-prefix")  # laststand can be given a subfolder
-        known = git(root, "config", "user.email") and git(root, "config", "user.name")
+        self.folder = path / fact(root, "rev-parse", "--show-prefix")  # laststand can be given a subfolder
+        known = fact(root, "config", "user.email") and fact(root, "config", "user.name")
         self.ident = [] if known else ["-c", "user.name=laststand", "-c", "user.email=laststand@localhost"]
         sparse = git(path, "config", "--type=bool", "core.sparseCheckout") == "true"
         self.add_all = ["add", "-A", *(["--sparse"] if sparse else [])]  # or it refuses what a job adds elsewhere
@@ -2884,7 +2895,7 @@ class Run:
         there are no others: without what starts them, any tests fail, also some that never can."""
         listed = git(self.root, "ls-tree", "-r", "--name-only", "-z", self.s.base, "./", check=True).split("\0")
         code = [path for path in listed if can_break(path) and not (is_test_path(path) or is_foreign(path))]
-        here = git(self.root, "rev-parse", "--show-prefix")
+        here = self.s.here
         return tuple(here + path for path in [path for path in code if not self.decides(path)] or code)
 
     def set_up_tests(self) -> None:
@@ -3581,7 +3592,7 @@ def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
         folder = next((f for f in folders_above(root) if os.path.lexists(f / "laststand.toml")), root)
         their_file = os.path.relpath(folder / "laststand.toml", root)
         theirs = nothing | read_file(folder / "laststand.toml", their_file, own=False)
-        above = git(folder, "rev-parse", "--show-prefix") if any(theirs.values()) else ""
+        above = fact(folder, "rev-parse", "--show-prefix") if any(theirs.values()) else ""
     for model, table in own["model"].items():
         MODELS[model] = read_model(f"{own_file()}: [model.{short(model)}]", model, table)
     changes = {}
@@ -3643,7 +3654,7 @@ def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
     found["exclude"] = []
     for table, at, source in ((said, root, "--exclude"), (own_modes.get(mode, {}), None, ""), (mine, None, ""),
                               (their, folder, f"exclude in {their_file}" if folder == root else "")):
-        start = git(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
+        start = fact(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
         found["exclude"] += [Pattern(text, start, source) for text in table.get("exclude", ())]
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
