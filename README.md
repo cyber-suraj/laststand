@@ -21,7 +21,7 @@ commit per job, and a report.
   that would probably miss your deadline.
 - **Your files stay as they are.** Jobs work on a copy of your last commit, and their edits become commits
   on a branch of their own. They have no shell, and nothing is merged or pushed.
-- **Your tests decide what lands.** Name the command that runs them, and work that breaks them is set aside.
+- **Your tests decide what lands.** laststand finds the command that runs them. Work that breaks them is set aside.
 
 **Status:** 0.1. It works on one repository at a time, and work that passes your tests can still be wrong, so
 read it before you merge. The [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md) says what comes
@@ -59,12 +59,13 @@ uv tool install laststand
 
 ```sh
 cd your-repository
-laststand scan                                                    # free: what could be done here
-laststand plan -b 2M -g "tests and bug fixes"                     # free: what 2M tokens would buy
-laststand run  -b 2M -g "tests and bug fixes" --test "npm test"   # shows the plan, asks, then spends
+laststand scan                                  # free: what could be done here
+laststand plan -b 2M -g "tests and bug fixes"   # free: what 2M tokens would buy
+laststand run  -b 2M -g "tests and bug fixes"   # shows the plan, asks, then spends
 ```
 
-`--test` takes the command that runs your tests, whatever it is. Without it, nothing checks what the jobs change.
+The plan names the command that will run your tests, such as `npm test` or `python -m pytest`. If it is not the right
+one, or if laststand has found none, add `--test "make check"`.
 
 This is a real run with a budget of five cents and two minutes, on a small demo project with a few bugs
 planted in it (shortened):
@@ -108,7 +109,7 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
 | Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
 | Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
-| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML" --test "make test"` |
+| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
 | Try everything without spending | `laststand run -b 2M --executor mock -y` |
 
 ## Options
@@ -121,14 +122,15 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
 | `-t`, `--task` | One more job that writes a report. Repeatable. |
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
-| `--test` | The command that runs your tests, such as `'npm test'`. laststand runs it in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
+| `--test` | The command that runs your tests, such as `'npm test'`. Default: laststand looks for it, and the plan says what it has found. It runs in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
+| `--no-test` | Go without tests. Nothing checks what the jobs change then. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
 | `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
-| `-y`, `--yes` | Do not ask before spending. |
+| `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. |
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
 stopped it, `2` it did not start, for example because your tests fail already, `130` you interrupted it.
@@ -146,7 +148,7 @@ stopped it, `2` it did not start, for example because your tests fail already, `
 5. **Run and plan again.** The best value for its cost goes first, and jobs that cannot get in each other's
    way run side by side. After each job it corrects its estimates with the real spend, and optimises again
    for what is left.
-6. **Test.** With `--test`, your tests run on the work of each editing job, together with all that has landed
+6. **Test.** Your tests run on the work of each editing job, together with all that has landed
    before. What passes lands on the branch, and the report says whether your tests look at the code that has
    changed at all. The rest is parked as a patch.
 7. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
@@ -168,12 +170,12 @@ Jobs run unattended, so what they can reach is limited:
 - **Nothing of the repository's own runs.** Its Claude Code hooks, plugins and MCP servers are not
   started, and neither are its git hooks and the diff tools that its git settings name.
 
-**`--test` is the exception.** Your command runs the code of the repository and what a model has just written, with
-your rights and your network, as if you had run the tests of a stranger's pull request. So laststand only ever runs the
-command that you name, and only after you have said yes. It works in a copy, and variables that look like secrets are
-kept from it. That helps against accidents. It is no sandbox: code that means harm can read your files and send them
-away. If you would not run such a pull request on your machine, let your command
-[start a container](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+**Your tests are the exception.** They run the code of the repository and what a model has just written, with your
+rights and your network, as if you had tried out a stranger's pull request. So laststand only ever runs the command that
+the plan names, and only after you have said yes. It works in a copy, and variables that look like secrets are kept from
+it. That helps against accidents. It is no sandbox: code that means harm can read your files and send them away. If you
+would not run such a pull request on your machine, use `--no-test`, or a command that
+[starts a container](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
 
 Your own work is out of reach of the jobs:
 
@@ -223,7 +225,8 @@ half as much as Opus, Haiku a fortieth.
 - Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
   ignores, such as installed packages. Only the review job is shown what you have not committed yet.
 - It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
-- It does not find your test command by itself. Without `--test`, nothing checks what the jobs change.
+- It knows how the tests of common tools are run, in the folder that you name or in one above it. In a repository with
+  several projects side by side, name the command yourself with `--test`.
 - What a job is worth is a rough score to rank jobs, not a measurement.
 - The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
   [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).

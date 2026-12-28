@@ -15,6 +15,7 @@ from laststand import Calibration, Result, build_tasks  # noqa: E402
 REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
 REAL_CLAUDE_CLI = laststand.claude_cli
 REAL_CLAUDE_COMMAND = laststand.claude_command
+FIND_TESTS = laststand.find_tests
 FAKE_CLAUDE = [sys.executable, str(Path(__file__).with_name("fake_claude.py"))]
 QUIET = dict(say=lambda *_: None)
 UNTESTED = "ok (committed, not tested)"  # the status of work that lands where no tests are named
@@ -49,6 +50,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "run_claude", boom)
     monkeypatch.setattr(laststand, "claude_command", boom)  # whatever else a test replaces: this one finds the CLI
     answer_auth(monkeypatch, PLAN_LOGIN)
+    monkeypatch.setattr(laststand, "find_tests", lambda s: ("", "", ""))  # or every run would have to name a command
     handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
     yield
     for sig, handler in handlers.items():  # a run only notes them

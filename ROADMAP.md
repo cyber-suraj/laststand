@@ -5,9 +5,8 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 ## 0.2: a run you can walk away from
 
-1. **Only tested work lands, without being asked.** `--test` can do it already, if you name the command. laststand will
-   find that by itself, and show it in the plan. At most 15 commits per run by default, because someone has to review
-   them, and a last job that reviews them first.
+1. **Only tested work lands, without being asked.** This works already. Still to come: at most 15 commits per run by
+   default, because someone has to review them, and a last job that reviews them first.
 2. **Memory.** Jobs that were done, or wait for your review, are not bought again. Kinds of jobs whose work
    you keep count for more.
 3. **Your own kinds of jobs.** A `laststand.toml` describes them: a prompt, and a command that lists the

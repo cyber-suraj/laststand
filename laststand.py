@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fnmatch
 import functools
 import hashlib
 import io
@@ -608,6 +609,152 @@ def scan(root) -> RepoScan:
         for f in s.files:
             f.churn = churn.get(f.path, 0)
     return s
+
+
+# ----------------------------------------------------------------- how to run the tests
+
+JVM = (".java", ".kt", ".scala")
+# A file, the endings of the test files that go with it, and the command that runs them.
+TEST_TOOLS = (("go.mod", (".go",), "go test ./..."), ("Cargo.toml", (".rs",), "cargo test"),
+              ("mvnw", JVM, "./mvnw test"), ("pom.xml", JVM, "mvn test"),
+              ("gradlew", JVM, "./gradlew test"), ("build.gradle*", JVM, "gradle test"),
+              ("build.sbt", (".scala",), "sbt test"), ("Package.swift", (".swift",), "swift test"),
+              ("*.sln", (".cs",), "dotnet test"), ("*.csproj", (".cs",), "dotnet test"),
+              ("phpunit.xml*", (".php",), "php vendor/bin/phpunit"),
+              (".rspec", (".rb",), "bundle exec rspec"), ("Rakefile", (".rb",), "bundle exec rake test"))
+JS_TOOLS = {"package-lock.json": "npm test", "npm-shrinkwrap.json": "npm test", "pnpm-lock.yaml": "pnpm test",
+            "yarn.lock": "yarn test", "bun.lock": "bun run test", "bun.lockb": "bun run test"}  # by the lock file
+JS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte"}
+PY_TEST_RE = re.compile(r"^(test_.*|tests?|.*_test)\.py$", re.I)  # a test folder also has Python that is no test
+RUST_TEST = r"#\[([a-z_]+::)*test"  # they are in the source files
+
+
+def folders_above(root: Path) -> list:
+    """This folder, and those above it that belong to the same repository. Git says how many there are: it can spell
+    their names in another way than the user, who may not even notice that on a Mac."""
+    return [root, *root.parents][:1 + git(root, "rev-parse", "--show-prefix").count("/")]
+
+
+def find_venv(root: Path) -> Path | None:
+    """The virtual environment that belongs to a folder. One that is part of the repository does not count: it could
+    bring programs of its own for whatever the tests start."""
+    places = (folder / name for folder in folders_above(root) for name in (".venv", "venv"))
+    return next((place for place in places if (place / "pyvenv.cfg").is_file()
+                 and not git(place.parent, "ls-files", "--", f":(icase){place.name}")), None)
+
+
+def committed(folder: Path, *how: str) -> list:
+    """The files that the last commit has in a folder."""
+    return git(folder, "ls-tree", *how, "--name-only", "-z", "HEAD", "./", check=True).split("\0")
+
+
+def mentions(folder: Path, pattern: str, *files: str) -> bool:
+    return _git(folder, "grep", "-qwE", "--no-recurse-submodules", pattern, "HEAD", "--", *files).returncode == 0
+
+
+def find_tests(s: RepoScan) -> tuple[str, str, str]:
+    """The command that runs the tests, how to introduce what it goes by, and that: text of the repository, which can
+    say anything. Without a command, that is what nobody knows how to run.
+
+    It goes by the last commit, first in the folder of the scan and then in those above. Nothing of the repository is
+    started for this, and none of its text gets into the command, but for the plain name of a folder."""
+    some, languages = "", set()
+    for folder in folders_above(Path(s.root)) if s.is_git else ():
+        files, above = committed(folder, "-r"), str(folder) != s.root
+        if not above:
+            languages = {Path(f).suffix.lower() for f in files}
+            languages.update(*(family for family in (JS, JVM) if languages & set(family)))
+        tests = [f for f in files if Path(f).suffix.lower() in BREAKABLE and is_test_path(f) and not is_foreign(f)
+                 and (not f.lower().endswith(".py") or PY_TEST_RE.match(f.split("/")[-1]))
+                 and (not above or Path(f).suffix.lower() in languages)]  # others say nothing about what is in here
+        tests.sort(key=lambda f: (f.count("/"), f))  # those closest to here are the most telling
+        some = some or next(iter(tests), "")
+        if found := test_commands(folder, files, tests, languages if above else None):
+            here = [f"cd {os.path.relpath(folder, s.root)}"] if above else []
+            return " && ".join([*here, *found]), "going by", "\n".join(found.values())
+        if not (some or above) and mentions(folder, RUST_TEST, "*.rs"):
+            some = "*.rs"
+    return "", "laststand does not know how to run those in" if some else "", some
+
+
+def test_commands(folder: Path, files: list, tests: list, languages: set | None) -> dict:
+    """The commands for the tests of one folder, each with what it goes by. `make test` alone if there is such a target:
+    it is what the people of this repository have agreed on. `languages`: only for these, or for all."""
+    names = {f for f in files if "/" not in f}
+
+    def text(name: str) -> str:
+        return git_top(folder, 1_000_000, "cat-file", "blob", f"HEAD:./{name}") if name in names else ""
+
+    def scripts(name: str, *which: str) -> str:
+        """What the last of these stands for in a package.json or a composer.json, and the others that run with it."""
+        try:
+            has = json.loads(text(name))["scripts"]
+            said = {key: " && ".join(map(str, has[key])) if isinstance(has[key], list) else has[key]
+                    for key in which if has.get(key)}
+        except (ValueError, LookupError, TypeError, AttributeError, RecursionError):
+            return ""
+        test = said.get(which[-1])
+        return "" if not isinstance(test, str) or "no test specified" in test else "\n".join(
+            f"{name}: {key}: {value}" for key, value in said.items())
+
+    found = {}
+    for name in ("GNUmakefile", "makefile", "Makefile") if find_tool("make") else ():
+        if rules := make_rules(text(name)):
+            return {"make test": f"{name}:\n{rules}"}
+    if (languages is None or languages & JS) and (said := scripts("package.json", "pretest", "posttest", "test")):
+        lock = next((lock for place in folders_above(folder) for has in [committed(place)]
+                     for lock in JS_TOOLS if lock in has), "")
+        found[JS_TOOLS.get(lock, "npm test")] = said
+    if (languages is None or ".php" in languages) and (said := scripts("composer.json", "test")):
+        found["composer test"] = said
+    endings = {Path(f).suffix.lower(): f for f in reversed(tests)}
+    if ".py" in endings and (command := python_tests(folder, files, [f for f in tests if f.lower().endswith(".py")])):
+        found[command] = endings[".py"]
+    if ".rs" not in endings and mentions(folder, RUST_TEST, "*.rs") and (languages is None or ".rs" in languages):
+        endings[".rs"] = ""
+    done: set = {".php"} if "composer test" in found else set()
+    for pattern, of, command in TEST_TOOLS:
+        name = next(iter(fnmatch.filter(sorted(names), pattern)), "")
+        if name and set(of) & set(endings) and not set(of) & done:
+            found[command.removeprefix("./") if WINDOWS else command] = name
+            done.update(of)
+    return found
+
+
+def make_rules(makefile: str) -> str:
+    """All that a Makefile says about its target `test`: if there are two recipes for it, the last one counts."""
+    text = re.sub(r"^define\b.*?^endef\b", "", makefile.replace("\\\n", " "), flags=re.S | re.M)
+    rules, ours = [], False
+    for line in text.splitlines():
+        if not line.startswith("\t"):
+            if re.match(r"\s*(#|$|(ifn?eq|ifn?def|else|endif)\b)", line):  # none of these ends a recipe
+                continue
+            targets, colon, rest = line.partition(":")
+            ours = bool(colon) and "test" in targets.split() and "=" not in targets + rest[:1]
+        rules += [line] * ours
+    return "\n".join(rules)
+
+
+def python_tests(folder: Path, files: list, tests: list) -> str:
+    """pytest runs everything that unittest does. So the latter is only for who does not have the former."""
+    venv = find_venv(folder)
+    python = ("uv run python" if "uv.lock" in files and not venv and find_tool("uv")
+              else "python" if venv or WINDOWS or find_tool("python") else "python3")
+    pytest = mentions(folder, "pytest", "*.py", "*.toml", "*.cfg", "*.ini", "*.txt")
+    if pytest or not mentions(folder, "TestCase", "*.py"):
+        return f"{python} -m pytest"
+    if "manage.py" in files:
+        return f"{python} manage.py test"
+    starts, packages = set(), {str(Path(f).parent) for f in files if f.endswith("__init__.py")}
+    for test in tests:
+        place = Path(test).parent
+        while str(place) in packages and place != place.parent:
+            place = place.parent
+        starts.add(place.as_posix() if Path(test).name.lower().startswith("test") else "")
+    [start, *more] = starts  # it looks into one folder, and from there only into packages
+    if more or not re.fullmatch(r"[\w.][\w./-]*", start):  # nothing that a shell or the command would take for more
+        return ""
+    return f"{python} -m unittest" + (f" discover -s {start}" if start != "." else "")
 
 
 # ----------------------------------------------------------------- candidate jobs
@@ -1468,12 +1615,9 @@ def test_env(root: Path, copy: Worktree) -> tuple[dict, list, list]:
     ours = "NODEFAULTCURRENTDIRECTORYINEXEPATH"  # and not theirs: `cmd` is to find `gradlew` as the user knows it
     env = {name: value for name, value in os.environ.items() if name not in left_out and name.upper() != ours}
     path = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]  # never a program from the current folder
-    for venv in (root / ".venv", root / "venv"):
-        # One that is part of the repository could bring programs of its own for whatever the command starts.
-        if (venv / "pyvenv.cfg").is_file() and not git(root, "ls-files", "--", f":(icase){venv.name}"):
-            path.insert(0, str(venv / ("Scripts" if WINDOWS else "bin")))
-            env["VIRTUAL_ENV"] = str(venv)
-            break
+    if venv := find_venv(root):
+        path.insert(0, str(venv / ("Scripts" if WINDOWS else "bin")))
+        env["VIRTUAL_ENV"] = str(venv)
     top, packages = Path(git(root, "rev-parse", "--show-toplevel", check=True)).resolve(), site_packages(tuple(path))
     places = [copy.folder / "src", copy.folder]
     for place in (*led_to(packages, top), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))):
@@ -1942,7 +2086,8 @@ class Run:
             return
         if said := quoted("\n".join([line for line in trial.said.splitlines() if line.strip()][-15:])):
             self.say(said)
-        self.say(f"{advice}Name another command with --test, or none: then nothing checks what the jobs change.")
+        self.say(f"{advice}Name another command with --test, or go without: with --no-test, nothing checks what the "
+                 "jobs change.")
         self.no_more(f"needs setup: {problem}", 2)
 
     def try_out(self, job: Job) -> Trial:
@@ -2236,9 +2381,12 @@ def main(argv=None) -> int:
                        help="one more job that writes a report (repeatable)")
         p.add_argument("-w", "--write-task", action="append", default=[],
                        help="one more job that may edit the repository (repeatable)")
-        p.add_argument("--test", type=one_command, default="", metavar="COMMAND",
-                       help="the command that runs your tests, such as 'npm test'. It runs in a copy of the "
-                            "repository, on the work of each job, and only what passes lands")
+        tests = p.add_mutually_exclusive_group()
+        tests.add_argument("--test", type=one_command, default="", metavar="COMMAND",
+                           help="the command that runs your tests, such as 'npm test' (default: laststand looks for "
+                                "it). It runs in a copy of the repository, on the work of each job, and only what "
+                                "passes lands")
+        tests.add_argument("--no-test", action="store_true", help="do without: nothing checks what the jobs change")
         p.add_argument("--smart", action="store_true",
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
         p.add_argument("--smart-model", choices=list(MODELS), default="haiku",
@@ -2277,7 +2425,12 @@ def main(argv=None) -> int:
 
 def command(args, root: Path) -> int:
     s = scan(root)
-    s.test = getattr(args, "test", "").strip()
+    s.test, told, theirs = getattr(args, "test", "").strip(), "", ""
+    if not (s.test or getattr(args, "no_test", False)):
+        s.test, told, theirs = find_tests(s)
+    if len(theirs) > 2000:
+        theirs = f"{theirs[:2000]}\n... and {len(theirs) - 2000:,} more characters"
+    by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
     if args.cmd == "scan":
@@ -2286,6 +2439,7 @@ def command(args, root: Path) -> int:
         print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
               f"{', git' if s.is_git else ', not git'}"
               f"{f', {len(s.dirty)} files with uncommitted changes' if s.dirty else ''}")
+        print(f"tests: {one_line(s.test) or 'none'}{by}")
         for t in tasks:
             print(f"  {t.id:<16} {'edit' if t.write else 'read'}  "
                   f"~{human(estimate_tokens(t, calib)):>7} tok  {t.title}")
@@ -2311,6 +2465,14 @@ def command(args, root: Path) -> int:
         return 2
     if args.cmd == "run" and not args.yes and not sys.stdin.isatty():  # before --smart spends anything
         print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
+        return 2
+    if args.cmd == "run" and args.yes and told and not mock:  # nobody reads the question that says all this
+        problem, way = told, "Name the command with --test"
+        if s.test:  # it will run what the jobs have written. Only somebody who knows that can agree to it
+            problem = f"with --yes, nobody has agreed to run `{s.test}`, which laststand has found by"
+            way = f'Add --test "{s.test}"'
+        print(f"error: {problem}\n{quoted(theirs)}\n{way}, or go without: then add --no-test, and nothing checks what "
+              "the jobs change", file=sys.stderr)
         return 2
     calib = Calibration()
     per_kind, dropped = 5, 0
@@ -2360,10 +2522,12 @@ def command(args, root: Path) -> int:
     workers = args.jobs or WORKERS[args.mode]
     show_plan(picks, standby, tasks, budget, capacity, workers)
     edits = any(t.write for t, _ in picks + standby)
-    if edits:
+    if edits and s.test:
         print(f"tests: {one_line(s.test)} (first on your last commit, then on the work of each job. Only what passes "
-              f"lands)" if s.test else "tests: none. Nothing checks what the jobs change, unless you name a command "
-                                       "with --test")
+              f"lands){by}")
+    elif edits:
+        print(f"tests: none{by}" + ("\n" if by else ". ")
+              + "Nothing checks what the jobs change, unless you name a command with --test")
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. "
@@ -2372,8 +2536,11 @@ def command(args, root: Path) -> int:
         return 0 if picks else 1
 
     if not args.yes:
-        tests = f", and run `{one_line(s.test)}` on what the jobs write" if edits and s.test and not mock else ""
-        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{tests}? [y/N] "
+        about = ""
+        if edits and not mock:
+            about = (f", and run `{one_line(s.test)}` on what the jobs write" if s.test
+                     else ", without running any tests" if told else "")
+        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{about}? [y/N] "
         try:
             answer = input(question)
         except EOFError:  # Ctrl-D

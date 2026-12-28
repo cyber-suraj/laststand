@@ -149,8 +149,29 @@ the one before, which is why conserve mode does that.
 
 ### Tested
 
-`--test` names the command that runs your tests, such as `npm test`, `pytest -q` or `make check`. laststand gives it to
-`sh`, or to `cmd` on Windows, in a copy of the repository that is only for this. It has to fit on one line.
+laststand runs your tests in a copy of the repository that is only for this. It looks for the command in the folder that
+you name and then in those above it, up to the top of the repository. Those above only count for the languages of your
+folder. The first one that fits is taken:
+
+| Your last commit has | The command |
+|---|---|
+| a `Makefile` with a target called `test` | `make test`, and nothing else |
+| a `package.json` with a script called `test` | `npm test`, or the same with `pnpm`, `yarn` or `bun`, if there is a lock file of theirs |
+| a `composer.json` with a script called `test` | `composer test` |
+| tests in Python, such as `test_a.py` or `a_test.py` | `python -m pytest`. If nothing mentions pytest: `python -m unittest`, or `python manage.py test` for Django |
+| tests in Go, Rust, Java, Kotlin, Scala, Swift, C#, PHP or Ruby, and the file that their usual tool needs | `go test ./...`, `cargo test`, `mvn test`, `gradle test`, `sbt test`, `swift test`, `dotnet test`, `php vendor/bin/phpunit`, `bundle exec rspec` or `bundle exec rake test`. A wrapper such as `./gradlew` comes first |
+
+If several fit, as in a project with two languages, they run one after the other: `npm test && go test ./...`. Python
+gets `uv run` in front if there is a `uv.lock` and no virtual environment.
+
+This goes by the files alone. Nothing is started to find out, and none of the repository's text gets into the command,
+except the name of a folder. `scan` and `plan` name it. Below that they show what `npm test` or `make test` stands for,
+with a `|` in front of each line: that is what the repository says, and not laststand. If there are tests, but nothing
+here fits, they say that. With `--yes` nobody sees any of this before the run. So it does not start then, but ends with
+exit code 2, until you add `--test` or `--no-test`.
+
+`--test` names the command yourself, such as `make check` or `npm run lint && npm test`. It has to fit on one line.
+laststand gives it to `sh`, or to `cmd` on Windows.
 
 **First the tests have to prove themselves**, before any job starts. (With `--smart`, a model has been asked by then.)
 They must pass on your last commit, within the time that `--task-timeout` sets. Then laststand breaks the source files

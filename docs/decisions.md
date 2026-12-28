@@ -95,3 +95,14 @@ one word decides how closely somebody looks at a change before they merge it.
 They run on one job after the other, on top of all that has landed before. Testing several at once would be faster, but
 the result would be about a state that never lands. And there is no sandbox: one for Linux, macOS and Windows would be a
 project of its own, and a container that your command starts does it better.
+
+## 10. laststand finds the test command, but does not start it unasked (2026-12-28)
+
+A check that has to be asked for is one that most runs go without. So laststand looks for the command by itself. It
+goes by a short list of files that common tools need, and never starts anything of the repository to find out. A model
+could read the README and find more. But then a text in the repository would decide what is run on your machine.
+
+What it finds is part of the plan, and of the question before a run. `--yes` skips that question. It was made for one
+that is about money, and nobody who has it in a script has agreed to run code that a model has written. So with `--yes`
+a run in a repository with tests ends with exit code 2, until `--test` or `--no-test` says what to do. That stops
+scripts which worked with 0.1. We prefer that to starting the tests, and also to going on without them in silence.

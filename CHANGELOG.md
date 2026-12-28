@@ -10,8 +10,10 @@ settled.
 
 ### Added
 
-- **Your tests decide what lands.** `--test` names the command that runs them. Before the first job, they have to pass
-  on your last commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
+- **Your tests decide what lands.** laststand finds the command that runs them, for make, npm, pnpm, Yarn, Bun, pytest,
+  unittest, Django, Go, Cargo, Maven, Gradle, sbt, Swift, .NET, Composer, PHPUnit, RSpec and Rake. The plan names it.
+  `--test` names another one, and `--no-test` goes without. Before the first job, the tests have to pass on your last
+  commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
   job, together with all that has landed before. Work that fails is parked: you get it as a patch, with what the tests
   have printed. Work that passes is called verified only if the tests also notice it when the code that has changed is
   broken. Beware: they run what a model has just written, with your rights. That is
@@ -24,6 +26,8 @@ settled.
 
 ### Changed
 
+- **`laststand run --yes` now also needs `--test` or `--no-test` in a repository with tests**, and ends with exit code 2
+  without them. Your tests would run what a model has written, and nobody has agreed to that yet.
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.
 - Every line about a job begins with its number.
