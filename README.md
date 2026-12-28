@@ -130,6 +130,9 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
 - Outputs, the run log and the report live in `.laststand/`, which is added to
   `.git/info/exclude`.
 
+- The plan and the prompt name who pays. With `ANTHROPIC_API_KEY` set, jobs bill that
+  API account and an expiring plan stays untouched, so check that line.
+
 Extra flags for the `claude` CLI can be passed through the
 `LASTSTAND_CLAUDE_ARGS` environment variable.
 

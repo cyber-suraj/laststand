@@ -8,6 +8,12 @@ settled.
 
 ## [Unreleased]
 
+### Added
+
+- The plan and the prompt say who pays: your Claude plan, an API account or a cloud account. An API key
+  in the environment takes precedence over a plan, so the expiring plan would have stayed untouched.
+- `laststand run` checks that Claude Code is recent enough and logged in before it asks to spend.
+
 ### Changed
 
 - Every job runs in an isolated session: no hooks, plugins, skills or MCP servers, neither yours nor the

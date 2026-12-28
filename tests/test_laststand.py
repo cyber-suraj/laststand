@@ -25,6 +25,22 @@ SAMPLE = {"type": "result", "subtype": "success", "is_error": False, "result": "
 SAMPLE_TOKENS = 2 + 4 + 37509 + 11491 // 10
 
 
+# What `claude auth status` answers, with invented identity fields.
+IDENTITY = {"email": "someone@example.org", "orgId": "org-1234", "orgName": "Someone's Organization"}
+PLAN_LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
+              **IDENTITY}
+KEY_LOGIN = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty",
+             "apiKeySource": "ANTHROPIC_API_KEY", **IDENTITY}
+
+
+def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
+    """A `claude` that only answers the two free questions; a job must never reach it."""
+    def cli(args, prompt="", cwd=None, timeout=30):
+        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth)}
+        return subprocess.CompletedProcess(args, 0, out[tuple(args)], "")
+    monkeypatch.setattr(laststand, "claude_cli", cli)
+
+
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
@@ -35,7 +51,7 @@ def _isolate(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("real claude must never be called from tests")
     monkeypatch.setattr(laststand, "run_claude", boom)
-    monkeypatch.setattr(laststand, "claude_cli", boom)
+    answer_auth(monkeypatch, PLAN_LOGIN)
 
 
 @pytest.fixture
@@ -1111,3 +1127,51 @@ def test_exit_code_says_whether_anything_was_delivered(repo, calib, monkeypatch)
         raise KeyboardInterrupt
     monkeypatch.setattr(laststand, "run_claude", interrupt)
     assert execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["exit"] == 130
+
+
+# ------------------------------------------------------------ who pays
+
+@pytest.mark.parametrize("auth,expected", [
+    (PLAN_LOGIN, "paid by: your Claude max plan"),
+    (KEY_LOGIN, "paid by: an API account, billed per token (key from ANTHROPIC_API_KEY)"),
+    ({"loggedIn": True, "authMethod": "third_party", "apiProvider": "bedrock"}, "paid by: your bedrock account"),
+    ({"loggedIn": True, "authMethod": "oauth_token", "apiProvider": "firstParty"}, "paid by: the account behind"),
+    ("not json", "paid by: unknown"),
+])
+def test_plan_says_who_pays_and_never_who_you_are(repo, monkeypatch, capsys, auth, expected):
+    answer_auth(monkeypatch, auth)
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
+    out = capsys.readouterr()
+    assert expected in out.out
+    assert not any(v in out.out + out.err for v in IDENTITY.values())
+
+
+def test_the_prompt_names_the_payer(repo, monkeypatch):
+    asked = []
+    answer_auth(monkeypatch, KEY_LOGIN)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or "n")
+    assert laststand.main(["run", str(repo), "-b", "2M"]) == 1
+    assert "an API account" in asked[0] and "[y/N]" in asked[0]
+
+
+@pytest.mark.parametrize("auth,version,message", [
+    ({"loggedIn": False}, "2.1.358 (Claude Code)", "not logged in"),
+    (PLAN_LOGIN, "2.1.247 (Claude Code)", "2.1.248 or later"),
+])
+def test_run_refuses_before_spending_when_no_job_could_start(repo, monkeypatch, capsys, auth, version, message):
+    answer_auth(monkeypatch, auth, version)
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 2
+    assert message in capsys.readouterr().err and not (repo / ".laststand").exists()
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0  # planning still works, and says so
+    assert message in capsys.readouterr().out
+
+
+def test_planning_and_mock_runs_work_without_the_cli(repo, monkeypatch, capsys):
+    monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
+    monkeypatch.setattr(laststand.shutil, "which", lambda *_: None)
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
+    assert "claude CLI not found" in capsys.readouterr().out
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 2
+    assert "claude CLI not found" in capsys.readouterr().err
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "--executor", "mock"]) == 0

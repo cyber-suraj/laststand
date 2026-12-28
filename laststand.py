@@ -27,6 +27,7 @@ from pathlib import Path
 VERSION = "0.1.0"
 STATE_DIR = ".laststand"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
+MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
 
 # Priors only. usd_per_mtok is the blended $ per 1M *billable* tokens of an agent
 # session, taken as ~2.5x the list input price (sessions are mostly 1h cache
@@ -655,6 +656,34 @@ def claude_cli(args: list, prompt: str = "", cwd=None, timeout: float = 30) -> s
                           errors="replace", timeout=timeout)
 
 
+def preflight() -> tuple[str, str]:
+    """(who pays for the jobs, why no job could start). Asks the CLI two free questions.
+    The answer also names the user and their organization: never print it whole."""
+    try:
+        version = claude_cli(["--version"]).stdout
+        auth = json.loads(claude_cli(["auth", "status"]).stdout)
+        method = auth.get("authMethod")
+    except FileNotFoundError as e:
+        return "", str(e)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return "unknown (`claude auth status` gave no usable answer)", ""
+    found = tuple(int(n) for n in re.findall(r"\d+", version)[:3])
+    if found < MIN_CLAUDE:
+        return "", (f"Claude Code {'.'.join(map(str, MIN_CLAUDE))} or later is needed, "
+                    f"this is {'.'.join(map(str, found)) or 'unknown'}: run `claude update`")
+    if not auth.get("loggedIn"):
+        return "", "claude is not logged in: run `claude` once to log in"
+    if method == "claude.ai":
+        return f"your Claude {auth.get('subscriptionType') or ''} plan".replace("  ", " "), ""
+    if method == "api_key":
+        source = auth.get("apiKeySource") or "an API key"
+        return (f"an API account, billed per token (key from {source}). Your Claude plan is not used; "
+                f"to use it, unset the key"), ""
+    if method == "third_party":
+        return f"your {auth.get('apiProvider')} account, billed per token. Your Claude plan is not used", ""
+    return "the account behind the token in your environment", ""
+
+
 def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
                tools: str | None = None) -> Result:
     if tools is None:
@@ -1033,6 +1062,11 @@ def main(argv=None) -> int:
     if bad or not models:
         print(f"error: unknown model tier(s) {bad}; choose from {list(MODELS)}", file=sys.stderr)
         return 2
+    mock = getattr(args, "executor", "claude") == "mock"
+    payer, problem = ("nobody, this is a mock run", "") if mock else preflight()
+    if problem and args.cmd == "run":
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
     calib = Calibration()
     may_write = s.is_git and not s.dirty
     per_kind, dropped = 5, 0
@@ -1054,7 +1088,7 @@ def main(argv=None) -> int:
         return 1
     if args.smart:
         runner = run_claude
-        if getattr(args, "executor", "claude") == "mock":
+        if mock:
             def runner(*_a, **_k):
                 return Result(False, error="mock executor has no oracle")
         print("note: " + smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
@@ -1067,7 +1101,8 @@ def main(argv=None) -> int:
     capacity = budget.left - budget.total * RESERVE[args.mode]
     picks = knapsack(shortlist(tasks, args.mode), capacity)
     print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
-          f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}\n")
+          f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}")
+    print(f"paid by: {payer or 'nobody yet: ' + problem}\n")
     show_plan(picks, tasks, budget, capacity)
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
@@ -1080,7 +1115,8 @@ def main(argv=None) -> int:
         if not sys.stdin.isatty():
             print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
             return 2
-        if input(f"\nSpend up to {budget.fmt(capacity)} now? [y/N] ").strip().lower() != "y":
+        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}? [y/N] "
+        if input(question).strip().lower() not in ("y", "yes"):
             return 1
     print()
     try:
