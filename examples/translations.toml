@@ -1,0 +1,11 @@
+# One job for each file with translations.
+
+[job.translations]
+files = ["locale/**/*.po", "locales/**/*.po"]
+prompt = """
+Fill in the empty `msgstr` entries in `{path}`. Use the words that the other entries in this file use. Keep every
+placeholder and every bit of markup. Leave out what you are not sure of, and leave all entries that are filled in.
+"""
+write = true
+value = 40
+words = ["translate", "translation", "locale", "i18n"]

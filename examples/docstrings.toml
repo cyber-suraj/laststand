@@ -1,0 +1,11 @@
+# One job for each Python file, those that change most often first. If your code is not in `src`, name its folder.
+
+[job.docstrings]
+files = ["src/**/*.py"]
+min-lines = 20
+prompt = """
+Read `{path}` and add the docstrings that are missing in its public functions and classes. Say what a caller has to
+know, not what the code shows anyway. Follow the style of the docstrings that are there. Change no code.
+"""
+write = true
+value = 30

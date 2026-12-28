@@ -924,42 +924,60 @@ def test_init_does_not_write_through_a_link(shop, tmp_path, capsys):
     assert said(capsys, "init", shop)[0] == 2 and not (tmp_path / "elsewhere").exists()
 
 
+def test_init_does_not_take_the_place_of_a_file_further_up(shop, capsys):
+    """An empty one in here would switch off all that the other one says."""
+    theirs(shop, '[settings]\nexclude = ["*.py"]')
+    code, out = said(capsys, "init", shop / "api")
+    assert code == 2 and not (shop / "api" / "laststand.toml").exists()
+    assert out == f"error: {shop / 'laststand.toml'} is there already. Another one in here would take its place\n"
+
+
 # ----------------------------------------------------------------- the examples
 
-EXAMPLES = sorted((Path(laststand.__file__).resolve().parent / "examples").glob("*.toml"))
-# What a program of this name would print, and the jobs that come of it
-PRINTS = {
-    "ruff": ("api/orders.py:1:5: E741 Ambiguous name\nstock.py:3:9: F841 Unused\napi/orders.py:9:1: E302 Two lines\n",
-             {"Fix lint findings in api/orders.py": "api/orders.py:1:5: E741 Ambiguous name; api/orders.py:9:1: E302",
-              "Fix lint findings in stock.py": "does: stock.py:3:9: F841 Unused;\n"}),
-    "npx": ("web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
-            {"Fix web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.": "TS2322"}),
-    "gh": ("7\tWrong total\tSteps:\\n1. Buy {2} apples\n9\tCrash\t\n",
-           {"Look into #7: Wrong total": "Text: Steps:\\n1. Buy {2} apples\n", "Look into #9: Crash": "Text: "}),
+FOLDER = Path(laststand.__file__).resolve().parent / "examples"
+# For each file in there: what its command would print in the shop, and which jobs come of that: their titles, the file
+# that each is about, and something that its prompt has to say. If it has no command, the first one is None.
+EXAMPLES = {
+    "bug-reports": ("7\tWrong total\tSteps:\\n1. Buy {2} apples\n9\tCrash\t\n",
+                    [("Look into #7: Wrong total", "", "Text: Steps:\\n1. Buy {2} apples\n"),
+                     ("Look into #9: Crash", "", "Text: ")]),
+    "docstrings": (None, [("docstrings: src/till.py", "src/till.py", "Change no code.")]),
+    "first-steps": (None, [("Write a guide for new contributors", "", "three small improvements")]),
+    "lint-fix": ("api/orders.py:1:5: E741 Ambiguous\nstock.py:3:9: F841 Unused\napi/orders.py:9:1: E302 Two lines\n",
+                 [("Fix lint findings in api/orders.py", "api/orders.py",
+                   "does: api/orders.py:1:5: E741 Ambiguous; api/orders.py:9:1: E302 Two lines;\n"),
+                  ("Fix lint findings in stock.py", "stock.py", "does: stock.py:3:9: F841 Unused;\n")]),
+    "translations": (None, [("translations: locale/de.po", "locale/de.po", "`msgstr` entries in `locale/de.po`"),
+                            ("translations: locale/fr.po", "locale/fr.po", "`msgstr` entries in `locale/fr.po`")]),
+    "type-errors": ("web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+                    [("Fix web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+                      "web/cart.js", "says: web/cart.js(12,5): error TS2322")]),
 }
 
 
-@pytest.mark.parametrize("file", EXAMPLES, ids=lambda file: file.stem)
-def test_the_examples_work(shop, asked, tmp_path, monkeypatch, file):
-    text = file.read_text(encoding="utf-8")
+def test_every_example_is_tested():
+    assert EXAMPLES.keys() == {file.stem for file in FOLDER.iterdir()}
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_the_examples_work(shop, asked, tmp_path, monkeypatch, name):
+    (prints, jobs), text = EXAMPLES[name], (FOLDER / f"{name}.toml").read_text(encoding="utf-8")
     [(kind, table)] = laststand.tomllib.loads(text)["job"].items()
-    assert kind == file.stem and text.startswith("# ")
+    assert kind == name and text.startswith("# ")
     theirs(shop, text)
-    assert asked(True)[0].files == f"laststand.toml ([job.{kind}])"  # it can stand in either file
+    assert asked(True)[0].files == f"laststand.toml ([job.{name}])"  # it can stand in either file
     (shop / "laststand.toml").unlink()
-    if "each" not in table:
-        about = {"docstrings": ["api/orders.py"], "translations": ["locale/fr.po", "locale/de.po"]}
-        ours(text)
-        assert [t.file for t in offered(shop, kind)] == about.get(kind, [""])
-        return
-    if laststand.WINDOWS:
-        pytest.skip("the programs in here are shell scripts")
-    program = table["each"].split()[0]
-    write(tmp_path, f"bin/{program}", f"#!/bin/sh\ncat <<'EOF'\n{PRINTS[program][0]}EOF\n")
-    (tmp_path / "bin" / program).chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    write(shop, "src/till.py", BODY)
+    write(shop, "src/__init__.py", "\n")
+    commit(shop)
+    if prints and laststand.WINDOWS:
+        pytest.skip("the program that stands in for the real one is a shell script")
+    if prints:
+        program = tmp_path / "bin" / table["each"].split()[0]
+        write(tmp_path, f"bin/{program.name}", f"#!/bin/sh\ncat <<'EOF'\n{prints}EOF\n")
+        program.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
     ours(text)
-    jobs = {t.title: t for t in offered(shop, kind)}
-    assert jobs.keys() == PRINTS[program][1].keys()
-    for title, said_ in PRINTS[program][1].items():
-        assert said_ in jobs[title].prompt and bool(jobs[title].file) == (program != "gh")
+    found = sorted(offered(shop, name), key=lambda t: t.title)
+    assert [(t.title, t.file) for t in found] == [(title, file) for title, file, _ in jobs]
+    assert all(says in t.prompt for t, (*_, says) in zip(found, jobs, strict=True))

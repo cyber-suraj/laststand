@@ -3711,12 +3711,13 @@ EXAMPLE = """\
 
 
 def init(root: Path) -> None:
+    for folder in folders_above(root):
+        if os.path.lexists(there := folder / "laststand.toml"):
+            raise RuntimeError(f"{there} is there already"
+                               + (". Another one in here would take its place" if folder != root else ""))
     path = root / "laststand.toml"
-    try:
-        with path.open("x", encoding="utf-8") as fh:  # never over one that is there, nor through a link
-            fh.write(EXAMPLE)
-    except FileExistsError:
-        raise RuntimeError(f"{path} is there already") from None
+    with path.open("x", encoding="utf-8") as fh:
+        fh.write(EXAMPLE)
     print(f"{path} is an example. Nothing in it counts before you remove the # in front of it")
 
 

@@ -1,0 +1,15 @@
+# One job for each error of the TypeScript compiler. It names the file as src/a.ts(12,5), and laststand understands that.
+# Needs the installed dependencies, which laststand copies along.
+
+[job.type-errors]
+each = "npx --no-install tsc --noEmit --pretty false"
+title = "Fix {1}"
+prompt = """
+The TypeScript compiler says: {1}
+
+Fix the cause. Do not use `any`, a cast or a comment to silence it.
+"""
+write = true
+value = 55
+most = 20
+words = ["type", "typescript"]
