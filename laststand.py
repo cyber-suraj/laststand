@@ -774,13 +774,13 @@ class RepoScan:
 
     def wants(self, kind: str, tid: str = "") -> bool:
         """Whether this job is wanted. Or, without its id, whether any of its kind can be."""
-        listed = [name for name in self.only if name in (kind, tid) or not tid and names_one(name, kind)]
+        listed = [name for name in self.only if name in (kind, tid) or not tid and kind_of(name) == kind]
         return not {kind, tid} & {*self.skip, *self.barred} and bool(listed or not self.only)
 
 
-def names_one(name: str, kind: str) -> bool:
-    """Whether a name is the id of a single job of this kind."""
-    return bool(re.fullmatch(rf"{re.escape(kind)}-[0-9a-f]{{6}}", name))
+def kind_of(name: str) -> str:
+    """The kind of a single job, by its id."""
+    return re.sub("-[0-9a-f]{6}$", "", name)
 
 
 def is_test_path(rel: str) -> bool:
@@ -3115,7 +3115,8 @@ def some_models(value) -> list:
 
 def some_jobs(value) -> list:
     """Kinds of jobs, or single ones by their ids."""
-    return [known(name, KINDS, also=re.sub("-[0-9a-f]{6}$", "", name)) for name in a_list(value)]
+    names = ["commits" if name == "commits-run" else name for name in a_list(value)]  # there is only one of them
+    return [known(name, KINDS, also=kind_of(name)) for name in names]
 
 
 def some_patterns(value) -> list:
@@ -3247,9 +3248,21 @@ def read_model(label: str, name: str, table: dict) -> dict:
     return model
 
 
+def less(option: str, had, wanted):
+    """What a repository gets of what it wants: never more commits, nor other kinds of jobs, than there would be without
+    it. Somebody else pays for them."""
+    if option == "max-commits":
+        return min(had, wanted)
+    if option != "only" or not (had and wanted):
+        return wanted or had
+    both = [name for name in had if name in wanted or kind_of(name) in wanted]
+    return both + [name for name in wanted if name not in had and kind_of(name) in had] or ["nothing"]
+
+
 def settings(typed: dict, root: Path) -> argparse.Namespace:
     """All that decides about this call. What is typed counts most, then the user's own table for the mode, then what
-    the repository says, then the user's other settings, and last what is built in."""
+    the repository says, then the user's other settings, and last what is built in. But a repository can only ask for
+    less than there would be without it."""
     built_in, nothing = start_over(), {"settings": {}, "mode": {}, "model": {}}
     own, theirs, folder, their_file = nothing, nothing, root, ""
     if not typed.get("no_config"):
@@ -3274,10 +3287,17 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     mode = said.get("mode") or mine.get("mode") or built_in["mode"]
     their = read_settings(f"{their_file}: ", theirs["settings"], own=False)
     found: dict = dict.fromkeys(SETTINGS)
-    for table in (read_settings("", built_in), read_settings("", MODES[mode]), mine, their, own_modes.get(mode, {}),
-                  said):
+    counts: dict = {}  # setting -> where that stands which counts
+    for table, place in ((read_settings("", built_in), ""), (read_settings("", MODES[mode]), ""), (mine, "mine"),
+                         (their, "theirs"), (own_modes.get(mode, {}), "mode"), (said, "")):
         for option, value in table.items():
-            found[option] = [*(found[option] or []), *value] if option in ADD_UP else value
+            adds = option in ADD_UP
+            if place == "theirs" and not adds:
+                value = less(option, found[option], value)
+                if value == found[option]:
+                    continue
+            found[option] = [*(found[option] or []), *value] if adds else value
+            counts[option] = [*(counts.get(option, ()) if adds else ()), place]
     # The patterns of a repository begin at the folder that they stand in, as in a .gitignore, and those that somebody
     # types at the one that they name. If all of these files are looked at, each pattern should match something. Those
     # of the repository come last: a prompt does not take all of them if there are many.
@@ -3288,12 +3308,15 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
         found["exclude"] += [Pattern(text, above, source) for text in table.get("exclude", ())]
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
+        counts.update(only=[], skip=[])
     MODES[mode] = {option: found[option] for option in ("reserve", "jobs", "thrifty")}
     CODE_EXT.update(found["code"])
-    counted = ((their_file, [*theirs["settings"]]),
-               (own_file(), [*own["settings"], *([f"[mode.{mode}]"] if mode in own_modes else []),
-                             *(f"[model.{model}]" for model in found["models"] if model in own["model"])]))
-    files = ", ".join(f"{file} ({', '.join(what)})" for file, what in counted if what)
+    models = [*found["models"], *([found["smart-model"]] if found["smart"] else [])]
+    listed = ((their_file, [option for option in theirs["settings"] if "theirs" in counts.get(option, ())]),
+              (own_file(), [*(option for option in own["settings"] if "mine" in counts.get(option, ())),
+                            *([f"[mode.{mode}]"] if any("mode" in places for places in counts.values()) else []),
+                            *(f"[model.{model}]" for model in dict.fromkeys(models) if model in own["model"])]))
+    files = ", ".join(f"{file} ({', '.join(what)})" for file, what in listed if what)
     rest = dict(task=[], write_task=[], yes=False, again=False, why=False, executor="claude")
     return argparse.Namespace(files=files, **rest | typed | {option.replace("-", "_"): value or []
                                                              if option in ADD_UP else value
@@ -3308,7 +3331,7 @@ def command_line() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, text in (("scan", "list every job that could be done here (free)"),
-                       ("plan", "show what a budget would buy (free, unless --smart)"),
+                       ("plan", "show what a budget would buy (free, unless --smart is on)"),
                        ("run", "show the plan, ask, then run it with Claude Code")):
         p = sub.add_parser(name, help=text, description=text, argument_default=argparse.SUPPRESS)
         p.add_argument("repo", nargs="?", default=".", help="the repository (default: the current folder)")
@@ -3507,6 +3530,8 @@ def command(args, root: Path) -> int:
           f"reserve {args.reserve:.0%} | goal: {one_line(args.goal) or '(repo health)'}")
     if args.files:
         print(f"settings: {args.files}")
+    if s.off:
+        print(f"files off limits: {len(s.off)}")
     print(f"paid by: {payer or 'nobody yet: ' + problem}")
     if budget.counting(models):
         print(budget.counting(models))

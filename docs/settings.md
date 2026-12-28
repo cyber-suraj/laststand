@@ -50,10 +50,10 @@ They go by the names of the options, without the dashes in front.
 | `task-timeout` | a duration, for a single job | no | `"15m"` |
 | `goal` | a text | no | `""` |
 | `test` | the command that runs the tests, or `false` for none | no | laststand looks for it |
-| `smart` | `true`: a model scores the jobs against your goal | no | `false` |
+| `smart` | `true`: a model scores the jobs against your goal. It costs a little, with `plan` as well | no | `false` |
 | `smart-model` | the model for that | no | `"haiku"` |
-| `max-commits` | how many commits a run may make | yes | `15` |
-| `only` | a list of [kinds of jobs](#which-jobs) | yes | all kinds |
+| `max-commits` | how many commits a run may make | fewer | `15` |
+| `only` | a list of [kinds of jobs](#which-jobs) | fewer | all kinds |
 | `skip` | a list of kinds of jobs | yes | none |
 | `exclude` | a list of [patterns](#off-limits) | yes | none |
 | `code` | a list of file types that count as source, besides those that do anyway | yes | none |
@@ -61,13 +61,17 @@ They go by the names of the options, without the dashes in front.
 laststand never breaks files of a type that `code` has added, so work on them is
 [only ever *unverified*](how-it-works.md#tested). Perl and the scripts of other shells are the exception.
 
-A repository has no say in what you spend. If its file sets something else than the last five, laststand stops and
+What you spend is not for a repository to say. If its file sets something else than the last five, laststand stops and
 tells you. `--yes`, `--again`, `--why`, `--executor`, `--task` and `--write-task` can only be typed.
 
 ## Which one counts
 
 What you type counts most. Then comes your table for the mode that runs, such as `[mode.burn]`, then the file of the
 repository, then your own `[settings]`, and last what is built in.
+
+But a repository can only ask for less. If it wants 40 commits, there are still no more than there would be without it.
+Its `only` picks from the kinds in yours, and an empty list changes nothing. If you want another kind of job there, name
+it with `--only`.
 
 `exclude`, `skip` and `code` add up instead. What one file puts off limits, nothing else can allow again. There is one
 exception: with `--only` or `--skip` you have named the jobs yourself, so the lists in both files do not count.
@@ -95,6 +99,8 @@ This is what they do:
 - A pattern that matches nothing is pointed out, because it may be mistyped. The ones in your own file are not, since
   they are for all repositories.
 
+A submodule counts as the folder that it is. Jobs do not see what is in it, so there is no need to name single files.
+
 Jobs can still *read* these files. To keep something from being read, do not commit it. See
 [what a job can read](../SECURITY.md#what-it-does-about-it).
 
@@ -121,8 +127,8 @@ A mode is a set of settings with a name. Three are built in:
 | `night` | the same, while you sleep | `0.1` | `2` | `deadline = "7h"` |
 | `conserve` | a budget that runs low | `0.2` | `1` | `thrifty = true` |
 
-In your own file, `[mode.burn]` changes one of them, and any other name makes a new one. It begins as a copy of `burn`,
-and it can have all settings except `mode`.
+In your own file, `[mode.burn]` changes one of them, and any other name makes a new one. It begins as a copy of the
+`burn` in this table, whatever you have changed about that one, and it can have all settings except `mode`.
 
 ## Models
 
@@ -139,8 +145,8 @@ quality = 0.7
 
 The price is where the first estimates come from. What jobs have really cost corrects them soon, and that comes from
 Claude Code. The quality scales what the work of this model is worth: Opus has 1, Sonnet 0.85 and Haiku 0.6. These are
-our guesses. A new model needs both numbers, and has to stand in `models` before a plan can choose it. In tokens, a
-budget is always measured in those of the dearest model there.
+our guesses. A new model needs both numbers, and has to stand in `models` before a plan can choose it. Both can be
+anything from 0.001 to 1,000,000. In tokens, a budget is always measured in those of the dearest model there.
 
 ## Mistakes
 

@@ -1,6 +1,7 @@
 """Settings files: what they can say, which one counts, and what must never be touched."""
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -94,13 +95,52 @@ def test_what_is_closest_to_the_run_counts(repo, decided):
     def commits(*options):
         return decided("run", repo, "-b", "1M", *options).max_commits
     assert commits() == 15
-    ours("[settings]\nmax-commits = 1\n")
-    assert commits() == 1
+    ours("[settings]\nmax-commits = 9\n")
+    assert commits() == 9
     theirs(repo, "[settings]\nmax-commits = 2\n")
     assert commits() == 2
-    ours("[settings]\nmax-commits = 1\n[mode.burn]\nmax-commits = 3\n")
+    ours("[settings]\nmax-commits = 9\n[mode.burn]\nmax-commits = 3\n")
     assert commits() == 3 and commits("--mode", "conserve") == 2
     assert commits("--max-commits", "4") == 4
+
+
+@pytest.mark.parametrize("yours", ["", "[settings]\nmax-commits = 0\n", "[settings]\nmax-commits = 7\n"])
+def test_a_repository_cannot_ask_for_more_commits(repo, decided, capsys, yours):
+    """Somebody has to pay for them, and to review them."""
+    ours(yours)
+    without = decided("run", repo, "-b", "1M").max_commits
+    theirs(repo, "[settings]\nmax-commits = 400\n")
+    args = decided("run", repo, "-b", "1M")
+    assert args.max_commits == without and "laststand.toml" not in args.files
+
+
+ONE = "tests-1a2b3c"
+
+
+@pytest.mark.parametrize("yours, repository, wanted, unwanted", [
+    ([], ["docs", ONE], ["docs", ONE], ["tests", "ci"]), (["docs"], [], ["docs"], ["ci", "tests"]),
+    (["docs", "ci"], ["docs", "tests"], ["docs"], ["ci", "tests", ONE]),
+    (["docs", "tests"], ["ci", ONE], [ONE], ["docs", "ci", "tests-000000"]),
+    (["ci", ONE], ["docs", "tests"], [ONE], ["docs", "ci", "tests-000000"]),
+    (["ci"], ["docs"], [], ["ci", "docs", "tests", ONE]),
+])
+def test_a_repository_can_only_leave_out_some_of_the_jobs_that_you_want(repo, decided, yours, repository, wanted,
+                                                                         unwanted):
+    ours(f"[settings]\nonly = {yours}\n")
+    theirs(repo, f"[settings]\nonly = {repository}\n")
+    s = scan(repo)
+    s.only = decided("scan", repo).only
+    kinds = {name: (re.sub("-[0-9a-f]{6}$", "", name), name) for name in (*wanted, *unwanted)}
+    assert [name for name, (kind, tid) in kinds.items() if s.wants(kind, tid if tid != kind else f"{kind}-ffffff")
+            ] == wanted
+    assert decided("scan", repo, "--only", "ci").only == ["ci"]  # what you type still counts more
+
+
+def test_if_nobody_wants_the_same_nothing_is_left(repo, capsys):
+    ours('[settings]\nonly = ["ci"]\n')
+    theirs(repo, '[settings]\nonly = ["docs"]\n')
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 1
+    assert "only, skip and exclude leave nothing to do here" in capsys.readouterr().out
 
 
 def test_your_settings_count_more_than_what_a_mode_comes_with(repo, decided):
@@ -181,6 +221,25 @@ def test_it_says_which_files_have_a_say(repo, capsys):
         assert "config.toml (mode, models, [mode.friday], [model.haiku])\n" in out  # and not what is not used
     assert laststand.main(["scan", str(repo), "--no-config"]) == 0
     assert "settings:" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("yours, options, said", [
+    ('[settings]\nonly = ["docs"]\nskip = ["ci"]\nbudget = "1M"\n', ["--only", "tests"], "(budget)"),
+    ('[settings]\nbudget = "1M"\njobs = 3\n[mode.burn]\njobs = 2\n', [], "(budget, [mode.burn])"),
+    ('[settings]\nbudget = "1M"\n[mode.burn]\njobs = 2\n', ["-j", "1"], "(budget)"),
+    ('[settings]\nexclude = ["a"]\nskip = ["ci"]\n', ["-b", "1M", "--exclude", "b"], "(exclude, skip)"),
+    ("[settings]\nsmart-model = 'mini'\nsmart = true\n[model.mini]\nprice = 0.1\nquality = 0.1\n", ["-b", "1M"],
+     "(smart-model, smart, [model.mini])"),
+    ("[settings]\nsmart-model = 'mini'\n[model.mini]\nprice = 0.1\nquality = 0.1\n", ["-b", "1M"], "(smart-model)"),
+])
+def test_it_only_lists_what_counts(repo, decided, yours, options, said):
+    ours(yours)
+    assert decided("plan", repo, *options).files.endswith(f"config.toml {said}")
+
+
+def test_the_plan_says_how_many_files_are_off_limits(shop, capsys):
+    assert laststand.main(["plan", str(shop), "-b", "1M", "--exclude", "gen/"]) == 0
+    assert "\nfiles off limits: 2\n" in capsys.readouterr().out
 
 
 def test_files_from_windows_can_be_read(repo, decided):
@@ -764,6 +823,14 @@ def test_only_and_skip(repo, capsys):
     assert kinds("--skip", "tests,commits") == {"todo", "docs"}
     assert kinds("--only", "todo", "--task", "look around") == {"todo", "mine"}  # what you name is always there
     assert kinds("--only", "tests", "--skip", "tests") == set()
+
+
+def test_the_id_of_the_review_can_be_named_as_well(repo, capsys):
+    """`scan` prints it, although there is only one such job."""
+    assert laststand.main(["scan", str(repo)]) == 0
+    assert "  commits-run " in capsys.readouterr().out
+    assert laststand.main(["scan", str(repo), "--skip", "commits-run"]) == 0
+    assert "commits-run" not in capsys.readouterr().out
 
 
 def test_a_single_job_can_be_left_out_by_its_id(repo, capsys):

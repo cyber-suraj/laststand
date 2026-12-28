@@ -147,6 +147,10 @@ CI. That belongs in a file that everybody shares. What it may cost is a matter o
 two files, and the one in the repository cannot set a budget, a mode or a model. A stranger's repository could otherwise
 switch your plan to the dearest model, or say that Opus costs next to nothing, and all sums would still add up.
 
+`max-commits` and `only` are a bit of both. A repository that takes no more than five commits a day has a point. One
+that wants four hundred, or that empties the list of jobs which you had set for all repositories, spends your money and
+your evening. So it can only ask for less than there would be without it.
+
 `exclude` could have been one more sentence in the prompt. But a prompt is a request. In a long session a model
 overlooks one now and then, and nobody reads fifteen commits to see whether a lock file is among them. So laststand
 looks at the files that a commit has changed before it lands. The price is that good work gets parked with the bad if
@@ -154,7 +158,8 @@ it has touched one such file on the way. You have it as a patch then.
 
 git matches the patterns, in an empty repository of its own. The rules of a `.gitignore` are older and stranger than
 they look, and each program that copies them gets some of them wrong. Here that would mean to change a file that
-somebody has put off limits.
+somebody has put off limits. Even to rewrite a pattern from a folder further down for the top of the repository went
+wrong when we tried. So each one stands in the `.gitignore` of its own folder there.
 
 The files are TOML, because Python can read that without another package, and because it has comments. A mistake in one
 of them stops laststand. Most programs warn and go on, which is right for a colour. Here it could be the line that keeps

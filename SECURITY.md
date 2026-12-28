@@ -44,20 +44,21 @@ credits you unless you prefer not to be named.
   repository too, where neither a repository nor a job can plant or change them.
 - `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
 - Prompts go to Claude Code on standard input, never as arguments.
-- The command that runs the tests is the one that you name with `--test`, or one of a fixed list, chosen by the files
-  in the repository. None of the repository's text gets into it, except the name of a folder. What the repository says
-  about it is shown with a mark in front of each line. It only runs after the question that names it. With `--yes`,
-  which skips that question, only one that you have named yourself runs. `scan`, `plan` and a mock run never
-  start it, and no model does. It works in a copy of the repository, with copies of the installed dependencies, and
-  without a terminal. That copy shares the `.git` folder with your checkout, as every worktree does, and Python uses
-  your own virtual environment. Environment variables that look like secrets, by their name or by a password in their
-  value, are kept from it, and so are all that begin with `ANTHROPIC` or `CLAUDE`. When it has ended, or taken too long,
-  what it has started is ended too. Containers and programs that have made themselves independent go on, and on Windows
-  all others do as well. All of this limits accidents. **It is not a sandbox**: see
-  [How it works](docs/how-it-works.md#tested) for a command that uses a container.
-- The `laststand.toml` of a repository can only say which files are off limits, which kinds of jobs are wanted, which
-  file types count as source, and how many commits a run may make. It cannot name a command, a model or a budget. The
-  plan says what it has set, and with `--no-config` it is not read.
+- The command that runs the tests is the one that you name, with `--test` or in your own settings, or one of a fixed
+  list, chosen by the files in the repository. None of the repository's text gets into it, except the name of a folder.
+  What the repository says about it is shown with a mark in front of each line. It only runs after the question that
+  names it. With `--yes`, which skips that question, only one that you have named yourself runs. Beware: with a `test`
+  in your `config.toml`, you have named it for every repository, also for a stranger's. `scan`, `plan` and a mock run
+  never start it, and no model does. It works in a copy of the repository, with copies of the installed dependencies,
+  and without a terminal. That copy shares the `.git` folder with your checkout, as every worktree does, and Python
+  uses your own virtual environment. Environment variables that look like secrets, by their name or by a password in
+  their value, are kept from it, and so are all that begin with `ANTHROPIC` or `CLAUDE`. When it has ended, or taken
+  too long, what it has started is ended too. Containers and programs that have made themselves independent go on, and
+  on Windows all others do as well. All of this limits accidents. **It is not a sandbox**: see [How it
+  works](docs/how-it-works.md#tested) for a command that uses a container.
+- The `laststand.toml` of a repository can only say which files are off limits, which of the jobs that you want are
+  welcome, which file types count as source, and that a run may make fewer commits. It cannot name a command, a model or
+  a budget. The plan says what it has set, and with `--no-config` it is not read.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
   that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. laststand takes no program
   from the current directory, where Windows would look first. The command that runs your tests can, as it could in

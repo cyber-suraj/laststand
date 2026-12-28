@@ -25,7 +25,7 @@ settled.
 - **laststand learns what is worth it here.** Kinds of jobs whose work passes your tests, or that you merge, are worth
   more in the next plan. Those whose work fails them, or that you throw away, are worth less.
 - **Settings files.** `laststand.toml` in a repository says what is worth doing there, and `~/.laststand/config.toml`
-  holds your own defaults. A repository has no say in what you spend. See
+  holds your own defaults. A repository has no say in what you spend, and can only ask for fewer jobs than you do. See
   [Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md).
 - **Files can be off limits.** No job is offered for what `--exclude` names, in the same way as a `.gitignore`. Work
   that has changed such a file all the same does not land.

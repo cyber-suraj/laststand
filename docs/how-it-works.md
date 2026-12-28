@@ -88,10 +88,10 @@ worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty x result
   of the same kind and model, or of the same kind if there is none with this model. That makes 1 as long as nothing is
   known, 1.2 after four good ones and 0.3 after four bad ones.
 
-A job was **good** if its work is *verified*, and **bad** if your tests fail with it. Once you have decided, only that
-counts: it was good if you have taken the work over, and bad if you have deleted the branch without that. Everything
-else says nothing about other jobs: work that nobody has judged yet, or that was parked for another reason, jobs that
-have found nothing to change, and reports.
+A job was **good** if its work is *verified*, and **bad** if your tests fail with it, or if it has changed a file that
+is off limits. Once you have decided, only that counts: it was good if you have taken the work over, and bad if you have
+deleted the branch without that. Everything else says nothing about other jobs: work that nobody has judged yet, or that
+was parked for another reason, jobs that have found nothing to change, and reports.
 
 You have taken work over if a branch of yours, or one of a remote, has its commit, or one that leaves a file of it
 exactly as the job or the whole run has left it. After a merge that is always so, and mostly after a rebase, a squash or
