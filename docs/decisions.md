@@ -139,3 +139,23 @@ be bad news, and laststand would stop editing one kind after the other.
 
 A job comes back once a tenth of the lines it looks at has changed. Time would be simpler, but an audit of code that
 nobody has touched does not get any better by waiting a month.
+
+## 13. A repository says what to do, but not how much to spend (2026-12-28)
+
+What is worth doing is a matter of the repository: generated files stay as they are, and this team wants no jobs about
+CI. That belongs in a file that everybody shares. What it may cost is a matter of the person who pays. So there are
+two files, and the one in the repository cannot set a budget, a mode or a model. A stranger's repository could otherwise
+switch your plan to the dearest model, or say that Opus costs next to nothing, and all sums would still add up.
+
+`exclude` could have been one more sentence in the prompt. But a prompt is a request. In a long session a model
+overlooks one now and then, and nobody reads fifteen commits to see whether a lock file is among them. So laststand
+looks at the files that a commit has changed before it lands. The price is that good work gets parked with the bad if
+it has touched one such file on the way. You have it as a patch then.
+
+git matches the patterns, in an empty repository of its own. The rules of a `.gitignore` are older and stranger than
+they look, and each program that copies them gets some of them wrong. Here that would mean to change a file that
+somebody has put off limits.
+
+The files are TOML, because Python can read that without another package, and because it has comments. A mistake in one
+of them stops laststand. Most programs warn and go on, which is right for a colour. Here it could be the line that keeps
+a job away from something.

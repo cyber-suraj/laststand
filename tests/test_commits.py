@@ -482,9 +482,8 @@ def test_outside_of_git_there_are_no_commits(tmp_path, capsys):
 
 @pytest.mark.parametrize("value", ["-1", "x", "1.5"])
 def test_the_number_has_to_make_sense(repo, capsys, value):
-    with pytest.raises(SystemExit) as e:
-        laststand.main(["plan", str(repo), "-b", "2M", "--max-commits", value])
-    assert e.value.code == 2 and "--max-commits" in capsys.readouterr().err
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--max-commits", value]) == 2
+    assert "--max-commits" in capsys.readouterr().err
 
 
 def test_the_review_does_not_start_before_the_tests_are_done(repo, calib, monkeypatch, tmp_path):

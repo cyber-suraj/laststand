@@ -1429,9 +1429,8 @@ def test_what_the_tests_say_cannot_pass_for_a_line_of_ours(tested, calib, monkey
 
 @pytest.mark.parametrize("command", ["npm test\nrm -rf /", "npm test\r", "npm\u200b test", "a\x1b[2Kb"])
 def test_a_command_that_cannot_be_shown_as_it_is_is_refused(tested, capsys, command):
-    with pytest.raises(SystemExit) as e:
-        laststand.main(["run", str(tested), "-b", "2M", "-y", "--test", command])
-    assert e.value.code == 2 and "nobody can see" in capsys.readouterr().err
+    assert laststand.main(["run", str(tested), "-b", "2M", "-y", "--test", command]) == 2
+    assert "nobody can see" in capsys.readouterr().err
 
 
 def test_a_flood_of_empty_lines_does_not_stop_the_clock():

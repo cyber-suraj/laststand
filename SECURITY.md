@@ -55,6 +55,9 @@ credits you unless you prefer not to be named.
   what it has started is ended too. Containers and programs that have made themselves independent go on, and on Windows
   all others do as well. All of this limits accidents. **It is not a sandbox**: see
   [How it works](docs/how-it-works.md#tested) for a command that uses a container.
+- The `laststand.toml` of a repository can only say which files are off limits, which kinds of jobs are wanted, which
+  file types count as source, and how many commits a run may make. It cannot name a command, a model or a budget. The
+  plan says what it has set, and with `--no-config` it is not read.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
   that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. laststand takes no program
   from the current directory, where Windows would look first. The command that runs your tests can, as it could in
@@ -73,6 +76,7 @@ credits you unless you prefer not to be named.
 - A run that changes your files, index, stash, hooks, settings or an existing branch.
 - A job that reads or writes outside its working folder, or reads a file that is denied by name.
 - A job that runs although the plan did not show it, or whose prompt differs from the one shown.
+- Work that lands although it has changed a file that is off limits (`exclude`).
 - Text that makes the plan or the prompt show something else than what will happen.
 - Your account details or credentials in laststand's output, reports or history.
 
@@ -83,6 +87,7 @@ credits you unless you prefer not to be named.
 - Text in a repository that talks a model into a bad report or a bad edit within these limits.
 - What the code of the repository, or of a model, does once your tests run it. That includes making the
   tests pass: *verified* means that they did, and that they look at it, but not that the work is right or harmless.
+- A `laststand.toml` that keeps a run from looking at some files. The plan says so.
 - A secret in a file whose name does not give it away, or in an environment variable that looks like any other.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
 - A filter (`filter.*`) in the `.git/config` of a repository that somebody handed you as a folder or an archive.

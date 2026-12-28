@@ -129,21 +129,38 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `-b`, `--budget` | `2M` or `500k` are tokens, `'$5'` or `5usd` are dollars. Quote the `$`, or your shell replaces it. |
 | `-g`, `--goal` | What a good outcome looks like, in a few English words. Jobs that match are worth up to 3 times more. |
 | `--mode burn` | The default, for a budget that expires: use all but 5% of it. |
+| `--mode night` | The same while you sleep: keep 10%, run two jobs at a time, and be done after 7 hours. |
 | `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
 | `-t`, `--task` | One more job that writes a report. Repeatable. |
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
 | `--test` | The command that runs your tests, such as `'npm test'`. Default: laststand looks for it, and the plan says what it has found. It runs in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
 | `--no-test` | Go without tests. Nothing checks what the jobs change then. |
 | `--max-commits` | How many commits a run may make, because somebody has to review them. Default: 15. With `0` there are only reports. The rest of the budget goes to better models and to reports. Jobs from `--write-task` always run, but they count. |
+| `--exclude` | Files that no job may change, such as `'*.lock'`, written as in a `.gitignore`. Work that touches one of them does not land. Repeatable. |
+| `--only`, `--skip` | Offer only these kinds of jobs, or all but these: `tests,todo`. A single job goes by the id that `scan` prints. |
 | `--again` | Offer all jobs, also those that were done before, or whose work waits for your review. |
 | `--why` | With `plan`: say what the value and the size of each job come from. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
-| `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
+| `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. `--no-smart` is for those who have it in their settings. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
 | `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
+| `--no-config` | Read none of the two files below. |
 | `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. |
+
+**You need not type them each time.** `laststand.toml` in a repository says what is worth doing there, for everybody
+who works on it:
+
+```toml
+[settings]
+exclude = ["*.lock", "/docs/api/", "migrations/"]  # no job may change these
+skip = ["ci"]
+```
+
+`~/.laststand/config.toml` is for you, in all repositories. It can also set what you spend, add models, and give a name
+to a set of options: `laststand run --mode friday`. A repository has no say in these.
+[Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md) lists all of them.
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
 stopped it, `2` it did not start, for example because your tests fail already, `130` you interrupted it.

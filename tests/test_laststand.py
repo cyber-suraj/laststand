@@ -464,8 +464,7 @@ def test_main_bad_inputs(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "1M", "--models", "gpt"]) == 2
     assert laststand.main(["plan", str(repo), "-b", "1M", "--models", ","]) == 2
     assert laststand.main(["run", str(repo), "-b", "1M", "--deadline", "soon", "-y"]) == 2
-    with pytest.raises(SystemExit):
-        laststand.main(["plan", str(repo)])
+    assert laststand.main(["plan", str(repo)]) == 2
 
 
 def test_main_run_mock(repo, capsys):
@@ -1261,6 +1260,5 @@ def test_a_relative_state_folder_does_not_move_with_the_repository(tmp_path):
 
 
 def test_a_planning_model_that_nobody_can_price_is_refused_before_it_is_paid(repo, capsys):
-    with pytest.raises(SystemExit) as e:
-        laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"])
-    assert e.value.code == 2 and "invalid choice" in capsys.readouterr().err
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"]) == 2
+    assert "there is no" in capsys.readouterr().err

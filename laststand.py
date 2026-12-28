@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import difflib
 import fnmatch
 import functools
 import hashlib
@@ -33,6 +34,7 @@ import tomllib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 try:
     import fcntl
@@ -53,11 +55,24 @@ ESTIMATES = "dollar figures are estimates at API list prices"  # Claude Code com
 OUTPUT, CACHE_WRITE, CACHE_READ, TYPICAL = 5.0, 2.0, 0.1, 2.5
 SPEED = 500  # tokens that a session gets through in a second, until real ones have been measured
 DECAY = 0.85  # diminishing returns for the n-th job of the same kind
-MAX_COMMITS = 15  # that one run makes: somebody has to review them
 COMMIT_TOKENS = 1_000  # a commit of a real run had 900
 
-# What there is to choose from: models, modes and kinds of jobs
+# What is built in, in the format of the settings files: what holds unless somebody says otherwise, and the models,
+# modes and kinds of jobs to choose from
 CATALOG = r'''
+[settings]
+mode = "burn"
+models = ["haiku", "sonnet", "opus"]
+max-commits = 15  # of one run: somebody has to review them
+task-timeout = "15m"
+goal = ""
+smart = false
+smart-model = "haiku"
+thrifty = false
+only = []
+code = [".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".hpp",
+        ".cs", ".kt", ".swift", ".scala", ".sh", ".lua"]
+
 # price: list price in $ per million input tokens on 2026-12-27 (Haiku 5.5, Sonnet 5.6, Opus 5.6)
 # quality: scales the value that a job delivers
 [model.haiku]
@@ -83,6 +98,11 @@ jobs = 4
 reserve = 0.20
 jobs = 1
 thrifty = true
+
+[mode.night]
+reserve = 0.10
+jobs = 2
+deadline = "7h"
 
 # title, prompt: what the scan has found goes into the braces
 # value: base worth of one job of this kind
@@ -254,10 +274,27 @@ class Kind:
     words: list = field(default_factory=list)
 
 
-_catalog = tomllib.loads(CATALOG)
-MODELS, MODES = _catalog["model"], _catalog["mode"]
-KINDS = {name: Kind(**{key.replace("-", "_"): value for key, value in table.items()})
-         for name, table in _catalog["job"].items()}
+MODELS: dict = {}  # name -> its price and its quality
+MODES: dict = {}  # name -> its settings
+KINDS: dict = {}  # name -> Kind
+CODE_EXT: set = set()  # the files that count as source: `code` in there
+
+
+def start_over() -> dict:
+    """Fill these tables with what is built in, and nothing else. Settings files can add to them, for one run. Returns
+    the built-in settings."""
+    built_in = tomllib.loads(CATALOG)
+    kinds = {name: Kind(**{key.replace("-", "_"): value for key, value in table.items()})
+             for name, table in built_in["job"].items()}
+    for table, content in ((MODELS, built_in["model"]), (MODES, built_in["mode"]), (KINDS, kinds)):
+        table.clear()
+        table.update(content)
+    CODE_EXT.clear()
+    CODE_EXT.update(built_in["settings"]["code"])
+    return built_in["settings"]
+
+
+MAX_COMMITS = start_over()["max-commits"]
 
 # Every session is isolated: no hooks, plugins or MCP servers (the user's or the repo's),
 # file tools confined to the repo, and no tool that runs commands.
@@ -285,13 +322,12 @@ RULES_READ = (
 
 SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build", "target", "vendor",
              "third_party", "site-packages", "coverage"}
-CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".php", ".c",
-            ".cc", ".cpp", ".h", ".hpp", ".cs", ".kt", ".swift", ".scala", ".sh", ".lua"}
 MAX_FILES = 20_000  # source files that a scan reads
 BIG = 400_000  # bytes. It reads no file that has more
 CONVENTIONS = ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"]  # isolated sessions do not load these
 MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
              "Gemfile", "pom.xml", "build.gradle", "composer.json"]
+READMES = ("README.md", "README.rst", "README.txt", "README", "readme.md")
 CI = [".github/workflows", ".gitlab-ci.yml", ".circleci", "Jenkinsfile"]
 CI_FILE = ".github/workflows/ci.yml"  # the one that a job of ours makes
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
@@ -554,8 +590,8 @@ def scratch_file(**how):
         return tempfile.TemporaryFile(**how)
 
 
-def _git(root, *args: str, patience: float = math.inf, **env) -> subprocess.CompletedProcess:
-    """Raw git call. If git cannot be started, that is an error like any other.
+def _git(root, *args: str, patience: float = math.inf, given: str = "", **env) -> subprocess.CompletedProcess:
+    """Raw git call, with what is `given` to read. If git cannot be started, that is an error like any other.
 
     A run could hang in here, if git asks a filter of the user's that never answers. So once a signal has come, git
     gets ten seconds, as sessions do, and less with each further signal and each time that this was in vain. Before
@@ -564,8 +600,10 @@ def _git(root, *args: str, patience: float = math.inf, **env) -> subprocess.Comp
     gave_up = False
     try:
         # Not into pipes: they stay open until all that git has started is gone, and that can outlive git.
-        with scratch_file(**text) as out, scratch_file(**text) as err:
-            with subprocess.Popen(**_git_call(root, args, env), stdout=out, stderr=err) as p:
+        with scratch_file(**text) as out, scratch_file(**text) as err, scratch_file(**text) as told:
+            told.write(given)
+            told.seek(0)
+            with subprocess.Popen(**_git_call(root, args, env), stdin=told, stdout=out, stderr=err) as p:
                 began = time.monotonic()
                 try:
                     while not gave_up:
@@ -622,6 +660,40 @@ def git(root, *args: str, check: bool = False, **env) -> str:
     return p.stdout.rstrip("\n")
 
 
+class Pattern(NamedTuple):
+    """Files that are off limits."""
+    text: str  # as somebody wrote it
+    rule: str  # the same for a .gitignore at the top of the repository
+    source: str  # where it stands. "" if it need not match anything here
+
+
+def rooted(pattern: str, folder: str) -> str:
+    """A pattern in the .gitignore of a folder, such as "api/", as one at the top of the repository."""
+    anchored = "/" in pattern[:-1]
+    pattern = pattern.removeprefix("." if pattern.startswith("./") else "").lstrip("/")
+    folder = re.sub(r"([\\*?\[\]])", r"\\\1", folder)
+    return f"/{folder}{'' if anchored else '**/'}{pattern}" if folder or anchored else f"**/{pattern}"
+
+
+def excluded(rules: list, paths: list) -> dict:
+    """Which of these files the patterns name: path -> the pattern. git decides that, in an empty repository. So they
+    mean the same as in a .gitignore, and nothing else has a say in it."""
+    if not (rules and paths):
+        return {}
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        git(folder, "init", "-q", "--template=", check=True)
+        (Path(folder) / ".git" / "info").mkdir(exist_ok=True)
+        (Path(folder) / ".git" / "info" / "exclude").write_text("\n".join(rules) + "\n", encoding="utf-8")
+        # Without the `./`, a name that begins with a colon would be a pattern itself.
+        p = _git(folder, "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin", "-z", "-v", patience=60,
+                 given="".join(f"./{path}\0" for path in paths))
+    if p.returncode not in (0, 1):
+        raise git_failed("check-ignore", p)
+    found = p.stdout.split("\0")  # four things for each file: the file with the pattern, its line, it, and the path
+    return {path.removeprefix("./"): rules[int(line) - 1]
+            for line, path in zip(found[1::4], found[3::4], strict=True)}
+
+
 def shows_new_files(root) -> bool:
     """Whether git may list files it does not track. Who has turned that off has a reason, such as a
     repository in the home folder, and does not want all the other files there read either."""
@@ -661,9 +733,16 @@ class RepoScan:
     has_ci: bool = False
     manifests: list = field(default_factory=list)
     conventions: str = ""  # the repo's own instructions for contributors or agents
-    absent_tests: list = field(default_factory=list)  # in the last commit, but outside of a sparse checkout
+    absent_tests: list = field(default_factory=list)  # they exist, but outside of a sparse checkout, or off limits
     truncated: bool = False
+    # What the user or the repository has decided, and what follows from it for these files
     test: str = ""  # the command that runs the tests. What the jobs change lands only if it passes
+    only: list = field(default_factory=list)  # kinds of jobs, or single ones. Empty: all
+    skip: list = field(default_factory=list)
+    exclude: list = field(default_factory=list)  # Patterns
+    off: set = field(default_factory=set)  # the files that match one of them
+    barred: set = field(default_factory=set)  # kinds of jobs that could only change such files
+    unused: list = field(default_factory=list)  # Patterns that match nothing. Somebody may have mistyped them
 
     @property
     def code(self):
@@ -676,6 +755,16 @@ class RepoScan:
     @property
     def tokens(self) -> int:
         return sum(f.size for f in self.files) // 4
+
+    def wants(self, kind: str, tid: str = "") -> bool:
+        """Whether this job is wanted. Or, without its id, whether any of its kind can be."""
+        listed = [name for name in self.only if name in (kind, tid) or not tid and names_one(name, kind)]
+        return not {kind, tid} & {*self.skip, *self.barred} and bool(listed or not self.only)
+
+
+def names_one(name: str, kind: str) -> bool:
+    """Whether a name is the id of a single job of this kind."""
+    return bool(re.fullmatch(rf"{re.escape(kind)}-[0-9a-f]{{6}}", name))
 
 
 def is_test_path(rel: str) -> bool:
@@ -709,10 +798,25 @@ def _candidate_files(root: Path, listed: list | None):
             yield Path(dp) / fn
 
 
-def scan(root) -> RepoScan:
+def set_limits(s: RepoScan, names: list, above: str) -> None:
+    """Find out which of these files are off limits, and what follows from that."""
+    readme = s.readme or READMES[0]
+    at_top = {above + name: name for name in (*names, readme, CI_FILE)}
+    off = {at_top[path] for path in excluded([p.rule for p in s.exclude], list(at_top))}
+    tests = {name for name in names if is_code(name) and is_test_path(name)}
+    targets = {"docs": {readme}, "ci": {CI_FILE}, "tests": tests}
+    s.off, s.barred = off & set(names), {kind for kind, files in targets.items() if files and files <= off}
+    # git names one pattern for each file. Others can match it as well.
+    unused = [p.rule for p in s.exclude if p.source]
+    while hit := set(excluded(unused, list(at_top)).values()):
+        unused = [rule for rule in unused if rule not in hit]
+    s.unused = [p for p in s.exclude if p.source and p.rule in unused]
+
+
+def scan(root, exclude=()) -> RepoScan:
     root = Path(root).resolve()
-    s = RepoScan(str(root))
-    listed = None
+    s = RepoScan(str(root), exclude=list(exclude))
+    listed, here = None, git(root, "rev-parse", "--show-prefix")
     if _git_can_protect(root):
         s.is_git = bool(git(root, "rev-parse", "-q", "--verify", "HEAD:./"))  # this folder has been committed
         # Jobs work on a copy of the last commit, so what is not in there does not exist for them.
@@ -723,10 +827,21 @@ def scan(root) -> RepoScan:
     def visible(name: str) -> bool:
         return name in listed if s.is_git else (root / name).is_file()
 
-    for p in _candidate_files(root, listed):
+    if readme := next((name for name in READMES if (root / name).is_file()), ""):
+        s.readme, s.readme_bytes = readme, (root / readme).stat().st_size
+    files = _candidate_files(root, listed)
+    if exclude:
+        files = list(files)
+        names = [p.relative_to(root).as_posix() for p in files] if listed is None else [name for name in listed if name]
+        set_limits(s, names, here)
+    for p in files:
         if p.suffix.lower() not in CODE_EXT or p.is_symlink():
             continue
         rel = p.relative_to(root).as_posix()
+        if rel in s.off:
+            if is_test_path(rel):  # it still shows what has been tested
+                s.absent_tests.append(rel)
+            continue
         if not rel.isprintable() or rel != printable(rel):  # it would end up in prompts and on the terminal
             continue
         try:
@@ -743,17 +858,12 @@ def scan(root) -> RepoScan:
         if len(s.files) >= MAX_FILES:
             s.truncated = True
             break
-    for name in ("README.md", "README.rst", "README.txt", "README", "readme.md"):
-        if (root / name).is_file():
-            s.readme, s.readme_bytes = name, (root / name).stat().st_size
-            break
     s.has_ci = (any((root / p).exists() for p in CI)
                 or any(f"{f}/".startswith(tuple(f"{p}/" for p in CI)) for f in listed or []))
-    s.manifests = [m for m in MANIFESTS if visible(m)]
+    s.manifests = [m for m in MANIFESTS if visible(m) and m not in s.off]
     s.conventions = next((c for c in CONVENTIONS if visible(c)), "")
     if s.is_git:
         s.base = git(root, "rev-parse", "HEAD", check=True)
-        here = git(root, "rev-parse", "--show-prefix")
         s.dirty = {f[len(here):] for f in dirty_paths(root) if f.startswith(here)}
         churn: dict = {}
         log = git(root, "log", "--since=180.days", "--name-only", "--pretty=format:", "--relative")
@@ -818,7 +928,7 @@ def find_tests(s: RepoScan) -> tuple[str, str, str]:
         if not above:
             languages = {Path(f).suffix.lower() for f in files}
             languages.update(*(family for family in (JS, JVM) if languages & set(family)))
-        tests = [f for f in files if Path(f).suffix.lower() in BREAKABLE and is_test_path(f) and not is_foreign(f)
+        tests = [f for f in files if is_code(f) and is_test_path(f) and not is_foreign(f)
                  and (not f.lower().endswith(".py") or PY_TEST_RE.match(f.split("/")[-1]))
                  and (not above or Path(f).suffix.lower() in languages)]  # others say nothing about what is in here
         tests.sort(key=lambda f: (f.count("/"), f))  # those closest to here are the most telling
@@ -977,11 +1087,22 @@ def fill(template: str, found: dict) -> str:
     return re.sub(r"\{(\w+)\}", lambda m: str(found.get(m[1], m[0])), template)
 
 
+def limits(s: RepoScan) -> str:
+    """The patterns that are off limits, for a prompt. Not all of them if there are many: what counts is that work which
+    touches such a file does not land."""
+    listed = [f"`{one_line(p.rule)}`" for p in s.exclude]
+    fit = sum(size <= 2000 for size in itertools.accumulate(map(len, listed)))
+    return ", ".join(listed[:fit]) + (f" and {len(listed) - fit} more" if fit < len(listed) else "")
+
+
 def rules(s: RepoScan, write: bool) -> str:
     """The footer every job prompt ends with."""
+    off = (" Files that match these patterns, written as in a .gitignore at the top of the repository, are off limits: "
+           f"{limits(s)}. ") if s.exclude else ""
     if not write:
-        return RULES_READ
+        return RULES_READ + (f"{off}Leave them out." if off else "")
     return (RULES_WRITE + (f" Follow the conventions in {s.conventions}." if s.conventions else "")
+            + (f"{off}Do not change, add or delete any of them, or all of your work is dropped." if off else "")
             + (f" Afterwards your work is put to the test with `{one_line(s.test)}`, and dropped if that fails. You "
                "cannot run it yourself, so read carefully. Nothing new can be installed for it." if s.test else ""))
 
@@ -1165,6 +1286,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         """`found` goes into the title and the prompt. `about` says which files a job looks at, and how many lines they
         have. None: it is always offered."""
         k, tid = KINDS[kind], job_id(kind, key)
+        if not s.wants(kind, tid):
+            return
         title = fill(k.title, found)
         if about is not None and (why := past.why_not(tid, key if k.write else "", about)):
             past.skipped[tid] = title, why
@@ -1201,7 +1324,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     if code:
         thin, everything = s.readme_bytes < 600, {f.path: f.loc for f in s.files}
         if not any(f.lower().startswith("readme") for f in s.dirty):
-            add("docs", s.readme or "README.md", {"verb": "Write" if thin else "Refresh"},
+            add("docs", s.readme or READMES[0], {"verb": "Write" if thin else "Refresh"},
                 min(s.tokens, 60_000), 1.6 if thin else 0.6, about=everything)
         if not s.has_ci:
             add("ci", CI_FILE, {}, min(s.tokens, 20_000), 1.2, about=everything)
@@ -1230,7 +1353,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         tasks.append(Task(job_id("custom", text), "custom", text if len(text) <= 60 else text[:57] + "...",
                           text + rules(s, write), 20_000, write=write, pinned=True))
     wanted = sum(t.write and t.pinned for t in tasks)
-    if expected := s.is_git and wanted + min(commits, sum(t.write for t in tasks) - wanted):
+    if expected := s.is_git and s.wants("commits") and wanted + min(commits, sum(t.write for t in tasks) - wanted):
         # Its prompt is written when it starts: until then nobody knows what it is about.
         tasks.append(Task("commits-run", "commits", KINDS["commits"].title, "", COMMIT_TOKENS * expected,
                           signal=0.4 + expected / 10))
@@ -1707,15 +1830,17 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     files = "\n".join(f"{f.path} loc={f.loc} todos={f.todos} churn={f.churn}"
                       for f in sorted(s.code, key=lambda f: -f.loc)[:60])
     jobs = "\n".join(f"{t.id} | {t.kind} | {t.title}" for t in tasks)
+    more = 4 if s.wants("custom") else 0
     prompt = (
         "You are a planning oracle for a token-budget optimizer.\n"
         f"USER GOAL: {goal or 'maximize overall health and shippability of this repo'}\n"
         f"REPO: {len(s.code)} source files, {len(s.tests)} test files, README {s.readme_bytes} bytes, "
         f"CI {'yes' if s.has_ci else 'no'}, manifests {s.manifests}\n"
-        f"LARGEST FILES:\n{files}\n\nCANDIDATE JOBS (id | kind | title):\n{jobs}\n\n"
+        + (f"OFF LIMITS, as in a .gitignore: {limits(s)}\n" if s.exclude else "")
+        + f"LARGEST FILES:\n{files}\n\nCANDIDATE JOBS (id | kind | title):\n{jobs}\n\n"
         "Score each job 0-100 by how much it advances the USER GOAL (0 = irrelevant). "
-        "Optionally add up to 4 extra jobs the goal needs that are missing. A job can read, search and edit files. "
-        "It cannot run commands or tests, and jobs run in no fixed order.\n"
+        + (f"Optionally add up to {more} extra jobs the goal needs that are missing. " if more else "Add no others. ")
+        + "A job can read, search and edit files. It cannot run commands or tests, and jobs run in no fixed order.\n"
         'Reply with ONLY this JSON: {"scores": {"<job id>": <int>}, "extra": [{"title": "<short>", '
         '"prompt": "<full instructions>", "write": <true if it must edit files>, "score": <int>, '
         '"est_tokens": <int>}]}'
@@ -1744,7 +1869,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
         raw = data.get("scores") or {}
         scores = {t.id: min(100.0, max(0.0, float(raw[t.id]))) for t in tasks if t.id in raw}
         extras = []
-        for e in (data.get("extra") or [])[:4]:
+        for e in (data.get("extra") or [])[:more]:
             write = bool(e.get("write"))
             if write and not allow_write:  # same guard as the built-in editing jobs
                 continue
@@ -1966,7 +2091,7 @@ DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",),
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
 KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
 # No job is about these, but tests can be.
-BREAKABLE = CODE_EXT | {".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".ex", ".exs", ".dart"}
+MORE_CODE = {".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".ex", ".exs", ".dart"}
 # What goes into a file to break it. PHP would only print it if it did not begin like that. And a shell goes on after an
 # error in a script that it loads: without the variables from there, `rm -r "$folder/"` can mean the whole disk.
 BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
@@ -1980,10 +2105,15 @@ TEST_SETUP_RE = re.compile(
     r"|[^/]+\.(mk|gradle|gradle\.kts|config\.\w+|conf\.\w+|bat|cmd|exe))$", re.I)
 
 
+def is_code(path: str) -> bool:
+    """Whether a job, or a test, can be about this file."""
+    return Path(path).suffix.lower() in CODE_EXT | MORE_CODE
+
+
 def can_break(path: str) -> bool:
     """Whether tests that look at this file must fail once it is broken. Settings do not count: without those, tests
     fail that never look at the code."""
-    return Path(path).suffix.lower() in BREAKABLE and not TEST_SETUP_RE.search(path)
+    return is_code(path) and not TEST_SETUP_RE.search(path)
 
 
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
@@ -2472,6 +2602,9 @@ class Run:
             try:
                 if not job.landed:
                     job.commit = job.copy.commit(f"laststand: {job.task.title}", self.tip)
+                    if job.commit and (touched := self.off_limits(job.commit)):
+                        self.settle(job, f"parked: it has changed {touched}", "parked", rejected=True)
+                        continue
                     if job.commit and self.bench:
                         if end := self.ended():
                             self.settle(job, f"parked: no test result ({end})", "parked")
@@ -2488,6 +2621,16 @@ class Run:
                 self.settle(job, f"parked: {e}", "parked")
             except RuntimeError as e:
                 self.refused(job, e)
+
+    def off_limits(self, commit: str) -> str:
+        """The files that a commit changes although no job may, and why that is so. Or ""."""
+        if not self.s.exclude:
+            return ""
+        texts = {p.rule: p.text for p in self.s.exclude}
+        changed = git(self.root, "diff-tree", "-r", "--no-renames", "--name-only", "-z", self.tip, commit, check=True)
+        found = excluded(list(texts), changed.split("\0")[:-1])
+        why = some(list(dict.fromkeys(texts[rule] for rule in found.values())))
+        return found and f"{some(list(found))}, which {'is' if len(found) == 1 else 'are'} off limits ({why})"
 
     def refused(self, job: Job, why: Exception) -> None:
         """git would refuse the next one just the same, unless the user has broken it off."""
@@ -2790,7 +2933,7 @@ def as_text(text: str) -> str:
 def render_report(r: dict, budget: Budget) -> str:
     used = r["spent"] / r["budget"] if r["budget"] else 0
     lines = [f"# laststand report {r['stamp']}", "", f"**{counts(r['jobs'])}.**{legend(r)}", "",
-             f"- repo: `{r['repo']}`", f"- goal: {r['goal'] or '(none - repo health)'}",
+             f"- repo: `{r['repo']}`", f"- goal: {one_line(r['goal']) or '(none - repo health)'}",
              f"- mode: {r['mode']}",
              f"- spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({used:.0%})",
              f"- value delivered: {r['value']}", f"- stopped because: {as_text(r['stop'])}"]
@@ -2817,9 +2960,10 @@ def render_report(r: dict, budget: Budget) -> str:
 def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float, workers: int) -> None:
     usd = budget.unit == "usd"
     takes, per, scale = ("est $", "value/$", 1) if usd else ("counts as", "value/100k", 1e5)
-    print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{takes:>10}{'value':>7}{per:>12}")
+    wide = max([6, *(len(o.model) for _, o in picks)]) + 1
+    print(f"{'#':>2}  {'job':<46} {'model':<{wide}}{'est tok':>9}{takes:>10}{'value':>7}{per:>12}")
     for i, (t, o) in enumerate(picks, 1):
-        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}"
+        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<{wide}}{human(o.tokens):>9}"
               f"{f'{o.usd:.3f}' if usd else human(o.cost):>10}{o.value:>7.0f}{o.roi * scale:>12.1f}")
     used = sum(o.cost for _, o in picks)
     seconds = [o.seconds for _, o in picks] or [0.0]
@@ -2865,75 +3009,314 @@ def show_why(picks: list) -> None:
               + (f", x {ratio:.3g} as measured in earlier jobs" if round(ratio, 2) != 1 else ""))
 
 
-def one_command(text: str) -> str:
+# ----------------------------------------------------------------- settings
+
+def closest(name: str, names) -> str:
+    """What to say about a name that does not exist."""
+    near = difflib.get_close_matches(name, names, 1)
+    return f'Did you mean "{near[0]}"?' if near else f"There are: {', '.join(names)}"
+
+
+# These read the value of a setting, whether it was typed or stands in a file. A TypeError says that the setting takes
+# something else. A ValueError says itself what is wrong.
+
+def known(name: str, names, also: str = "") -> str:
+    if name not in names and also not in names:
+        raise ValueError(f'there is no "{one_line(name)[:60]}". {closest(name, names)}')
+    return name
+
+
+def a_text(value) -> str:
+    if not isinstance(value, str):
+        raise TypeError
+    return value
+
+
+def a_command(value) -> str | bool:
     """What the plan shows on one line has to be all of it."""
-    if printable(text) != text or "\n" in text:
-        raise argparse.ArgumentTypeError("it has to fit on one line, without characters that nobody can see")
-    return text
+    if value is False:
+        return value
+    if not a_text(value).strip():
+        raise TypeError
+    if printable(value) != value or "\n" in value:
+        raise ValueError("it has to fit on one line, without characters that nobody can see")
+    return value.strip()
 
 
-def positive(text: str) -> int:
-    if int(text) < 1:
-        raise ValueError
-    return int(text)
+def a_switch(value) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError
+    return value
 
 
-def not_negative(text: str) -> int:
-    if int(text) < 0:
-        raise ValueError
-    return int(text)
+def a_part(value) -> float:
+    if isinstance(value, bool) or not 0 <= value < 1:
+        raise TypeError
+    return float(value)
 
 
-def main(argv=None) -> int:
+def a_number(value, least: int) -> int:
+    if not re.fullmatch(r"\d{1,9}", str(value)) or int(value) < least:
+        raise TypeError
+    return int(value)
+
+
+def a_list(value) -> list:
+    """Words. On the command line there are commas between them."""
+    if not isinstance(value, (str, list)):
+        raise TypeError
+    return [word for word in map(str.strip, value.split(",") if isinstance(value, str) else value) if word]
+
+
+def some_models(value) -> list:
+    if not a_list(value):
+        raise TypeError
+    return [known(name, MODELS) for name in a_list(value)]
+
+
+def some_jobs(value) -> list:
+    """Kinds of jobs, or single ones by their ids."""
+    return [known(name, KINDS, also=re.sub("-[0-9a-f]{6}$", "", name)) for name in a_list(value)]
+
+
+def some_patterns(value) -> list:
+    patterns = [value] if isinstance(value, str) else value  # one can have a comma
+    if not isinstance(patterns, list):
+        raise TypeError
+    for pattern in patterns:
+        if not a_text(pattern).strip("/ ") or not pattern.isprintable():
+            raise TypeError
+        if pattern.startswith("!"):
+            raise ValueError(f'"{pattern}" would allow something again, and that is not possible. Name only what is '
+                             "off limits")
+    if len(patterns) > 1000:
+        raise ValueError(f"{len(patterns):,} patterns are too many. Name whole folders")
+    return patterns
+
+
+def some_endings(value) -> list:
+    endings = [f".{word.removeprefix('.').lower()}" for word in a_list(value)]
+    if not all(re.fullmatch(r"\.[\w+-]+", ending) for ending in endings):
+        raise TypeError
+    return endings
+
+
+# Each goes by the name of the option that does the same, if there is one: what it takes, and what reads that.
+SETTINGS = {
+    "budget": ("tokens or dollars", lambda value: parse_budget(str(value))),
+    "goal": ("a text", a_text),
+    "mode": ("the name of a mode", lambda value: known(a_text(value), MODES)),
+    "models": ("a list of models", some_models),
+    "jobs": ("a whole number from 1 on", lambda value: a_number(value, 1)),
+    "max-commits": ("a whole number from 0 on", lambda value: a_number(value, 0)),
+    "test": ("a command, or false", a_command),
+    "smart": ("true or false", a_switch),
+    "smart-model": ("the name of a model", lambda value: known(a_text(value), MODELS)),
+    "deadline": ("a duration", lambda value: parse_duration(str(value))),
+    "task-timeout": ("a duration", lambda value: parse_duration(str(value))),
+    "reserve": ("the part of the budget that is never planned, from 0 to less than 1", a_part),
+    "thrifty": ("true or false", a_switch),
+    "only": ("a list of kinds of jobs", some_jobs),
+    "skip": ("a list of kinds of jobs", some_jobs),
+    "exclude": ("a list of patterns, as in a .gitignore", some_patterns),
+    "code": ('a list of file types, such as [".vue"]', some_endings),
+}
+ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace what another one does
+# All others decide what you spend, and that is not for a repository to say. So does the price of a model.
+FOR_REPOSITORIES = ("max-commits", "only", "skip", "exclude", "code")
+TYPED_ONLY = ("yes", "again", "why", "executor", "task", "write-task")
+MODEL = {"price": "dollars for a million input tokens", "quality": "a number, such as 0.6 for haiku and 1 for opus"}
+MODEL_NAME = re.compile(r"[a-z0-9][\w.:/@-]{0,199}(\[1m\])?", re.I | re.A)  # it goes to a command line
+
+
+def own_file() -> str:
+    """The user's own settings file, as they would write it."""
+    path, home = HOME / "config.toml", Path.home()
+    return f"~/{path.relative_to(home).as_posix()}" if path.is_relative_to(home) else str(path)
+
+
+def not_here(name: str) -> str:
+    return f"{name} is for you to decide, not for a repository. It belongs in {own_file()}"
+
+
+def read_file(path: Path, name: str, own: bool) -> dict:
+    """The tables of a settings file. A mistake in one ends the program: it could be in what is off limits."""
+    if not os.path.lexists(path):
+        return {}
+    try:
+        if not path.is_file():  # reading a pipe would never end
+            raise ValueError("it is not a file")
+        with path.open("rb") as fh:
+            raw = fh.read(1_000_001)
+        if len(raw) > 1_000_000:
+            raise ValueError("it is too big")
+        tables = tomllib.loads(raw.decode("utf-8-sig"))
+        for table, content in tables.items():
+            form = "[settings]" if table == "settings" else f"[{table}.NAME]"
+            if table in (*SETTINGS, *TYPED_ONLY) and not isinstance(content, dict):
+                raise ValueError(f"{table} has to stand below a line with [settings]")
+            if table not in ("settings", "mode", "model"):
+                raise ValueError(f"[{table}]: {closest(table, ('settings', 'mode', 'model'))}")
+            if table != "settings" and not own:
+                raise ValueError(not_here(form))
+            if not isinstance(content, dict) or table != "settings" and not all(
+                    isinstance(entry, dict) for entry in content.values()):
+                raise ValueError(f"{table} has to be a table: {form}")
+    except (ValueError, RecursionError) as e:
+        raise RuntimeError(f"{name}: {one_line(str(e))}") from None
+    return tables
+
+
+def read_settings(label: str, table: dict, own: bool = True) -> dict:
+    """What the settings in a table mean, each checked. The label is for the names in messages."""
+    found = {}
+    for name, value in table.items():
+        if name in TYPED_ONLY:
+            raise RuntimeError(f"{label}{name} can only be typed")
+        if name not in SETTINGS:
+            raise RuntimeError(f"{label}{one_line(name)[:60]}: there is no such setting. {closest(name, SETTINGS)}")
+        if not own and name not in FOR_REPOSITORIES:
+            raise RuntimeError(label + not_here(name))
+        takes, read = SETTINGS[name]
+        try:
+            found[name] = read(value)
+        except TypeError:
+            said = one_line(json.dumps(value, default=str, ensure_ascii=False))
+            raise RuntimeError(f"{label}{name} takes {takes}, not {said[:80]}") from None
+        except ValueError as e:
+            raise RuntimeError(f"{label}{name}: {one_line(str(e))}") from None
+    return found
+
+
+def read_model(label: str, name: str, table: dict) -> dict:
+    """What a model costs, and how good it is."""
+    if not MODEL_NAME.fullmatch(name):
+        raise RuntimeError(f"{label}: no model can have that name")
+    for key, value in table.items():
+        if key not in MODEL:
+            raise RuntimeError(f"{label} {one_line(key)[:60]}: there is no such key. {closest(key, MODEL)}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+            raise RuntimeError(f"{label} {key} takes {MODEL[key]}")
+    model = MODELS.get(name, {}) | table
+    for key, takes in MODEL.items():
+        if key not in model:
+            raise RuntimeError(f"{label} needs a {key}: {takes}")
+    return model
+
+
+def settings(typed: dict, root: Path) -> argparse.Namespace:
+    """All that decides about this call. What is typed counts most, then the user's own table for the mode, then what
+    the repository says, then the user's other settings, and last what is built in."""
+    built_in, nothing = start_over(), {"settings": {}, "mode": {}, "model": {}}
+    own, theirs, folder, their_file = nothing, nothing, root, ""
+    if not typed.get("no_config"):
+        own = nothing | read_file(HOME / "config.toml", own_file(), own=True)
+        folder = next((f for f in folders_above(root) if os.path.lexists(f / "laststand.toml")), root)
+        their_file = os.path.relpath(folder / "laststand.toml", root)
+        theirs = nothing | read_file(folder / "laststand.toml", their_file, own=False)
+    for model, table in own["model"].items():
+        MODELS[model] = read_model(f"{own_file()}: [model.{one_line(model)[:60]}]", model, table)
+    for mode, table in own["mode"].items():
+        label = f"{own_file()}: [mode.{one_line(mode)[:60]}]"
+        if not re.fullmatch(r"[\w-]{1,40}", mode):
+            raise RuntimeError(f"{label}: the name can only have letters, digits, - and _")
+        if "mode" in table:
+            raise RuntimeError(f"{label}: a mode cannot name another one")
+        MODES.setdefault(mode, MODES["burn"])
+    # All modes are read, also those that this call does not use: better a mistake turns up now than in an emergency.
+    own_modes = {mode: read_settings(f"{own_file()}: [mode.{mode}] ", table) for mode, table in own["mode"].items()}
+    mine = read_settings(f"{own_file()}: ", own["settings"])
+    options = {option.replace("_", "-"): value for option, value in typed.items()}
+    said = read_settings("--", {option: value for option, value in options.items() if option in SETTINGS})
+    mode = said.get("mode") or mine.get("mode") or built_in["mode"]
+    found: dict = dict.fromkeys(SETTINGS)
+    # The patterns of a repository begin at the folder that they stand in, as in a .gitignore, and those that somebody
+    # types at the one that they name. If all of these files are looked at, each pattern should match something.
+    for table, at, source in ((read_settings("", built_in), None, ""), (read_settings("", MODES[mode]), None, ""),
+                              (mine, None, ""), (read_settings(f"{their_file}: ", theirs["settings"], own=False),
+                                                 folder, f"exclude in {their_file}" if folder == root else ""),
+                              (own_modes.get(mode, {}), None, ""), (said, root, "--exclude")):
+        for option, value in table.items():
+            if option == "exclude":
+                above = git(at, "rev-parse", "--show-prefix") if at else ""
+                value = [Pattern(text, rooted(text, above), source) for text in value]
+            found[option] = [*(found[option] or []), *value] if option in ADD_UP else value
+    if "only" in said or "skip" in said:  # who names the jobs means these
+        found.update(only=said.get("only", []), skip=said.get("skip", []))
+    MODES[mode] = {option: found[option] for option in ("reserve", "jobs", "thrifty")}
+    CODE_EXT.update(found["code"])
+    counted = ((their_file, [*theirs["settings"]]),
+               (own_file(), [*own["settings"], *([f"[mode.{mode}]"] if mode in own_modes else []),
+                             *(f"[model.{model}]" for model in found["models"] if model in own["model"])]))
+    files = ", ".join(f"{file} ({', '.join(what)})" for file, what in counted if what)
+    rest = dict(task=[], write_task=[], yes=False, again=False, why=False, executor="claude")
+    return argparse.Namespace(files=files, **rest | typed | {option.replace("-", "_"): value or []
+                                                             if option in ADD_UP else value
+                                                             for option, value in found.items()})
+
+
+# ----------------------------------------------------------------- command line
+
+def command_line() -> argparse.ArgumentParser:
+    """Nothing has a default here. settings() has to know what was really typed: only that counts more than a file."""
     ap = argparse.ArgumentParser(prog="laststand", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    where = dict(nargs="?", default=".", help="the repository (default: the current folder)")
-    sp = sub.add_parser("scan", help="list every job that could be done here (free)")
-    sp.add_argument("repo", **where)
-    again = dict(action="store_true",
-                 help="offer all jobs, also those that were done before, or whose work waits for your review")
-    sp.add_argument("--again", **again)
-    for name, text in (("plan", "show what a budget would buy (free, unless --smart)"),
+    for name, text in (("scan", "list every job that could be done here (free)"),
+                       ("plan", "show what a budget would buy (free, unless --smart)"),
                        ("run", "show the plan, ask, then run it with Claude Code")):
-        p = sub.add_parser(name, help=text, description=text)
-        p.add_argument("repo", **where)
-        p.add_argument("-b", "--budget", required=True, help="tokens (2M, 500k) or dollars ($5, 5usd)")
-        p.add_argument("-g", "--goal", default="", help="what a good outcome looks like, in a few English words")
-        p.add_argument("--mode", choices=list(MODES), default="burn",
-                       help="burn (default): the budget expires, use it. conserve: it runs low, "
-                            "buy only what is good value")
-        p.add_argument("--models", default="haiku,sonnet,opus", help="models it may choose from (default: all three)")
-        p.add_argument("-j", "--jobs", type=positive, help="how many jobs may run at a time (default: "
-                       + ", ".join(f"{m['jobs']} with {mode}" for mode, m in MODES.items()) + ")")
-        p.add_argument("-t", "--task", action="append", default=[],
-                       help="one more job that writes a report (repeatable)")
-        p.add_argument("-w", "--write-task", action="append", default=[],
-                       help="one more job that may edit the repository (repeatable)")
-        p.add_argument("--max-commits", type=not_negative, default=MAX_COMMITS, metavar="N",
+        p = sub.add_parser(name, help=text, description=text, argument_default=argparse.SUPPRESS)
+        p.add_argument("repo", nargs="?", default=".", help="the repository (default: the current folder)")
+        if name != "scan":
+            p.add_argument("-b", "--budget", help="tokens (2M, 500k) or dollars ($5, 5usd). Needed, unless your own "
+                                                  "settings have one")
+            p.add_argument("-g", "--goal", help="what a good outcome looks like, in a few English words")
+            p.add_argument("--mode", help="burn (default): the budget expires, use it. conserve: it runs low, buy only "
+                                          "what is good value. night: burn, but be done after 7 hours. Or your own")
+            p.add_argument("--models", help="models it may choose from (default: haiku,sonnet,opus)")
+            p.add_argument("-j", "--jobs", help="how many jobs may run at a time (default: "
+                           + ", ".join(f"{m['jobs']} with {mode}" for mode, m in MODES.items()) + ")")
+            p.add_argument("-t", "--task", action="append", help="one more job that writes a report (repeatable)")
+            p.add_argument("-w", "--write-task", action="append",
+                           help="one more job that may edit the repository (repeatable)")
+        p.add_argument("--only", metavar="KINDS", help="offer only these kinds of jobs, such as tests,todo. A single "
+                                                       "job goes by the id that `scan` prints")
+        p.add_argument("--skip", metavar="KINDS", help="leave out these kinds of jobs, or single ones")
+        p.add_argument("--exclude", action="append", metavar="PATTERN",
+                       help="files that no job may change, as in a .gitignore (repeatable)")
+        p.add_argument("--again", action="store_true",
+                       help="offer all jobs, also those that were done before, or whose work waits for your review")
+        p.add_argument("--no-config", action="store_true",
+                       help="read neither the laststand.toml of the repository nor your own config.toml")
+        if name == "scan":
+            continue
+        p.add_argument("--max-commits", metavar="N",
                        help="how many commits a run may make, because somebody has to review them (default: "
                             f"{MAX_COMMITS}). Jobs from --write-task always run. 0: only reports")
         tests = p.add_mutually_exclusive_group()
-        tests.add_argument("--test", type=one_command, default="", metavar="COMMAND",
+        tests.add_argument("--test", metavar="COMMAND",
                            help="the command that runs your tests, such as 'npm test' (default: laststand looks for "
                                 "it). It runs in a copy of the repository, on the work of each job, and only what "
                                 "passes lands")
-        tests.add_argument("--no-test", action="store_true", help="do without: nothing checks what the jobs change")
-        p.add_argument("--smart", action="store_true",
+        tests.add_argument("--no-test", dest="test", action="store_const", const=False,
+                           help="do without: nothing checks what the jobs change")
+        p.add_argument("--smart", action=argparse.BooleanOptionalAction,
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
-        p.add_argument("--smart-model", choices=list(MODELS), default="haiku",
-                       help="the model for --smart (default: haiku)")
-        p.add_argument("--again", **again)
+        p.add_argument("--smart-model", help="the model for --smart (default: haiku)")
         if name == "plan":
             p.add_argument("--why", action="store_true", help="say what the value and the size of each job come from")
         if name == "run":
             p.add_argument("--deadline", help="be done after this long (45m, 2h): no job starts that would need "
                                               "longer, and one that still runs is stopped")
-            p.add_argument("--task-timeout", default="15m", help="stop a single job after this long (default: 15m)")
-            p.add_argument("--executor", choices=["claude", "mock"], default="claude",
+            p.add_argument("--task-timeout", help="stop a single job after this long (default: 15m)")
+            p.add_argument("--executor", choices=["claude", "mock"],
                            help="mock: go through the whole run without spending or changing anything")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None) -> int:
+    typed = vars(command_line().parse_args(argv))
     for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
@@ -2943,13 +3326,18 @@ def main(argv=None) -> int:
     # The CLI can be a script that starts `node`. Windows would look for that in the repository first.
     os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
 
-    root = Path(args.repo).resolve()
+    root = Path(typed.pop("repo")).resolve()
     if not root.is_dir():
         print(f"error: {root} is not a directory", file=sys.stderr)
         return 2
     try:
-        with run_lock(root) if args.cmd == "run" else contextlib.nullcontext(), stoppable():
-            return command(args, root)
+        with stoppable():
+            args = settings(typed, root)
+            if args.cmd != "scan" and not args.budget:
+                raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
+                                   f"budget in {own_file()}")
+            with run_lock(root) if args.cmd == "run" else contextlib.nullcontext():
+                return command(args, root)
     except KeyboardInterrupt:  # before the first job; during one, execute() handles it
         say("interrupted, no job was started")
         return 130
@@ -2959,23 +3347,31 @@ def main(argv=None) -> int:
 
 
 def command(args, root: Path) -> int:
-    s = scan(root)
-    s.test, told, theirs = getattr(args, "test", "").strip(), "", ""
-    changes = args.cmd == "scan" or args.max_commits or args.write_task  # without any, there is nothing to test
-    if changes and not (s.test or getattr(args, "no_test", False)):
+    s = scan(root, args.exclude)
+    s.only, s.skip = args.only, args.skip
+    s.test, told, theirs = args.test or "", "", ""
+    # If nothing can be changed, there is nothing to test.
+    changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
+        s.wants(name) and (kind.write or name == "custom" and args.smart) for name, kind in KINDS.items())
+    if changes and args.test is None:
         s.test, told, theirs = find_tests(s)
     if len(theirs) > 2000:
         theirs = f"{theirs[:2000]}\n... and {len(theirs) - 2000:,} more characters"
     by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
+    for pattern in s.unused:
+        print(f'note: no file here matches "{one_line(pattern.text)}" ({pattern.source})')
     past = Past(s, again=args.again)
     if args.cmd == "scan":
         tasks = build_tasks(s, past=past)
         calib = Calibration()
         print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
               f"{', git' if s.is_git else ', not git'}"
-              f"{f', {len(s.dirty)} files with uncommitted changes' if s.dirty else ''}")
+              f"{f', {len(s.dirty)} files with uncommitted changes' if s.dirty else ''}"
+              f"{f', files off limits: {len(s.off)}' if s.off else ''}")
+        if args.files:
+            print(f"settings: {args.files}")
         print(f"tests: {one_line(s.test) or 'none'}{by}")
         for t in tasks:
             print(f"  {t.id:<16} {'edit' if t.write else 'read'}  "
@@ -2987,19 +3383,11 @@ def command(args, root: Path) -> int:
         return 0
 
     try:
-        budget = parse_budget(args.budget)
-        deadline_s = parse_duration(args.deadline) if getattr(args, "deadline", None) is not None else None
-        task_timeout = parse_duration(getattr(args, "task_timeout", "15m"))
         extra_args()
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    models = [m.strip() for m in args.models.split(",") if m.strip()]
-    bad = [m for m in models if m not in MODELS]
-    if bad or not models:
-        print(f"error: unknown model tier(s) {bad}; choose from {list(MODELS)}", file=sys.stderr)
-        return 2
-    mock = getattr(args, "executor", "claude") == "mock"
+    budget, models, mock = args.budget, args.models, args.executor == "mock"
     payer, problem = ("nobody, this is a mock run", "") if mock else preflight()
     if problem and args.cmd == "run":
         print(f"error: {problem}", file=sys.stderr)
@@ -3024,7 +3412,7 @@ def command(args, root: Path) -> int:
             tasks = [t for t in tasks if not t.write]
         price(tasks, args.goal, budget, models, calib, past=past)
         need = sum(max(o.cost for o in t.options) for t in tasks)
-        if args.mode != "burn" or need >= budget.total or per_kind >= 80:
+        if args.thrifty or need >= budget.total or per_kind >= 80:
             break
         per_kind *= 2
     if dropped:
@@ -3037,8 +3425,9 @@ def command(args, root: Path) -> int:
         for line in past.not_offered():
             print(f"  {line}")
     if not tasks:
-        print("nothing new to do here. Add jobs with --task." if past.skipped else
-              "nothing to do here: no source files found. Add jobs with --task.")
+        print(("nothing new to do here" if past.skipped else
+               "only, skip and exclude leave nothing to do here" if s.only or s.skip or s.off else
+               "nothing to do here: no source files found") + ". Add jobs with --task.")
         return 1
     if args.smart:
         runner, live = run_claude, Live()
@@ -3053,7 +3442,7 @@ def command(args, root: Path) -> int:
     elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
         print("note: goal matched no built-in job kind; values are generic. Try --smart.")
     price(tasks, args.goal, budget, models, calib, past=past)
-    capacity = budget.left - budget.total * MODES[args.mode]["reserve"]
+    capacity = budget.left - budget.total * args.reserve
     draft = best_plan([t for t in tasks if t.kind != "commits"], capacity, allowed_tiers(tasks, args.mode),
                       args.max_commits)
     expect(tasks, sum(t.write for t, _ in draft))
@@ -3062,18 +3451,21 @@ def command(args, root: Path) -> int:
     picks = best_plan(tasks, capacity, allowed, args.max_commits)
     chosen = {t.id for t, _ in picks}
     standby = []
-    for last in (False, True) if args.mode == "burn" else ():  # the review does not compete with those that never fit
+    for last in () if args.thrifty else (False, True):  # the review does not compete with those that never fit
         standby += best_plan([t for t in tasks if t.id not in chosen and (t.kind == "commits") == last], capacity,
                              allowed, args.max_commits, sum(t.write for t, _ in picks + standby))
-    print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
-          f"reserve {MODES[args.mode]['reserve']:.0%} | goal: {args.goal or '(repo health)'}")
+    end = args.deadline and (f"{args.deadline / 3600:.3g} h" if args.deadline >= 7200 else
+                             f"{math.ceil(args.deadline / 60)} min")
+    print(f"budget {budget.fmt(budget.total)}{f' | done in {end} at most' if end else ''} | mode {args.mode} | "
+          f"reserve {args.reserve:.0%} | goal: {one_line(args.goal) or '(repo health)'}")
+    if args.files:
+        print(f"settings: {args.files}")
     print(f"paid by: {payer or 'nobody yet: ' + problem}")
     if budget.counting(models):
         print(budget.counting(models))
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
-    workers = args.jobs or MODES[args.mode]["jobs"]
-    show_plan(picks, standby, tasks, budget, capacity, workers)
-    if getattr(args, "why", False) and picks + standby:
+    show_plan(picks, standby, tasks, budget, capacity, args.jobs)
+    if args.why and picks + standby:
         show_why(picks + standby)
         print()
     edits = any(t.write for t, _ in picks + standby)
@@ -3089,7 +3481,7 @@ def command(args, root: Path) -> int:
         print(f"note: a run makes at most {args.max_commits} commits, because somebody has to review them. "
               "--max-commits changes that.")
     used = sum(o.cost for _, o in picks)
-    if args.mode == "burn" and picks and used < 0.8 * capacity:
+    if not args.thrifty and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. Add jobs with --task / "
               f"--write-task, {'raise --max-commits, ' if full else ''}or let --smart propose some.")
     if args.cmd == "plan" or not picks:
@@ -3109,8 +3501,8 @@ def command(args, root: Path) -> int:
             return 1
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
-                deadline=time.time() + deadline_s if deadline_s is not None else None,
-                task_timeout=task_timeout, workers=workers, max_commits=args.max_commits,
+                deadline=time.time() + args.deadline if args.deadline is not None else None,
+                task_timeout=args.task_timeout, workers=args.jobs, max_commits=args.max_commits,
                 approved={t.id: allowed[t.id] for t, _ in picks + standby})
     say(f"\ndone: {counts(r['jobs'])} | spent {budget.fmt(r['spent'])} of "
         f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")

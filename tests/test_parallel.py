@@ -768,8 +768,7 @@ def test_a_plan_takes_at_least_as_long_as_its_longest_job(capsys):
 
 @pytest.mark.parametrize("number", ["0", "-1", "many"])
 def test_a_number_of_jobs_that_makes_no_sense_is_refused(repo, capsys, number):
-    with pytest.raises(SystemExit):
-        laststand.main(["run", str(repo), "-b", "2M", "-j", number, "-y"])
+    assert laststand.main(["run", str(repo), "-b", "2M", "-j", number, "-y"]) == 2
     assert "--jobs" in capsys.readouterr().err
 
 

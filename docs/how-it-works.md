@@ -40,6 +40,8 @@ targets. Each finding turns into a job:
 The costs were fitted to real jobs with Haiku 5.5 on 2026-12-28, 20 in all. They are only the starting point: see
 [Learning](#learning).
 
+[Settings](settings.md) can put files off limits, leave out kinds of jobs, and add file types that count as source.
+
 There are at most five jobs of a kind at first, fewer for `bughunt` and `refactor`. In burn mode the scan
 goes further down the list until there is enough work for the whole budget.
 
@@ -107,6 +109,7 @@ the budget.
 
 - **Burn mode** keeps 5% of the budget in reserve and allows every option. Jobs that do not fit go on a
   *standby* list, for the money left over when jobs cost less than planned.
+- **Night mode** is burn mode with 10% in reserve, two jobs at a time, and an end after 7 hours.
 - **Conserve mode** keeps 20%, has no standby list, and only allows options whose worth per cost is at least
   that of the median job's best option. A job you asked for always keeps its best option.
 

@@ -1,0 +1,595 @@
+"""Settings files: what they can say, which one counts, and what must never be touched."""
+import os
+import random
+import subprocess
+from pathlib import Path
+
+import laststand
+import pytest
+from conftest import QUIET, clean, patch_of, records, report, sh, write
+from laststand import Result, build_tasks, execute, parse_budget, scan
+
+
+def ours(text):
+    write(laststand.HOME, "config.toml", text)
+
+
+def theirs(repo, text):
+    write(repo, "laststand.toml", text)
+
+
+@pytest.fixture
+def decided(monkeypatch):
+    """What counts for a run, after all files and options have been read."""
+    seen = []
+    monkeypatch.setattr(laststand, "command", lambda args, root: seen.append(args) or 0)
+
+    def ask(cmd, repo, *options):
+        assert laststand.main([cmd, str(repo), *options]) == 0
+        return seen.pop()
+    return ask
+
+
+def plain_view(args):
+    """The same whichever way it was said."""
+    return {**vars(args), "exclude": [p.rule for p in args.exclude], "files": ""}
+
+
+# ----------------------------------------------------------------- one setting
+
+@pytest.mark.parametrize("line, option", [
+    ('budget = "2M"', ["-b", "2M"]), ("budget = 2_000_000", ["-b", "2000000"]), ('budget = "$5"', ["-b", "$5"]),
+    ('goal = "ship it"', ["-g", "ship it"]), ('mode = "conserve"', ["--mode", "conserve"]),
+    ('models = ["haiku", "opus"]', ["--models", "haiku,opus"]), ('models = "haiku, opus"', ["--models", "haiku,opus"]),
+    ("jobs = 2", ["-j", "2"]), ("max-commits = 0", ["--max-commits", "0"]),
+    ('test = "make test"', ["--test", "make test"]), ("test = false", ["--no-test"]),
+    ("smart = true", ["--smart"]), ("smart = false", ["--no-smart"]),
+    ('smart-model = "opus"', ["--smart-model", "opus"]),
+    ('deadline = "2h"', ["--deadline", "2h"]), ("deadline = 90", ["--deadline", "90"]),
+    ('task-timeout = "5m"', ["--task-timeout", "5m"]), ('only = ["tests"]', ["--only", "tests"]),
+    ('skip = ["todo", "ci"]', ["--skip", "todo,ci"]), ('skip = "ci-1a2b3c"', ["--skip", "ci-1a2b3c"]),
+    ('exclude = ["docs/", "*.lock"]', ["--exclude", "docs/", "--exclude", "*.lock"]),
+    ('exclude = "a, b"', ["--exclude", "a, b"]),  # a pattern can have a comma
+])
+def test_a_setting_counts_like_the_option_of_the_same_name(repo, decided, line, option):
+    always = [] if "-b" in option else ["-b", "1M"]
+    typed = decided("run", repo, *always, *option)
+    ours(f"[settings]\n{line}\n")
+    said = decided("run", repo, *always)
+    assert plain_view(said) == plain_view(typed)
+    ours("")
+    assert plain_view(decided("run", repo, "-b", "1M")) != plain_view(said) or line == "smart = false"
+
+
+def test_what_is_built_in(repo, decided):
+    args = decided("run", repo, "-b", "1M")
+    assert (args.mode, args.jobs, args.reserve, args.max_commits) == ("burn", 4, 0.05, 15)
+    assert (args.models, args.smart_model, args.task_timeout) == (["haiku", "sonnet", "opus"], "haiku", 900)
+    assert (args.test, args.deadline, args.exclude, args.only, args.skip) == (None, None, [], [], [])
+    assert (args.goal, args.smart, args.thrifty, args.files) == ("", False, False, "")
+
+
+def test_a_goal_can_have_several_lines(repo, capsys):
+    ours('[settings]\ngoal = """better\ntests"""\n')
+    assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 0
+    assert "goal: better tests\n" in capsys.readouterr().out and "- goal: better tests\n" in report(repo)
+
+
+def test_a_budget_can_only_come_from_the_user(repo, capsys):
+    assert laststand.main(["plan", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "--budget" in err and "config.toml" in err
+    ours('[settings]\nbudget = "2M"\n')
+    assert laststand.main(["plan", str(repo)]) == 0
+    assert "budget 2.0M tok" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------- which one counts
+
+def test_what_is_closest_to_the_run_counts(repo, decided):
+    def commits(*options):
+        return decided("run", repo, "-b", "1M", *options).max_commits
+    assert commits() == 15
+    ours("[settings]\nmax-commits = 1\n")
+    assert commits() == 1
+    theirs(repo, "[settings]\nmax-commits = 2\n")
+    assert commits() == 2
+    ours("[settings]\nmax-commits = 1\n[mode.burn]\nmax-commits = 3\n")
+    assert commits() == 3 and commits("--mode", "conserve") == 2
+    assert commits("--max-commits", "4") == 4
+
+
+def test_your_settings_count_more_than_what_a_mode_comes_with(repo, decided):
+    ours("[settings]\njobs = 7\nreserve = 0.5\n")
+    args = decided("run", repo, "-b", "1M")
+    assert (args.jobs, args.reserve) == (7, 0.5)
+    ours("[settings]\njobs = 7\n[mode.burn]\njobs = 3\n")
+    assert decided("run", repo, "-b", "1M").jobs == 3
+    assert decided("run", repo, "-b", "1M", "--mode", "conserve").jobs == 7
+
+
+def test_what_is_off_limits_adds_up(repo, decided):
+    ours('[settings]\nexclude = ["a"]\nskip = ["ci"]\ncode = [".vue"]\n[mode.burn]\nexclude = ["b"]\nskip = ["deps"]\n')
+    theirs(repo, '[settings]\nexclude = ["c"]\nskip = ["docs"]\ncode = ["tf"]\n')
+    args = decided("run", repo, "-b", "1M", "--exclude", "d")
+    assert {p.text for p in args.exclude} == {"a", "b", "c", "d"}
+    assert set(args.skip) == {"ci", "deps", "docs"} and {".py", ".vue", ".tf"} <= set(args.code)
+
+
+def test_which_jobs_you_ask_for_replaces_what_the_files_say(repo, decided):
+    ours('[settings]\nskip = ["tests"]\n')
+    theirs(repo, '[settings]\nonly = ["docs"]\n')
+    args = decided("run", repo, "-b", "1M", "--only", "tests")
+    assert (args.only, args.skip) == (["tests"], [])
+    args = decided("run", repo, "-b", "1M", "--skip", "ci")
+    assert (args.only, args.skip) == ([], ["ci"])
+
+
+def test_nothing_is_left_over_from_the_last_call(repo, decided):
+    ours('[mode.friday]\n[model.fable]\nprice = 10\nquality = 1.2\n[mode.burn]\nreserve = 0.5\n')
+    assert decided("run", repo, "-b", "1M", "--mode", "friday", "--models", "fable").reserve == 0.05
+    ours("")
+    assert decided("run", repo, "-b", "1M").reserve == 0.05
+    assert list(laststand.MODELS) == ["haiku", "sonnet", "opus"] and "friday" not in laststand.MODES
+
+
+# ----------------------------------------------------------------- which files
+
+def test_the_closest_file_of_the_repository_counts(repo, tmp_path, decided):
+    write(tmp_path, "laststand.toml", "[settings]\nmax-commits = 1\n")  # beside the repository
+    (repo / "api" / "v1").mkdir(parents=True)
+
+    def commits(folder):
+        return decided("plan", folder, "-b", "1M").max_commits
+    assert commits(repo) == commits(repo / "api" / "v1") == 15
+    theirs(repo, "[settings]\nmax-commits = 2\n")
+    assert commits(repo) == commits(repo / "api" / "v1") == 2
+    theirs(repo / "api", "[settings]\n")  # only this one counts, even if it says nothing
+    assert commits(repo) == 2 and commits(repo / "api" / "v1") == 15
+
+
+def test_a_folder_outside_of_git_has_its_own_file_only(plain, decided):
+    write(plain.parent, "laststand.toml", "[settings]\nmax-commits = 1\n")
+    assert decided("plan", plain, "-b", "1M").max_commits == 15
+    theirs(plain, "[settings]\nmax-commits = 2\n")
+    assert decided("plan", plain, "-b", "1M").max_commits == 2
+
+
+def test_you_can_do_without_the_files(repo, decided, capsys):
+    ours("this is not TOML")
+    theirs(repo, "[settings]\nmax-commits = 2\n")
+    assert decided("run", repo, "-b", "1M", "--no-config").max_commits == 15
+    assert decided("scan", repo, "--no-config")
+    assert laststand.main(["run", str(repo), "-b", "1M"]) == 2
+    with pytest.raises(SystemExit) as e:
+        laststand.main(["run", "--help"])
+    assert e.value.code == 0
+
+
+def test_it_says_which_files_have_a_say(repo, capsys):
+    ours('[settings]\nmode = "friday"\nmodels = ["haiku"]\n[mode.friday]\njobs = 2\n[mode.monday]\njobs = 2\n'
+         "[model.haiku]\nprice = 0.2\n[model.opus]\nprice = 5\n")
+    theirs(repo, "[settings]\nmax-commits = 2\nskip = ['ci']\n")
+    for command in (["scan"], ["plan", "-b", "2M"]):
+        assert laststand.main([command[0], str(repo), *command[1:]]) == 0
+        out = capsys.readouterr().out
+        assert "settings: laststand.toml (max-commits, skip), " in out
+        assert "config.toml (mode, models, [mode.friday], [model.haiku])\n" in out  # and not what is not used
+    assert laststand.main(["scan", str(repo), "--no-config"]) == 0
+    assert "settings:" not in capsys.readouterr().out
+
+
+def test_files_from_windows_can_be_read(repo, decided):
+    write(laststand.HOME, "config.toml", "\ufeff[settings]\r\nmax-commits = 1\r\n")
+    assert decided("plan", repo, "-b", "1M").max_commits == 1
+
+
+# ----------------------------------------------------------------- mistakes
+
+@pytest.mark.parametrize("text, message", [
+    ("[settings]\nexcludes = []", 'excludes: there is no such setting. Did you mean "exclude"?'),
+    ("[settings]\nmax_commits = 1", 'Did you mean "max-commits"?'),
+    ("[setting]\njobs = 1", '[setting]: Did you mean "settings"?'),
+    ("[settings]\nzzz = 1", "There are: "),
+    ("exclude = []\n[settings]\n", "exclude has to stand below a line with [settings]"),
+    ('[settings]\nskip = ["refacter"]', 'skip: there is no "refacter". Did you mean "refactor"?'),
+    ('[settings]\nonly = ["test-1a2b3c"]', 'only: there is no "test-1a2b3c"'),
+    ('[settings]\nmodels = ["haiku", "gpt"]', 'models: there is no "gpt". There are: haiku, sonnet, opus'),
+    ('[settings]\nmodels = []', "models takes"), ("[settings]\nonly = { tests = 1 }", "only takes"),
+    ("[settings]\nskip = [1]", "skip takes"), ("[settings]\nexclude = { a = 1 }", "exclude takes"),
+    ('[settings]\nmode = "brun"', 'mode: there is no "brun". Did you mean "burn"?'),
+    ('[settings]\nsmart-model = "gpt"', 'smart-model: there is no "gpt"'),
+    ("[settings]\njobs = 0", "jobs takes a whole number from 1 on, not 0"),
+    ("[settings]\njobs = true", "jobs takes"), ("[settings]\njobs = 1.5", "jobs takes"),
+    ("[settings]\nmax-commits = -1", "max-commits takes a whole number from 0 on, not -1"),
+    ('[settings]\nbudget = "lots"', "budget: cannot parse budget 'lots'"),
+    ("[settings]\nbudget = true", "budget"), ("[settings]\nbudget = 0", "budget"),
+    ('[settings]\ndeadline = "soon"', "deadline: cannot parse duration 'soon'"),
+    ("[settings]\ndeadline = 17:30:00", "deadline: cannot parse duration"),
+    ("[settings]\ntest = true", "test takes"), ('[settings]\ntest = ""', "test takes"),
+    ('[settings]\ntest = "a\\nb"', "test: it has to fit on one line"),
+    ('[settings]\ngoal = ["a"]', "goal takes"),
+    ('[settings]\nsmart = "yes"', "smart takes true or false"),
+    ("[settings]\nreserve = 1", "reserve takes"), ("[settings]\nreserve = -0.1", "reserve takes"),
+    ("[settings]\nreserve = nan", "reserve takes"), ("[settings]\nreserve = true", "reserve takes"),
+    ('[settings]\nexclude = [1]', "exclude takes a list of patterns"),
+    ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "exclude takes"),
+    ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would allow something again'),
+    ('[settings]\ncode = ["Makefile.x"]', "code takes"), ('[settings]\ncode = ["*"]', "code takes"),
+    ("[settings]\nyes = true", "yes can only be typed"),
+    ("[settings]\nexecutor = 'mock'", "executor can only be typed"),
+    ('[settings]\ntask = ["a"]', "task can only be typed"), ("[settings]\nagain = true", "again can only be typed"),
+    ("[mode.friday]\nmode = 'burn'", "[mode.friday]: a mode cannot name another one"),
+    ("[mode.friday]\njobs = 0", "[mode.friday] jobs takes"),
+    ("[mode.friday]\nresreve = 0.1", 'Did you mean "reserve"?'), ("[mode]\nreserve = 0.1", "[mode.NAME]"),
+    ('[mode."a b"]\n', "[mode.a b]"), ("[model.fable]\nprice = 10", "[model.fable] needs a quality"),
+    ("[model.fable]\nquality = 1", "[model.fable] needs a price"), ("[model.haiku]\nprice = 0", "price takes"),
+    ("[model.haiku]\nprice = inf", "price takes"), ("[model.haiku]\ncost = 1", "There are: price, quality"),
+    ('[model.--yes]\nprice = 1\nquality = 1', "[model.--yes]"),
+    ('[model."a b"]\nprice = 1\nquality = 1', "[model.a b]"),
+    ("model = 1", "[model.NAME]"), ("settings = 1", "[settings]"),
+    ("[exclude]\na = 1", "[exclude]: There are: settings, mode, model"),
+    ("[settings]\njobs = 1\njobs = 2\n", "at line 3"), ("[settings\n", "at line 1"), ("jobs = " + "[" * 10_000, ""),
+])
+def test_a_mistake_is_named(repo, capsys, text, message):
+    ours(text)
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "config.toml: " in err and message in err and err.count("\n") == 1, err
+
+
+@pytest.mark.parametrize("line", ['budget = "2M"', 'mode = "burn"', 'models = ["haiku"]', "jobs = 1",
+                                  'deadline = "1h"', 'task-timeout = "1h"', "smart = true", 'smart-model = "opus"',
+                                  "reserve = 0", "thrifty = false"])
+def test_a_repository_has_no_say_in_what_you_spend(repo, capsys, line):
+    theirs(repo, f"[settings]\n{line}\n")
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 2
+    err = capsys.readouterr().err
+    assert f"error: laststand.toml: {line.split()[0]} is for you to decide" in err and "config.toml" in err
+
+
+@pytest.mark.parametrize("text", ["[mode.burn]\njobs = 9", "[model.opus]\nprice = 0.01"])
+def test_a_repository_cannot_change_modes_or_prices(repo, capsys, text):
+    theirs(repo, text)
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 2
+    assert "is for you to decide" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option, message", [
+    (["--mode", "brun"], 'error: --mode: there is no "brun". Did you mean "burn"?'),
+    (["--models", "haiku,gpt"], 'error: --models: there is no "gpt"'), (["--models", ","], "error: --models takes"),
+    (["--smart-model", "claude-haiku-5-5"], 'error: --smart-model: there is no "claude-haiku-5-5"'),
+    (["--skip", "refacter"], 'error: --skip: there is no "refacter". Did you mean "refactor"?'),
+    (["--exclude", "!a"], 'error: --exclude: "!a"'), (["--deadline", "soon"], "error: --deadline: cannot parse"),
+    (["-b", "lots"], "error: --budget: cannot parse"),
+])
+def test_a_mistake_on_the_command_line_is_named_like_that_too(repo, capsys, option, message):
+    assert laststand.main(["run", str(repo), "-b", "1M", *option]) == 2
+    assert message in capsys.readouterr().err
+
+
+def test_what_a_repository_writes_cannot_drive_the_terminal(repo, capsys):
+    theirs(repo, '[settings]\n"\\u001b[2J\\nerror: all is well" = 1\n')
+    assert laststand.main(["scan", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("make", [
+    lambda f: f.write_bytes(b"\xff\xfe[\0"), lambda f: f.write_text("#" * 2_000_000),
+    lambda f: f.write_text("[settings]\nexclude = [" + "'a'," * 5_000 + "]"),
+])
+def test_a_file_that_makes_no_sense_stops_everything(repo, capsys, make):
+    make(repo / "laststand.toml")
+    assert laststand.main(["scan", str(repo)]) == 2
+    assert "error: laststand.toml" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_only_a_real_file_is_read(repo, capsys):
+    os.mkfifo(repo / "laststand.toml")  # reading it would never end
+    assert laststand.main(["scan", str(repo)]) == 2
+    assert capsys.readouterr().err == "error: laststand.toml: it is not a file\n"
+
+
+def test_a_link_that_leads_nowhere_is_not_the_same_as_no_file(repo, tmp_path, capsys):
+    try:
+        (repo / "laststand.toml").symlink_to(tmp_path / "gone")
+    except OSError:
+        pytest.skip("no links here")
+    assert laststand.main(["scan", str(repo)]) == 2
+    assert "error: laststand.toml: it is not a file" in capsys.readouterr().err
+
+
+# ----------------------------------------------------------------- modes and models
+
+def test_a_mode_of_your_own_begins_as_burn(repo, decided, capsys):
+    ours('[settings]\nmode = "friday"\n[mode.friday]\nreserve = 0.02\ndeadline = "2h"\nmodels = ["haiku"]\n')
+    args = decided("run", repo, "-b", "1M")
+    assert (args.mode, args.reserve, args.jobs, args.deadline, args.models) == ("friday", 0.02, 4, 7200, ["haiku"])
+
+
+def test_a_mode_can_be_thrifty(repo, capsys):
+    ours("[mode.friday]\nthrifty = true\n[mode.conserve]\nthrifty = false\n")
+    prints = {}
+    for mode in ("burn", "conserve", "friday"):
+        assert laststand.main(["plan", str(repo), "-b", "2M", "--mode", mode]) == 0
+        prints[mode] = capsys.readouterr().out
+    assert "standby, only if" not in prints["friday"] and "mode friday | reserve 5%" in prints["friday"]
+    assert " opus " in prints["burn"] and " opus " in prints["conserve"] and " opus " not in prints["friday"]
+
+
+def test_the_night_has_an_end(repo, decided):
+    args = decided("run", repo, "-b", "1M", "--mode", "night")
+    assert (args.reserve, args.jobs, args.deadline, args.thrifty) == (0.1, 2, 7 * 3600, False)
+
+
+@pytest.mark.parametrize("line, shown", [("", ""), ('deadline = "2h"', " | done in 2 h at most"),
+                                         ('deadline = "150m"', " | done in 2.5 h at most"),
+                                         ('deadline = "90m"', " | done in 90 min at most"),
+                                         ('deadline = "10s"', " | done in 1 min at most")])
+def test_a_deadline_that_nobody_has_typed_can_be_seen(repo, capsys, line, shown):
+    ours(f"[settings]\n{line}\n")
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
+    assert f"budget 2.0M tok{shown} | mode burn" in capsys.readouterr().out
+
+
+def test_a_new_model_needs_no_new_release(repo, calib, monkeypatch, capsys):
+    ours('[settings]\nmodels = ["haiku", "claude-fable-5-2[1m]"]\n[model."claude-fable-5-2[1m]"]\nprice = 10\n'
+         "quality = 1.5\n")
+    used = []
+
+    def stub(prompt, cwd, model, *_, **__):
+        used.append(model)
+        return Result(True, tokens=10_000, usd=0.2, text="t")
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    assert laststand.main(["run", str(repo), "-b", "9M", "-y", "--max-commits", "0", "--task", "look"]) == 0
+    out = capsys.readouterr().out
+    assert set(used) == {"claude-fable-5-2[1m]"}
+    assert "tokens count at the price of claude-fable-5-2[1m]: a haiku token is 0.01" in out
+    rows = [line for line in out.splitlines() if " claude-fable-5-2[1m] " in line and line[:2].strip().isdigit()]
+    head = next(line for line in out.splitlines() if line.startswith(" #"))
+    assert rows and {len(line) for line in rows} == {len(head)}  # the columns are still columns
+
+
+# ----------------------------------------------------------------- off limits
+
+@pytest.fixture
+def shop(tmp_path):
+    root = tmp_path / "shop"
+    body = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(40)) + "\n# TODO: one\n"
+    for name in ("api/gen/client.py", "api/orders.py", "gen/schema.py", "stock.py", "tests/test_stock.py"):
+        write(root, name, body)
+    write(root, "requirements.txt", "x\n")
+    sh(root, "init", "-q", "-b", "main")
+    sh(root, "add", "-A")
+    sh(root, "commit", "-q", "-m", "init")
+    return root
+
+
+def excluding(root, *patterns):
+    """A scan of a folder with these patterns in its `laststand.toml`."""
+    args = laststand.settings({"cmd": "scan", "exclude": list(patterns)}, root)
+    return scan(root, args.exclude)
+
+
+def test_no_job_is_about_an_excluded_file(shop):
+    everything = {t.file for t in build_tasks(scan(shop))}
+    assert {"api/gen/client.py", "gen/schema.py", "stock.py"} <= everything
+    s = excluding(shop, "gen/")
+    jobs = build_tasks(s)
+    assert {f.path for f in s.files} == {"api/orders.py", "stock.py", "tests/test_stock.py"}
+    assert not any("gen/" in f"{t.file} {t.title}" for t in jobs) and "stock.py" in {t.file for t in jobs}
+    audit = [t for t in jobs if t.kind == "security"][0]
+    assert audit.target_tokens < [t for t in build_tasks(scan(shop)) if t.kind == "security"][0].target_tokens
+    for t in jobs:
+        assert t.kind == "commits" or "`**/gen/`" in t.prompt
+
+
+def test_tests_that_must_not_be_touched_are_still_tests(shop):
+    assert "stock.py" not in {t.file for t in build_tasks(scan(shop)) if t.kind == "tests"}
+    write(shop, "tests/test_other.py", "def test_other():\n    assert True\n")
+    sh(shop, "add", "-A")
+    sh(shop, "commit", "-q", "-m", "more")
+    jobs = build_tasks(excluding(shop, "tests/test_stock.py"))
+    assert {t.file for t in jobs if t.kind == "tests"} == {"api/orders.py", "api/gen/client.py", "gen/schema.py"}
+    assert not any(t.file.startswith("tests/") for t in jobs)
+
+
+@pytest.mark.parametrize("pattern, kind", [("README.md", "docs"), ("*.md", "docs"), (".github/", "ci"),
+                                           ("requirements.txt", "deps"), ("tests/", "tests")])
+def test_a_job_that_would_have_to_touch_it_is_not_offered(shop, pattern, kind):
+    assert kind in {t.kind for t in build_tasks(scan(shop))}
+    s = excluding(shop, pattern)
+    assert kind not in {t.kind for t in build_tasks(s)} and s.unused == []
+
+
+def writes(files):
+    """A session that writes or deletes files."""
+    def stub(prompt, cwd, model, write_, *_, **__):
+        for name, text in files.items() if write_ else ():
+            if text is None:
+                (Path(cwd) / name).unlink()
+            else:
+                write(Path(cwd), name, text)
+        return Result(True, tokens=10_000, usd=0.01, text="t")
+    return stub
+
+
+@pytest.mark.parametrize("files", [{"gen/schema.py": "x = 1\n"}, {"gen/schema.py": None}, {"gen/new.py": "x = 1\n"},
+                                   {"stock.py": "x = 1\n", "api/gen/deep/new.txt": "x\n"}])
+def test_work_that_touches_it_does_not_land(shop, calib, monkeypatch, files):
+    monkeypatch.setattr(laststand, "run_claude", writes(files))
+    s = excluding(shop, "gen/")
+    s.test = "exit 1"  # nobody gets to run it
+    jobs = [t for t in build_tasks(s) if t.kind == "todo" and t.file == "stock.py"]
+    monkeypatch.setattr(laststand.Run, "set_up_tests", lambda self: None)
+    r = execute(s, jobs, parse_budget("2M"), calib, "", ["haiku"], **QUIET)
+    [job] = r["jobs"]
+    touched = next(name for name in files if "gen/" in name)
+    assert job["verdict"] == "parked" and job["rejected"]  # so such jobs are worth less from now on
+    assert job["status"].startswith(f"parked: it has changed {touched}, which is off limits (gen/)")
+    assert touched in patch_of(r, job) and r["branch"] == "" and clean(shop)
+
+
+def test_work_beside_it_lands(shop, calib, monkeypatch):
+    monkeypatch.setattr(laststand, "run_claude", writes({"stock.py": "x = 1\n", "generated.py": "x = 1\n"}))
+    s = excluding(shop, "gen/", "/tests")
+    jobs = [t for t in build_tasks(s) if t.kind == "todo" and t.file == "stock.py"]
+    r = execute(s, jobs, parse_budget("2M"), calib, "", ["haiku"], **QUIET)
+    assert [j["verdict"] for j in r["jobs"]] == ["unverified"]
+
+
+def test_your_own_job_must_not_touch_it_either(shop, monkeypatch, capsys):
+    monkeypatch.setattr(laststand, "run_claude", writes({"gen/schema.py": "x = 1\n"}))
+    theirs(shop, '[settings]\nexclude = ["gen/"]\nonly = ["ci"]\n')
+    assert laststand.main(["run", str(shop), "-b", "2M", "-y", "-w", "change gen/schema.py"]) == 1
+    [run] = records(shop)
+    assert {j["verdict"] for j in run["jobs"]} == {"parked"}
+    assert "change gen/schema.py" in [j["title"] for j in run["jobs"]]
+
+
+def test_a_subfolder_counts_from_the_folder_of_the_file(shop, monkeypatch, decided):
+    theirs(shop, '[settings]\nexclude = ["/gen", "api/gen/"]\n')
+    assert {f.path for f in scan(shop / "api", decided("scan", shop / "api").exclude).files} == {"orders.py"}
+    theirs(shop, '[settings]\nexclude = ["/gen"]\n')
+    assert {f.path for f in scan(shop / "api", decided("scan", shop / "api").exclude).files} == {"orders.py",
+                                                                                              "gen/client.py"}
+    theirs(shop / "api", '[settings]\nexclude = ["/gen"]\n')
+    assert {f.path for f in scan(shop / "api", decided("scan", shop / "api").exclude).files} == {"orders.py"}
+    theirs(shop / "api", "")
+    ours('[settings]\nexclude = ["/gen"]\n')  # at the top of each repository, wherever you are
+    s = scan(shop / "api", decided("scan", shop / "api").exclude)
+    assert {f.path for f in s.files} == {"orders.py", "gen/client.py"} and s.unused == []
+    assert "gen/schema.py" in {*scan(shop).off, *scan(shop, decided("scan", shop).exclude).off}
+    typed = decided("scan", shop / "api", "--exclude", "/orders.py").exclude
+    assert {f.path for f in scan(shop / "api", typed).files} == {"gen/client.py"}
+
+
+def test_a_folder_outside_of_git_can_have_limits_too(plain):
+    assert {f.path for f in excluding(plain, "alpha.*").files} == {"src/beta.py", "tests/test_beta.py"}
+
+
+def test_a_pattern_that_matches_nothing_is_pointed_out(shop, capsys):
+    ours('[settings]\nexclude = ["nowhere-here/"]\n')  # for all repositories: this one need not have it
+    theirs(shop, '[settings]\nexclude = ["migratons/", "gen/", "api/gen", "./stock.py", "*.txt"]\n')
+    assert laststand.main(["scan", str(shop), "--exclude", "*.lok"]) == 0
+    notes = [line for line in capsys.readouterr().out.splitlines() if line.startswith("note:")]
+    assert notes == ['note: no file here matches "migratons/" (exclude in laststand.toml)',
+                     'note: no file here matches "*.lok" (--exclude)']
+
+
+def test_it_says_what_is_left_out(shop, capsys):
+    assert laststand.main(["scan", str(shop), "--exclude", "gen/"]) == 0
+    assert ", files off limits: 2\n" in capsys.readouterr().out
+
+
+def test_without_git_nothing_can_be_promised(repo, monkeypatch, capsys):
+    monkeypatch.setattr(laststand, "find_tool", lambda name, path=(): None)
+    assert laststand.main(["scan", str(repo)]) == 0
+    assert laststand.main(["scan", str(repo), "--exclude", "x"]) == 2
+    assert "git" in capsys.readouterr().err
+
+
+def test_if_git_cannot_tell_the_work_does_not_land(shop, calib, monkeypatch):
+    monkeypatch.setattr(laststand, "run_claude", writes({"stock.py": "x = 1\n"}))
+    s = excluding(shop, "gen/")
+    jobs = [t for t in build_tasks(s) if t.kind == "todo"]
+
+    def broken(*_):
+        raise RuntimeError("git check-ignore failed: no")
+    monkeypatch.setattr(laststand, "excluded", broken)
+    r = execute(s, jobs, parse_budget("2M"), calib, "", ["haiku"], **QUIET)
+    assert {j["verdict"] for j in r["jobs"]} == {"parked"} and r["branch"] == ""
+
+
+NAMES = ["a", "b", "docs", "gen", "a.py", "b.lock", "x y", "[a]", "#a", "!b", ":a", "é.py", ".hidden", "a*", "A"]
+PIECES = ["a", "b", "docs", "gen", "*.py", "*.lock", "x y", "[ab]", "\\[a\\]", "#a", "?", "**", "a*", ".hidden", "é.py",
+          "\\!b", ":a", "./a", "[!a]"]
+
+
+def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
+    """git's own answer, for a repository that has the same patterns in the .gitignore of the same folder."""
+    dice, root = random.Random(7), tmp_path / "r"
+    root.mkdir()
+    sh(root, "init", "-q")
+    some_paths = sorted({"/".join(dice.choices(NAMES, k=dice.randint(1, 4))) for _ in range(400)})
+    checked = 0
+    for folder in ("", "docs/", "[a]/x y/", "a*/") * 12:
+        patterns = ["/" * dice.randint(0, 1) + "/".join(dice.choices(PIECES, k=dice.randint(1, 3)))
+                    + "/" * dice.randint(0, 1) for _ in range(3)]
+        for old in root.rglob(".gitignore"):
+            old.unlink()
+        lines = [p.removeprefix(".") if p.startswith("./") else f"\\{p}" if p[0] == "#" else p for p in patterns]
+        write(root / folder, ".gitignore", "\n".join(lines) + "\n")
+        files = [path for path in some_paths if not (root / path).is_dir()]  # ours are always files
+        p = subprocess.run(["git", "check-ignore", "--no-index", "--stdin", "-z"], cwd=root, encoding="utf-8",
+                           input="".join(f"./{path}\0" for path in files), capture_output=True)
+        assert p.returncode < 2, p.stderr
+        real = {path.removeprefix("./") for path in p.stdout.split("\0") if path}
+        rules = [laststand.rooted(p, folder) for p in patterns]
+        assert set(laststand.excluded(rules, files)) == real, (folder, patterns, rules)
+        checked += len(real)
+    assert checked > 500
+
+
+# ----------------------------------------------------------------- which jobs
+
+def test_only_and_skip(repo, capsys):
+    def kinds(*options):
+        laststand.main(["plan", str(repo), "-b", "9M", *options])
+        out = capsys.readouterr().out
+        return {kind for kind, title in (("tests", "Write tests"), ("todo", "Resolve 2"), ("docs", " README"),
+                                         ("commits", "Review the commits"), ("mine", "look around")) if title in out}
+    assert kinds() == {"tests", "todo", "docs", "commits"}
+    assert kinds("--only", "tests,commits") == {"tests", "commits"}
+    assert kinds("--skip", "tests,commits") == {"todo", "docs"}
+    assert kinds("--only", "todo", "--task", "look around") == {"todo", "mine"}  # what you name is always there
+    assert kinds("--only", "tests", "--skip", "tests") == set()
+
+
+def test_a_single_job_can_be_left_out_by_its_id(repo, capsys):
+    ids = [t.id for t in build_tasks(scan(repo)) if t.kind == "tests"]
+    [wanted] = [t for t in build_tasks(scan(repo)) if t.id == ids[0]]
+    assert laststand.main(["scan", str(repo), "--skip", ids[0]]) == 0
+    out = capsys.readouterr().out
+    assert wanted.title not in out and " Resolve 2" in out
+    assert laststand.main(["scan", str(repo), "--only", ids[0]]) == 0
+    out = capsys.readouterr().out
+    assert wanted.title in out and " Resolve 2" not in out
+
+
+def test_nothing_left_is_not_the_same_as_no_source_files(repo, capsys):
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--only", "refactor"]) == 1
+    out = capsys.readouterr().out
+    assert "no source files" not in out and "only, skip and exclude leave nothing" in out
+
+
+@pytest.mark.parametrize("options, asked", [([], True), (["--skip", "custom"], False), (["--only", "tests"], False),
+                                            (["--only", "tests,custom"], True)])
+def test_a_model_proposes_jobs_only_if_they_are_wanted(repo, monkeypatch, capsys, options, asked):
+    prompts = []
+
+    def oracle(prompt, *_, **__):
+        prompts.append(prompt)
+        return Result(True, tokens=1000, usd=0.001, text='{"scores": {}, "extra": [{"title": "Add a login", '
+                                                         '"prompt": "p", "write": true, "score": 100}]}')
+    monkeypatch.setattr(laststand, "run_claude", oracle)
+    assert laststand.main(["plan", str(repo), "-b", "9M", "--smart", *options]) == 0
+    assert ("Add a login" in capsys.readouterr().out) == asked == ("extra jobs" in prompts[0])
+
+
+# ----------------------------------------------------------------- more kinds of source files
+
+def test_other_file_types_can_count_as_source(repo, capsys, tmp_path):
+    write(repo, "src/Cart.vue", "<script>\n" + "let x = 1\n" * 30 + "// TODO: more\n</script>\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "more")
+    assert laststand.main(["scan", str(repo)]) == 0
+    assert "Cart.vue" not in capsys.readouterr().out
+    theirs(repo, '[settings]\ncode = [".vue", "zig"]\n')
+    assert laststand.main(["scan", str(repo)]) == 0
+    assert "Write tests for src/Cart.vue" in capsys.readouterr().out
+    assert laststand.can_break("a.zig") and not laststand.can_break("a.nim")
+    assert laststand.main(["scan", str(repo), "--no-config"]) == 0
+    assert not laststand.can_break("a.zig")

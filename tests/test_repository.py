@@ -2,6 +2,7 @@
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,46 @@ def test_documented_costs_and_worths_are_the_ones_in_the_code():
     for name, kind in laststand.KINDS.items():
         cells = [cell.strip().replace(",", "") for cell in rows[name].split("|")]
         assert [float(x) for x in cells[-3:]] == [kind.value, kind.tokens, kind.per_token], name
+
+
+SETTINGS_PAGE = (ROOT / "docs" / "settings.md").read_text(encoding="utf-8")
+
+
+def table(page, heading):
+    """The cells of the table below a heading, by what is in the first one."""
+    rows = re.findall(r"^\| `([\w-]+)` \|(.*)\|$", page.split(f"\n## {heading}\n")[1].split("\n## ")[0], re.M)
+    return {name: [cell.strip() for cell in rest.split(" | ")] for name, rest in rows}
+
+
+def test_every_setting_is_documented_with_what_it_is_by_default():
+    rows, built_in = table(SETTINGS_PAGE, "All settings"), laststand.start_over()
+    assert set(rows) == set(laststand.SETTINGS)
+    assert [name for name in rows if rows[name][1] == "yes"] == list(laststand.FOR_REPOSITORIES)
+    assert {rows[name][1] for name in rows} == {"yes", "no"}
+    for name, (*_, unless) in rows.items():
+        if unless.startswith("`"):
+            assert tomllib.loads(f"it = {unless.strip('`')}")["it"] == built_in[name], name
+        else:
+            assert not built_in.get(name) or name == "code", name
+
+
+def test_every_mode_is_documented_with_its_settings():
+    rows = table(SETTINGS_PAGE, "Modes")
+    assert set(rows) == set(laststand.MODES)
+    for name, (_, reserve, jobs, more) in rows.items():
+        said = f"reserve = {reserve}\njobs = {jobs}\n{more}".replace("`", "")
+        assert tomllib.loads(said) == laststand.MODES[name], name
+
+
+@pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE)
+                                     for block in re.findall(r"^```toml\n(.*?)^```$", page, re.M | re.S)])
+def test_the_examples_of_settings_can_be_copied(repo, capsys, example):
+    yours = any(word in example for word in ("[mode.", "[model.", "models ="))
+    file = laststand.HOME / "config.toml" if yours else repo / "laststand.toml"
+    file.parent.mkdir(exist_ok=True)
+    file.write_text(example, encoding="utf-8")
+    assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
+    assert file.name in capsys.readouterr().out or "[settings]" not in example
 
 
 # An address of a file in this repository, for pages that are also read in other places

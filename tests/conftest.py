@@ -38,6 +38,7 @@ def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
+    laststand.start_over()  # without the settings of the test before
     monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
     monkeypatch.setenv("LASTSTAND_HOME", str(tmp_path / "home"))  # for tests that start it as a program
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-gitconfig"))  # not the developer's own settings

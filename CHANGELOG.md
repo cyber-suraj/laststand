@@ -24,6 +24,16 @@ settled.
   it was about has changed. `scan` lists such jobs with the reason, and `--again` offers them all.
 - **laststand learns what is worth it here.** Kinds of jobs whose work passes your tests, or that you merge, are worth
   more in the next plan. Those whose work fails them, or that you throw away, are worth less.
+- **Settings files.** `laststand.toml` in a repository says what is worth doing there, and `~/.laststand/config.toml`
+  holds your own defaults. A repository has no say in what you spend. See
+  [Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md).
+- **Files can be off limits.** No job is offered for what `--exclude` names, in the same way as a `.gitignore`. Work
+  that has changed such a file all the same does not land.
+- `--only` and `--skip` choose the kinds of jobs, or single ones by their ids.
+- **Your own models and modes.** `[model.NAME]` in your settings adds a model with its price, and `[mode.NAME]` gives a
+  name to a set of options. A new release of laststand is not needed for either.
+- `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
+- More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.
 - `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
   of the budget goes to better models and to reports.

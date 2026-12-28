@@ -1,0 +1,145 @@
+# Settings
+
+You can set for good what you would otherwise type each time. There are two files, both in
+[TOML](https://toml.io), and you need neither.
+
+**`laststand.toml`, in the repository**, for everybody who works on it. It says what is worth doing there:
+
+```toml
+[settings]
+exclude = ["*.lock", "/docs/api/", "migrations/"]  # no job may change these
+skip = ["ci"]                                      # we have that elsewhere
+code = [".vue"]                                    # these are source files, too
+max-commits = 8                                    # what we get reviewed in a day
+```
+
+**`~/.laststand/config.toml`**, for you, in all repositories. It can say how much to spend as well:
+
+```toml
+[settings]
+models = ["haiku", "opus"]
+exclude = ["*.min.js"]
+
+[mode.friday]        # laststand run --mode friday
+budget = "2M"
+deadline = "3h"
+reserve = 0.02
+```
+
+The plan names each file that has a say, and what it sets:
+
+```
+settings: laststand.toml (exclude, skip), ~/.laststand/config.toml (models, exclude, [mode.friday])
+```
+
+`--no-config` reads neither.
+
+## All settings
+
+They go by the names of the options, without the dashes in front.
+
+| Setting | Takes | In a repository | Unless you say otherwise |
+|---|---|---|---|
+| `budget` | tokens or dollars: `"2M"`, `500_000`, `"$5"` | no | none, a run needs one |
+| `deadline` | a duration: `"45m"`, `"2h"` | no | none |
+| `mode` | the name of [a mode](#modes) | no | `"burn"` |
+| `models` | a list of [models](#models) | no | `["haiku", "sonnet", "opus"]` |
+| `jobs` | how many jobs may run at a time | no | what the mode says |
+| `reserve` | the part of the budget that is never planned, such as `0.05` | no | what the mode says |
+| `thrifty` | `true`: buy only what is good value, as conserve mode does | no | what the mode says |
+| `task-timeout` | a duration, for a single job | no | `"15m"` |
+| `goal` | a text | no | `""` |
+| `test` | the command that runs the tests, or `false` for none | no | laststand looks for it |
+| `smart` | `true`: a model scores the jobs against your goal | no | `false` |
+| `smart-model` | the model for that | no | `"haiku"` |
+| `max-commits` | how many commits a run may make | yes | `15` |
+| `only` | a list of [kinds of jobs](#which-jobs) | yes | all kinds |
+| `skip` | a list of kinds of jobs | yes | none |
+| `exclude` | a list of [patterns](#off-limits) | yes | none |
+| `code` | a list of file types that count as source, besides those that do anyway | yes | none |
+
+A repository has no say in what you spend. If its file sets something else than the last five, laststand stops and
+tells you. `--yes`, `--again`, `--why`, `--executor`, `--task` and `--write-task` can only be typed.
+
+## Which one counts
+
+What you type counts most. Then comes your table for the mode that runs, such as `[mode.burn]`, then the file of the
+repository, then your own `[settings]`, and last what is built in.
+
+`exclude`, `skip` and `code` add up instead. What one file puts off limits, nothing else can allow again. There is one
+exception: with `--only` or `--skip` you have named the jobs yourself, so the lists in both files do not count.
+
+A repository has one file. If you run laststand for a folder further down, the closest `laststand.toml` above it
+counts, and the others do not.
+
+## Off limits
+
+`exclude` is for files that no job may change: generated code, lock files, a part that somebody else looks after. The
+patterns mean the same as in a `.gitignore`, because git does the matching:
+
+- `*.lock` and `generated/` match at any depth.
+- `/generated/` and `docs/api` begin at the folder of the file that they stand in. In your own file, that is the top
+  of each repository, and with `--exclude` it is the folder that you name.
+- What begins with a `!` is refused. A list of what is off limits should not get shorter towards the end.
+
+This is what they do:
+
+- No job is about such a file. A job that could do nothing else is left out: there is no job for a README that is off
+  limits, and if all tests are, no job writes more of them.
+- Each job is told. But a model can overlook that, so laststand checks the work before it lands. Work that has changed,
+  added or deleted such a file is parked: you get it as a patch, and it is not on the branch. That goes for your own
+  jobs as well.
+- A pattern that matches nothing is pointed out, because it may be mistyped. The ones in your own file are not, since
+  they are for all repositories.
+
+Jobs can still *read* these files. To keep something from being read, do not commit it. See
+[what a job can read](../SECURITY.md#what-it-does-about-it).
+
+## Which jobs
+
+`only` and `skip` take the kinds in [this table](how-it-works.md#jobs), such as `tests` or `security`. Both also take a
+single job, by the id that `laststand scan` prints in front of it:
+
+```sh
+laststand run -b 1M --only tests,todo
+laststand run -b 1M --skip bughunt-4da047
+```
+
+`commits` is the review at the end of a run, and `custom` stands for the jobs that `--smart` proposes. The ones that
+you type, with `--task` and `--write-task`, always run.
+
+## Modes
+
+A mode is a set of settings with a name. Three are built in:
+
+| Mode | For | `reserve` | `jobs` | and |
+|---|---|---|---|---|
+| `burn` | a budget that expires | `0.05` | `4` | |
+| `night` | the same, while you sleep | `0.1` | `2` | `deadline = "7h"` |
+| `conserve` | a budget that runs low | `0.2` | `1` | `thrifty = true` |
+
+In your own file, `[mode.burn]` changes one of them, and any other name makes a new one. It begins as a copy of `burn`,
+and it can have all settings except `mode`.
+
+## Models
+
+`[model.NAME]` tells laststand about a model, by the name that you would give to `claude --model`:
+
+```toml
+[model."claude-fable-5-2[1m]"]
+price = 10     # dollars for a million input tokens
+quality = 1.3  # 1 is Opus
+
+[model.haiku]  # changes only what it names
+quality = 0.7
+```
+
+The price is where the first estimates come from. What jobs have really cost corrects them soon, and that comes from
+Claude Code. The quality scales what the work of this model is worth: Opus has 1, Sonnet 0.85 and Haiku 0.6. These are
+our guesses. A new model needs both numbers, and has to stand in `models` before a plan can choose it. In tokens, a
+budget is always measured in those of the dearest model there.
+
+## Mistakes
+
+If there is a mistake in a file, laststand does not start (exit code 2). It says where the mistake is, and what may be
+meant. It never goes on without a setting that it did not understand, because that could have been what is off limits.
