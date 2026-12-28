@@ -239,7 +239,7 @@ def test_paid_usage_that_begins_with_the_last_response_ends_the_run_but_spares_t
     fake_claude("over")
     assert laststand.main(["run", str(repo), "-b", "2M", "-w", "write it", "-y", "-j", "1"]) == 1
     [run] = records(repo)
-    assert [j["status"] for j in run["jobs"]] == ["ok (committed)"]
+    assert [j["status"] for j in run["jobs"]] == ["ok (committed, not tested)"]
     assert run["stop"] == "stopped: " + laststand.OVERAGE
 
 

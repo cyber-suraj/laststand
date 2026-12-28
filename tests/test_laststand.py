@@ -421,7 +421,7 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     assert not list(repo.glob("gen_*.py"))
     subjects = sh(repo, "log", "--format=%s", f"main..{r['branch']}").splitlines()
     assert len(subjects) == sum(calls) and all(x.startswith("laststand: ") for x in subjects)
-    assert sum("(committed)" in j["status"] for j in r["jobs"]) == sum(calls)
+    assert sum("(committed" in j["status"] for j in r["jobs"]) == sum(calls)
     assert len(Calibration(path=calib.path).rows) == len(calls)
 
 
@@ -704,7 +704,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(pkg)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)"
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)"
     assert r["branch"] and r["branch"] in sh(top, "branch", "--list", "laststand*")
     assert sh(top, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert (top / "keep.txt").read_text() == "keep\n"
@@ -717,7 +717,7 @@ def test_existing_branch_named_laststand_does_not_crash(repo, calib, monkeypatch
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == "ok (committed)"
+    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == "ok (committed, not tested)"
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
 
 
@@ -789,7 +789,7 @@ def test_commits_do_not_go_through_the_repos_hooks_or_signing(repo, calib, monke
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)" and r["branch"]
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and r["branch"]
     assert not (repo.parent / "hooks-ran").exists()
 
 
@@ -807,7 +807,7 @@ def test_a_job_that_edits_a_tracked_hook_cannot_get_it_executed(repo, calib, mon
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)" and not (repo.parent / "pwned").exists()
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and not (repo.parent / "pwned").exists()
 
 
 def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(repo, calib, monkeypatch):

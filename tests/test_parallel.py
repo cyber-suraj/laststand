@@ -204,7 +204,7 @@ def test_the_work_of_all_jobs_ends_up_on_one_branch(repo, calib, monkeypatch):
     Team(monkeypatch, 3, job)
     before = picture(repo)
     r = run(repo, calib, edits(*"abcdef"), 3)
-    assert set(statuses(r).values()) == {"ok (committed)"}
+    assert set(statuses(r).values()) == {"ok (committed, not tested)"}
     commits = sh(repo, "log", "--format=%s %P", "--name-only", f"main..{r['branch']}").replace("\n\n", " ").splitlines()
     assert len(commits) == 6 and all(len(c.split()) == 5 for c in commits), commits  # one parent and one file each
     assert {c.split()[-1] for c in commits} == {f"{i}.py" for i in range(1, 7)}
@@ -237,13 +237,13 @@ def two(repo, calib, monkeypatch, one, other):
 def test_changes_in_different_places_of_a_file_are_put_together(repo, calib, monkeypatch):
     r = two(repo, calib, monkeypatch, first_line, last_line)
     text = sh(repo, "show", f"{r['branch']}:{ALPHA.as_posix()}")
-    assert text.startswith("# first\ndef f0") and text.endswith("# last") and "failed" not in str(statuses(r))
+    assert text.startswith("# first\ndef f0") and text.endswith("# last") and "parked" not in str(statuses(r))
     assert "# last" in sh(repo, "log", "-p", r["branch"])
 
 
 def test_the_same_change_twice_is_no_conflict(repo, calib, monkeypatch):
     r = two(repo, calib, monkeypatch, same_new_file, same_new_file)
-    assert sorted(statuses(r).values()) == ["ok (committed)", "ok (nothing to commit)", "ok (nothing to commit)"]
+    assert sorted(statuses(r).values()) == ["ok (committed, not tested)", "ok (nothing to commit)", "ok (nothing to commit)"]
 
 
 def other_first_line(folder):
@@ -263,10 +263,10 @@ def binary(content):
 def test_a_change_that_no_longer_fits_is_kept_as_a_patch(repo, calib, monkeypatch, one, other):
     """Only that job has failed. Its patch has its own changes, not the reverse of what others did meanwhile."""
     r = two(repo, calib, monkeypatch, one, other)
-    ok, failed = sorted(statuses(r).values())[1], sorted(statuses(r).values())[0]
-    assert len(r["jobs"]) == 3 and ok == "ok (committed)", statuses(r)
-    assert failed.startswith("failed: another job has changed src/alpha.py meanwhile (its changes: out/")
-    [job] = [j for j in r["jobs"] if j["status"] == failed]
+    ok, _, parked = sorted(statuses(r).values())
+    assert ok == "ok (committed, not tested)", statuses(r)
+    assert parked.startswith("parked: another job has changed src/alpha.py meanwhile (its changes: out/")
+    [job] = [j for j in r["jobs"] if j["status"] == parked]
     sh(repo, "apply", "--check", str(next(laststand.state_dir(repo).glob(f"out/*{job['id']}.patch"))))
     assert patch_of(r, job).count("diff --git") == 1 and clean(repo) and only_checkout(repo)
 
@@ -278,8 +278,8 @@ def test_a_file_that_must_not_be_merged_line_by_line_is_not(repo, calib, monkeyp
     sh(repo, "add", "-A")
     sh(repo, "commit", "-q", "-m", "rules")
     r = two(repo, calib, monkeypatch, first_line, last_line)
-    failed = [s for s in statuses(r).values() if s.startswith("failed: another job has changed src/alpha.py meanwhile")]
-    assert len(failed) == (0 if fits else 1) and len(r["jobs"]) == 3
+    parked = [s for s in statuses(r).values() if s.startswith("parked: another job has changed src/alpha.py meanwhile")]
+    assert len(parked) == (0 if fits else 1) and len(r["jobs"]) == 3
 
 
 def test_new_files_outside_of_a_sparse_checkout_are_put_together(repo, calib, monkeypatch):
@@ -290,7 +290,7 @@ def test_new_files_outside_of_a_sparse_checkout_are_put_together(repo, calib, mo
     sh(repo, "sparse-checkout", "set", "--cone", "--sparse-index", "src")
     r = two(repo, calib, monkeypatch, lambda f: write(f, "far/1.py"), lambda f: write(f, "far/2.py"))
     files = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
-    assert {"far/old.py", "far/1.py", "far/2.py"} <= set(files) and "failed" not in str(statuses(r))
+    assert {"far/old.py", "far/1.py", "far/2.py"} <= set(files) and "parked" not in str(statuses(r))
 
 
 def test_an_error_while_changes_are_put_together_costs_only_that_job(repo, calib, monkeypatch):
@@ -305,16 +305,16 @@ def test_an_error_while_changes_are_put_together_costs_only_that_job(repo, calib
     monkeypatch.setattr(laststand.Worktree, "merge", once)
     Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"{prompt[-1]}.py"))
     r = run(repo, calib, edits(*"abcde"), 3)
-    failed = [s for s in statuses(r).values() if s.startswith("failed")]
-    assert len(r["jobs"]) == 5 and len(failed) == 1 and r["stop"] == "all jobs done"
-    assert failed[0].startswith("failed: git write-tree failed: an odd name (its changes: out/")
+    parked = [s for s in statuses(r).values() if s.startswith("parked")]
+    assert len(r["jobs"]) == 5 and len(parked) == 1 and r["stop"] == "all jobs done"
+    assert parked[0].startswith("parked: git write-tree failed: an odd name (its changes: out/")
 
 
 @pytest.mark.parametrize("one, other", [(delete, same_new_file), (same_new_file, delete)])
 def test_a_file_that_one_job_has_deleted_does_not_come_back(repo, calib, monkeypatch, one, other):
     r = two(repo, calib, monkeypatch, one, other)
     files = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
-    assert ALPHA.as_posix() not in files and "tests/__init__.py" in files and "failed" not in str(statuses(r))
+    assert ALPHA.as_posix() not in files and "tests/__init__.py" in files and "parked" not in str(statuses(r))
 
 
 def test_line_endings_stay_as_the_repository_has_them(repo, calib, monkeypatch):
@@ -351,7 +351,7 @@ def test_putting_changes_together_runs_no_program_that_the_repository_names(repo
     sh(repo, "commit", "-q", "-m", "merge")
     sh(repo, "config", "merge.evil.driver", command)
     r = two(repo, calib, monkeypatch, first_line, last_line)
-    assert "failed" not in str(statuses(r)) and not sprung()
+    assert "parked" not in str(statuses(r)) and not sprung()
     sh(repo, "checkout", "-q", "-b", "other", "HEAD")
     for branch, change in (("main", first_line), ("other", last_line)):  # to be sure that the trap works
         sh(repo, "checkout", "-q", branch)
@@ -399,7 +399,7 @@ def test_a_signal_while_work_is_being_committed_does_not_cost_it(repo, calib, mo
         return at_work_until_stopped(folder, prompt, live)
     Team(monkeypatch, 2, job)
     r = run(repo, calib, edits(*"abcd"), 2)
-    assert statuses(r)["edit 1"] == "ok (committed)" and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert statuses(r)["edit 1"] == "ok (committed, not tested)" and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert r["stop"] == "interrupted" and len(r["jobs"]) == 2 and only_checkout(repo)
 
 
@@ -534,7 +534,7 @@ def test_ctrl_c_does_not_break_off_a_git_that_works(repo, calib, monkeypatch, tm
     threading.Thread(target=press).start()
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
     r = run(repo, calib, edits("a", "b"), 1)
-    assert statuses(r) == {"edit 1": "ok (committed)"} and r["stop"] == "interrupted"
+    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and r["stop"] == "interrupted"
 
 
 def test_the_first_reason_to_stop_is_the_one_to_report(repo, calib, monkeypatch):
@@ -572,7 +572,7 @@ def test_after_an_outage_no_job_starts_and_those_at_work_may_finish(repo, calib,
     Team(monkeypatch, 2, job)
     r = run(repo, calib, edits(*"abcd"), 2)
     assert r["stop"] == "stopped: API error" and r["exit"] == 1
-    assert statuses(r)["edit 2"] == "ok (committed)" and len(r["jobs"]) == 2
+    assert statuses(r)["edit 2"] == "ok (committed, not tested)" and len(r["jobs"]) == 2
 
 
 def test_a_crash_ends_the_other_sessions_too(repo, calib, monkeypatch):
@@ -609,7 +609,7 @@ def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo,
     with pytest.raises(OSError):
         run(repo, calib, edits("a", "b"), 1)
     [r] = records(repo)
-    assert statuses(r) == {"edit 1": "ok (committed)"} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert r["stop"].startswith("crashed: OSError") and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
     assert sh(repo, "branch", "--list", "laststand*").split() == [r["branch"]] and only_checkout(repo)
 
@@ -640,7 +640,7 @@ def test_a_copy_that_cannot_be_made_does_not_end_the_jobs_at_work(repo, calib, m
     monkeypatch.setattr(laststand.Worktree, "__init__", once)
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1), pause=0.2)
     r = run(repo, calib, edits("a", "b", "c"), 2)
-    assert statuses(r) == {"edit 1": "ok (committed)"} and r["exit"] == 1
+    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and r["exit"] == 1
     assert r["stop"] == "stopped: git worktree failed: No space left on device" and only_checkout(repo)
 
 
@@ -762,7 +762,7 @@ def test_a_run_does_without_the_folder_for_temporary_files(repo, calib, monkeypa
     laststand.HOME.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
     r = two(repo, calib, monkeypatch, first_line, last_line)
-    assert "failed" not in str(statuses(r)) and r["stop"] == "all jobs done"
+    assert "parked" not in str(statuses(r)) and r["stop"] == "all jobs done"
     assert sh(repo, "show", f"{r['branch']}:{ALPHA.as_posix()}").endswith("# last")
 
 

@@ -154,7 +154,7 @@ def test_a_job_that_stops_ignoring_private_files_cannot_deliver_them(repo, calib
     use(monkeypatch, lambda folder, prompt: (folder / ".gitignore").unlink())
     r = run(repo, calib)
     delivered = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
-    assert r["jobs"][0]["status"] == "ok (committed)" and not {"key.local", "private/data.txt"} & set(delivered)
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and not {"key.local", "private/data.txt"} & set(delivered)
 
 
 # ------------------------------------------------------------ what git does not take
@@ -184,7 +184,7 @@ def test_ignored_files_that_a_job_wrote_are_kept_beside_the_commit(repo, calib, 
     r = run(repo, calib)
     [j] = r["jobs"]
     assert kept_files(r, j) == {"local/a/settings.ini": "work that was paid for\n"}
-    assert j["status"] == (f"ok (committed) (kept in out/{r['stamp']}-{j['id']}, because git does not take it: "
+    assert j["status"] == (f"ok (committed, not tested) (kept in out/{r['stamp']}-{j['id']}, because git does not take it: "
                            "local/a/settings.ini)")
     assert "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert not list(laststand.state_dir(repo).glob("out/*.patch"))  # what is in the commit needs no patch
@@ -269,7 +269,7 @@ def test_settings_of_the_users_do_not_keep_work_from_being_committed(with_submod
         sh(with_submodule, "config", name, value)
     use(monkeypatch, lambda folder, prompt: write(folder, "made.py", "x = 1\ny = 2\n"))
     r = run(with_submodule, calib)
-    assert [j["status"] for j in r["jobs"]] == ["ok (committed)"]
+    assert [j["status"] for j in r["jobs"]] == ["ok (committed, not tested)"]
 
 
 @pytest.mark.parametrize("yes", ["true", "1"])
@@ -284,7 +284,7 @@ def test_in_a_sparse_checkout_work_is_committed_wherever_it_is(repo, calib, monk
     use(monkeypatch, job)
     before = picture(repo)
     r = run(repo, calib)
-    assert r["jobs"][0]["status"] == "ok (committed)" and picture(repo) == before
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and picture(repo) == before
     delivered = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
     assert {"tests/test_alpha.py", "tests/test_beta.py", "src/new.py"} <= set(delivered)
 
@@ -386,7 +386,7 @@ def test_the_branch_can_be_checked_out_while_the_run_goes_on(repo, calib, monkey
         (folder / f"step{name}").write_text("x\n")
     use(monkeypatch, job)
     r = run(repo, calib, lambda s: [t for t in build_tasks(s) if t.write][:3])
-    assert [j["status"] for j in r["jobs"]] == ["ok (committed)"] * 3
+    assert [j["status"] for j in r["jobs"]] == ["ok (committed, not tested)"] * 3
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == f"laststand/{r['stamp']}" and clean(repo)
     assert r["branch"] == f"laststand-{r['stamp']}"  # git does not move a branch that somebody has checked out
     assert {"step0", "step1", "step2"} <= set(sh(repo, "ls-tree", "--name-only", r["branch"]).splitlines())
@@ -405,7 +405,7 @@ def test_a_commit_of_the_users_on_the_branch_is_not_dropped(repo, calib, monkeyp
         write(folder, f"step{n}")
     use(monkeypatch, job)
     r = run(repo, calib, lambda s: [t for t in build_tasks(s) if t.write][:3])
-    assert [j["status"] for j in r["jobs"]] == ["ok (committed)"] * 3
+    assert [j["status"] for j in r["jobs"]] == ["ok (committed, not tested)"] * 3
     assert "correction.py" in sh(repo, "ls-tree", "--name-only", f"laststand/{r['stamp']}")
     assert {"step0", "step1", "step2"} <= set(sh(repo, "ls-tree", "--name-only", r["branch"]).splitlines())
 
@@ -419,7 +419,7 @@ def test_what_is_left_of_an_earlier_run_is_no_obstacle(repo, calib, monkeypatch,
         laststand.shutil.rmtree(left)
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     for _ in range(2):
-        assert run(repo, calib)["jobs"][0]["status"] == "ok (committed)" and only_checkout(repo)
+        assert run(repo, calib)["jobs"][0]["status"] == "ok (committed, not tested)" and only_checkout(repo)
 
 
 def test_a_run_can_start_in_a_worktree_of_the_users(repo, tmp_path, calib, monkeypatch):
@@ -428,7 +428,7 @@ def test_a_run_can_start_in_a_worktree_of_the_users(repo, tmp_path, calib, monke
     assert laststand.state_dir(mine) == laststand.state_dir(repo) == laststand.state_dir(repo / "src")  # so: one lock
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     r = run(mine, calib)
-    assert r["jobs"][0]["status"] == "ok (committed)" and clean(mine) and clean(repo)
+    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and clean(mine) and clean(repo)
     assert sh(mine, "rev-parse", "--abbrev-ref", "HEAD") == "topic"
     assert len(sh(repo, "worktree", "list").splitlines()) == 2  # theirs is still there, ours is gone
 
