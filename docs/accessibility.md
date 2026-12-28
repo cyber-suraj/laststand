@@ -9,8 +9,9 @@ staying at the keyboard. This page says what works in version 0.1, and what does
   and never rewritten. Nothing depends on colour or symbols alone.
 - **One question, answered by keyboard.** `run` asks once before it spends. `y` or `yes` starts it, anything
   else does not, and `--yes` skips the question. There is no time limit on the answer.
-- **You can walk away.** The terminal bell rings when a run ends. Closing the terminal ends the run cleanly,
-  and what was done so far is kept.
+- **You can walk away.** The terminal bell rings when a run ends. Closing the terminal ends the run, and what was
+  done so far is kept.
+- **No long silences.** While a job runs, a line once a minute says how far it is.
 - **Results are files.** The report is Markdown and the run record is JSON, so you can read them with the tools
   you already use.
 - **Any script in file names.** On a terminal that cannot show a character, laststand prints `?` instead of
@@ -20,13 +21,11 @@ staying at the keyboard. This page says what works in version 0.1, and what does
 
 - **The plan is a table 94 columns wide.** Columns are lined up with spaces, which a screen reader reads as
   one long line, and which wraps in a narrow or enlarged terminal. Long job names are cut off.
-- **Long silences.** A job prints one line when it starts and one when it ends, which can be minutes apart.
 - **Numbers without words**, such as `value/$ 63000.0`.
 - **English only.** Messages, prompts and the keywords that `--goal` understands are English.
 - **`$5` has to be quoted** in most shells. `5usd` works everywhere.
 
-The first three are planned for [0.2](../ROADMAP.md): one full line per job with the totals first, `--json`,
-and a line of progress every minute.
+The first two are planned for [0.2](../ROADMAP.md): one full line per job with the totals first, and `--json`.
 
 If you read the output with a screen reader, start with `laststand scan`: it prints one line per job. After a
 run, the report is easier to follow than the terminal output.

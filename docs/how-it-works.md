@@ -18,12 +18,13 @@ everything, a small one keeps it for the jobs where it matters most.
 
 ## Jobs
 
-The scan reads the repository without a model. Inside git it asks git for the list of files, so ignored
-files never become targets. Each finding turns into a job:
+The scan reads the repository without a model, up to 20,000 source files. Inside git it goes by your last
+commit, because that is what jobs work on. Ignored files, and files that you have changed since, never become
+targets. Each finding turns into a job:
 
 | Kind | Edits | One job per | Worth | Cost: tokens per start | plus, per token of the target |
 |---|---|---|---|---|---|
-| `tests` | yes | source file of 20 lines or more without a test | 60 | 8,000 | 9.5 |
+| `tests` | yes | source file of 20 lines or more without a test named after it | 60 | 8,000 | 9.5 |
 | `todo` | yes | source file with TODO, FIXME, HACK or XXX | 45 | 6,000 | 4.0 |
 | `bughunt` | yes | busy source file of 50 lines or more | 70 | 6,000 | 4.2 |
 | `refactor` | yes | source file of 300 lines or more | 30 | 6,000 | 7.5 |
@@ -73,25 +74,43 @@ the budget.
 
 ## Running
 
-The job with the best worth per cost runs first. Then its real cost is booked, the estimates are corrected,
-and the rest is chosen again for what is left. This can move a job, skip it or change its model. It can never
-add a job that you did not see.
+Your own jobs come first, then the job with the best worth per cost. After each job its real cost is booked,
+the estimates are corrected, and the rest is chosen again for what is left. This can move a job, skip it or
+change its model. It can never add a job that you did not see.
 
 | What happens | What is booked |
 |---|---|
 | The job ends, well or badly | What Claude Code reports |
 | laststand stops it: its cap, `--task-timeout`, the deadline, or you | What it really used |
-| The same, and it had not answered once | Its estimate, because the real cost is unknown |
+| It ends without saying what it has used | Its cap, the most it can have cost |
 | Paid usage beyond your plan begins | What it really used, and the run stops |
-| An outage, a usage limit, a rejected login | Nothing, and the run stops |
+| An outage, a usage limit, a rejected login | What it really used, mostly nothing, and the run stops |
 
-A job may cost four times its estimate, but never more than what is left. laststand reads the events of the
+The cap of a job is four times its estimate, or what is left above the reserve if that is less. laststand reads the events of the
 session while it runs. They carry the exact usage of every response, so a token budget is passed by one response
 at most. Dollar budgets are left to Claude Code, which checks them after each response too.
 
 To stop a session, laststand interrupts it, which makes Claude Code report its totals and end. If it has not ended
 ten seconds later, it is killed. Windows has no way to interrupt another program like that, so there it is killed
 at once, and the usage seen so far is booked at list price.
+
+### In a copy
+
+Jobs never work in your checkout. A run makes one git worktree of your last commit in `~/.laststand`, and before
+each job it is reset to the newest commit of the run, without a trace of the job before. There is one run at a time
+per repository; a second one is refused.
+
+- What an editing job has changed is committed in there. The branch `laststand/<timestamp>` is created with the
+  first commit and moves along with each new one.
+- What a failed or interrupted job has changed is saved as a patch. `git apply` puts it into your checkout.
+- Files that the repository ignores are in neither of them. If a job writes one, its status names it.
+- The review job starts from your commit instead of the run's. If you have uncommitted changes, their diff is part
+  of its prompt, including new files.
+
+At the end the worktree is removed. If laststand itself is killed, or on Windows the window is closed, it cannot
+clean up any more. The session it had started goes on until it is done, or until Claude Code stops it at its cap
+in dollars. Your checkout is still untouched, finished jobs are on the branch, and the next run removes what was
+left behind.
 
 ## Sessions
 
@@ -111,7 +130,8 @@ Each real job adds a line to `~/.laststand/history.jsonl` (`LASTSTAND_HOME` move
 estimate, the real tokens and dollars. No names, paths or prompts are kept. The next plan uses it twice:
 
 - **Size.** The median of real tokens over estimated tokens, for jobs of the same kind, or of all kinds if
-  there is none yet. It stays between a quarter and four times the starting point.
+  there is none yet. It stays between a quarter and four times the starting point. A failed job counts only if it
+  had already used more than its estimate.
 - **Price.** The median dollars per token for each model. Before the first job it comes from list prices of
   2026-12-27.
 
@@ -119,13 +139,17 @@ Delete the file to start over.
 
 ## Files
 
+In your repository, a run leaves one thing: the branch `laststand/<timestamp>`, with a commit for each editing
+job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME` names:
+
 | Where | What |
 |---|---|
-| `.laststand/report-<timestamp>.md` | The report to read |
-| `.laststand/run-<timestamp>.json` | The same as data. Written after every job, so a killed run leaves it too |
-| `.laststand/out/` | What each job answered |
-| branch `laststand/<timestamp>` | One commit for each editing job |
-| `git stash list` | Changes of failed or interrupted jobs, named `laststand-...` |
-| `~/.laststand/history.jsonl` | Costs, for the next plan |
+| `history.jsonl` | Costs, for the next plan |
+| `repos/<name>-<hash>/` | One folder for each repository, with these files: |
+| `report-<timestamp>.md` | The report to read |
+| `run-<timestamp>.json` | The same as data. Written after every job, so a killed run leaves it too |
+| `out/<timestamp>-<job>.md` | What a job answered |
+| `out/<timestamp>-<job>.patch` | What a failed or interrupted job had changed |
+| `work/` | The copy that jobs work in, during a run |
 
-`.laststand/` is added to `.git/info/exclude`, so it never shows up in `git status`.
+Reports can quote your code. They stay there until you delete them.

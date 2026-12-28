@@ -32,15 +32,16 @@ python -m pytest -n auto          # a few seconds
 - `laststand scan` and `laststand plan` spend nothing (`plan --smart` does).
 - `laststand run -b 1M --executor mock -y` goes through a whole run with invented results.
 - `LASTSTAND_HOME=/tmp/ls` keeps your experiments out of your real history.
-- In the tests, `run_claude` is replaced by a stub, and a test that would start the real `claude` fails.
+- In the tests, `run_claude` is replaced by a stub, or `tests/fake_claude.py` plays the program. A test that would
+  start the real `claude` fails.
 
 If your change needs a real run, use a throwaway repository, `--models haiku` and a small budget such as
 `-b '$0.05'`, and say in the pull request what it cost.
 
 ## Where things are
 
-`laststand.py` is one module, read from top to bottom: scan, build jobs, learn from history, price and
-optimise, start Claude Code, run the plan, command line. [How it works](docs/how-it-works.md) explains the
+`laststand.py` is one module, read from top to bottom: git, scan, build jobs, learn from history, price and
+optimise, start Claude Code, work in a copy, run the plan, command line. [How it works](docs/how-it-works.md) explains the
 model behind it, and [Decisions](docs/decisions.md) the choices that are easy to question.
 
 **A new kind of job** needs an entry in `KINDS`, a prompt in `PROMPTS`, and the rule in `build_tasks` that finds

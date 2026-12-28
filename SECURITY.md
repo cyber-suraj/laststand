@@ -29,25 +29,32 @@ credits you unless you prefer not to be named.
   proposes.
 - **You are trusted, and so is your machine**: your account, your git and Claude Code installations, and your
   own git configuration.
+- **You would run `git status` in that repository.** laststand does, and git then runs the filters that a
+  repository can have in its settings: see [below](#what-does-not).
 
 ## What it does about it
 
-- Every job is an isolated Claude Code session: no shell, only file tools confined to the repository, and
+- Every job is an isolated Claude Code session: no shell, only file tools confined to its working folder, and
   none of the hooks, plugins, skills or MCP servers of the user or the repository. The options are in
   `run_claude` in [laststand.py](laststand.py).
+- That folder is a git worktree outside your checkout, with committed files only. Reports, patches and records
+  are kept outside the repository too, where neither a repository nor a job can plant or change them.
 - `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
 - Prompts go to Claude Code on standard input, never as arguments.
-- laststand's own git commands start no hook and sign nothing, and `git` and `claude` are never taken from
-  the current directory.
-- Control characters in file names and in model output are removed before they reach a prompt or a terminal.
+- laststand's own git commands start no hook, sign nothing, and ignore the settings of a repository that name a
+  program to run: `core.fsmonitor`, external diff tools, `textconv` and others. `git` and `claude` are never taken
+  from the current directory.
+- Control characters and characters that nobody can see are removed from file names and from model output,
+  before they reach a prompt or a terminal.
 - Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
-  prompt.
+  prompt, each line marked as theirs.
 - Edits land on a separate branch. Nothing is merged or pushed.
 
 ## What counts as a vulnerability
 
 - Code from a repository, or written by a model, that runs on your machine during `scan`, `plan` or `run`.
-- A job that reads or writes outside its repository, or reads a file that is denied by name.
+- A run that changes your files, index, stash, hooks, settings or an existing branch.
+- A job that reads or writes outside its working folder, or reads a file that is denied by name.
 - A job that runs although the plan did not show it, or whose prompt differs from the one shown.
 - Text that makes the plan or the prompt show something else than what will happen.
 - Your account details or credentials in laststand's output, reports or history.
@@ -59,4 +66,7 @@ credits you unless you prefer not to be named.
 - Text in a repository that talks a model into a bad report or a bad edit within these limits.
 - A secret in a file whose name does not give it away.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
+- A filter (`filter.*`) in the `.git/config` of a repository that somebody handed you as a folder or an archive.
+  git runs it for every `git status` as well, and laststand cannot tell it from Git LFS. A clone never brings such
+  settings along, so clone what you do not trust.
 - A flaw in Claude Code or git: please report it to them, and tell us if laststand makes it reachable.

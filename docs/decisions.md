@@ -42,3 +42,21 @@ produce the list of targets.
 Planning again after every job could pick up jobs that were left out at first, and use the budget better. It
 used to. But a yes to a list of twenty jobs is not a yes to a twenty-first, which may edit files you wanted left
 alone. So jobs for leftover money are on the list from the start, marked as standby, and nothing else can run.
+
+## 6. Jobs work in a copy, never in your checkout (2026-12-28)
+
+At first, jobs edited the checkout itself, on a branch of its own, and laststand put everything back at the end.
+That needs a clean repository, and what is clean is harder to know than it looks. `git status` does not show files
+that are ignored, marked as unchanged, or hidden by a setting. And what you edit while a job runs looks like the
+job's own work. In tests before the first release, each of these cost somebody their changes.
+
+A git worktree makes the promise simple: nothing in your checkout changes. It costs a second copy of your files
+on the disk during a run. And a job sees neither uncommitted changes nor ignored files, so it cannot look things
+up in installed packages. A plain copy of the folder would have those, but also every secret that git ignores.
+
+## 7. Reports live outside the repository (2026-12-28)
+
+They used to be in a folder `.laststand` in the checkout, hidden from git. But a hostile repository can bring such
+a folder along, with links in it that lead somewhere else, and a job could rewrite the report of the job before.
+Reports also quote code, and one careless `git add` would have published them. In `~/.laststand` they are harder
+to find, so every run ends with the path of its report.

@@ -17,12 +17,12 @@ commit per job, and a report.
   should be worth. A job that is not listed never runs.
 - **It picks the best set, not the first one.** An optimiser chooses which jobs to run, and on which
   model, so that the budget buys as much as it can. It plans again after every job, with the real spend.
-- **Your branch stays as it is.** Edits are commits on a branch of their own. Jobs have no shell and
-  cannot leave the repository, and nothing is merged or pushed.
+- **Your files stay as they are.** Jobs work on a copy of your last commit, and their edits become commits
+  on a branch of their own. They have no shell, and nothing is merged or pushed.
 
 **Status:** 0.1. It works on one repository at a time and runs one job after the other. Nothing checks
-the work yet, so read it before you merge. The next release brings parallel jobs in their own worktrees,
-and a gate that lets only tested work through: see the [roadmap](ROADMAP.md).
+the work yet, so read it before you merge. The next release brings parallel jobs, and a gate that lets
+only tested work through: see the [roadmap](ROADMAP.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
@@ -107,9 +107,9 @@ README and a CI workflow. Two more jobs wrote a security audit and a code review
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
-| `--deadline` | Start no job that would probably not finish within this time (`45m`, `2h`). |
+| `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
 | `--task-timeout` | Stop a single job after this long. Default: `15m`. |
-| `--executor mock` | Go through the whole run with invented results. Spends and changes nothing. |
+| `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
 | `-y`, `--yes` | Do not ask before spending. |
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
@@ -138,32 +138,35 @@ Jobs run unattended, so what they can reach is limited:
 
 - **No shell.** A job can read and search files, and an editing job can change them. It cannot run
   commands, so it cannot run your tests either.
-- **Nothing outside the repository.** Reads and writes elsewhere are refused, and so are changes to
-  `.git` and `.claude`.
+- **Nothing outside its copy of the repository.** Reads and writes elsewhere are refused, and so are
+  changes to `.git` and `.claude`.
 - **No secret files.** `.env*`, `*.pem` and `*.key` are never read, nor included in the diff that a review
   job gets. This goes by name: a password in `settings.py` is as readable as the rest of that file.
 - **Nothing of the repository's own runs.** Its Claude Code hooks, plugins and MCP servers are not
-  started, and neither are its git hooks.
+  started, and neither are its git hooks and the diff tools that its git settings name.
 
-Your work is protected by git:
+Your own work is out of reach:
 
-- **Editing jobs need a clean git repository.** Otherwise only jobs that write reports run.
-- **All edits are commits on `laststand/<timestamp>`.** Your branch is checked out again at the end. The
-  commits skip your git hooks and commit signing, so run your own checks before you merge.
-- **Failed work is set aside, not lost.** What a failed or interrupted job changed goes to a named
-  `git stash`. Closing the terminal or pressing Ctrl-C ends a run just as cleanly.
-- **One run at a time per repository.** A second one is refused.
+- **Your checkout is never touched.** Jobs work in a git worktree in `~/.laststand`, made from your last
+  commit. Your files, index, stash and branch stay exactly as they are, so you can go on working during a run.
+- **All edits are commits on `laststand/<timestamp>`.** They skip your git hooks and commit signing, so run
+  your own checks before you merge.
+- **Failed work is set aside, not lost.** What a failed or interrupted job changed is saved as a patch next
+  to the report. Ctrl-C ends a run just as cleanly, and so does closing the terminal on Linux and macOS.
+- **Without git, nothing is edited.** Outside a repository, or before its first commit, only jobs that write
+  reports run.
 
-And so is your budget:
+And your budget has a limit that holds:
 
-- **Each job is capped** at four times its estimate, and at what is left.
+- **The question names the most a run can spend.** Each job is capped at four times its estimate, and at what
+  is left. If nobody can say what a job has cost, its whole cap is booked. Only the response during which a
+  cap is reached can go beyond it.
 - **An outage, a usage limit or a rejected login stops the run**, and so does paid usage beyond your plan.
-  Nothing is booked for jobs that never ran.
 - **What a model proposes, you read first.** Jobs that `--smart` adds are shown with their full prompt.
 
-What it does not do: it cannot tell you that a change is right. Read the diff before you merge it, above
-all changes to CI workflows, which run with your repository's rights once you push them. And files that git
-ignores are not protected by a commit or a stash.
+What it does not do: it cannot tell you that a change is right. Read the branch before you merge it, and
+before you push it. A CI workflow that a job has changed may run as soon as it is on GitHub, with the
+rights of your repository.
 
 [SECURITY.md](SECURITY.md) lists what counts as a vulnerability, and how to report one.
 
@@ -185,7 +188,8 @@ half as much as Opus, Haiku a fortieth.
 ## Limits today
 
 - Jobs run one after the other, so a short deadline leaves budget unused.
-- The run works in your checkout: leave the repository alone until it is done.
+- Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
+  ignores, such as installed packages. Only the review job is shown what you have not committed yet.
 - It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
 - Nothing runs your tests on the result.
 - What a job is worth is a rough score to rank jobs, not a measurement.
@@ -218,8 +222,8 @@ read on 2026-12-28.)
 **What leaves my machine?** Jobs are Claude Code sessions, so what they read goes where Claude Code sends
 it. laststand makes no network calls of its own and collects nothing.
 
-**How do I undo a run?** Delete its branch: `git branch -D laststand/<timestamp>`. Reports are in
-`.laststand/` in the repository, which git ignores.
+**How do I undo a run?** Delete its branch: `git branch -D laststand/<timestamp>`. Nothing else in your
+repository has changed. Reports are in `~/.laststand/repos/`.
 
 **Does it work with other agents?** Not yet. Only one function knows how to start Claude Code, so an adapter
 is a welcome contribution: please open an issue first.
