@@ -1,11 +1,16 @@
 """Kinds of jobs that a settings file describes: what they are about, what they say, and what becomes of them."""
 import json
+import os
 import re
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 
 import laststand
 import pytest
-from conftest import clean, records, report, sh, write
+from conftest import clean, only_checkout, picture, records, report, sh, until, write
 from laststand import Result, build_tasks, scan
 from test_settings import ours
 
@@ -36,7 +41,7 @@ def offered(root, *kinds, **options):
     """The jobs of these kinds that a run would choose from, with the settings files of now."""
     args = laststand.settings({"cmd": "scan"}, Path(root))
     s = scan(root, args.exclude)
-    s.only, s.skip = args.only, args.skip
+    s.only, s.skip = args.only or list(kinds), args.skip
     laststand.find_targets(s)
     return [t for t in build_tasks(s, past=laststand.Past(s), **options) if t.kind in kinds]
 
@@ -114,7 +119,7 @@ def test_what_nobody_says(shop):
 
 # ----------------------------------------------------------------- which files, and how many
 
-def test_no_job_is_about_a_file_that_none_may_touch(shop, tmp_path, monkeypatch):
+def test_no_job_is_about_a_file_that_none_may_touch(shop, capsys):
     """The user is working on it, it is off limits, it may hold secrets, or there is nothing in it to work on."""
     for name in ("mine.py", "gen/x.py", ".env.py", "keys/server.key/x.py", "ok.py"):
         write(shop, name, BODY)
@@ -128,8 +133,30 @@ def test_no_job_is_about_a_file_that_none_may_touch(shop, tmp_path, monkeypatch)
     names = [f.relative_to(shop).as_posix() for f in shop.rglob("*.py")]
     ours('[settings]\nexclude = ["gen/"]\n[job.look]\nfiles = ["*.py"]\nprompt = "{path}"\n'
          f'[job.list]\nitems = {[name for name in names if name.isprintable()]}\nprompt = "{{1}}"\n')
+    capsys.readouterr()
     assert {t.file for t in offered(shop, "look")} == {"api/orders.py", "ok.py", "stock.py"}
+    assert capsys.readouterr().out == ""
     assert {t.file for t in offered(shop, "list")} == {"api/orders.py", "ok.py", "stock.py"}
+    told = capsys.readouterr().out
+    assert told.startswith("note: no list jobs for ") and told.endswith(" more\n") and told.count("\n") == 1
+
+
+@pytest.mark.parametrize("name, why", [
+    ("mine.py", "uncommitted changes"), ("gen/x.py", "off limits"), (".env", "it may hold secrets"),
+    ("empty.py", "a link, empty or too big"), ("big.py", "a link, empty or too big")])
+def test_a_line_that_is_left_out_is_named(shop, capsys, name, why):
+    """Somebody has written it down, or a command has found it. So they would look for the job."""
+    for path in ("mine.py", "gen/x.py", ".env"):
+        write(shop, path, BODY)
+    write(shop, "empty.py", "")
+    write(shop, "big.py", "x = 1\n" * 80_000)
+    commit(shop)
+    write(shop, "mine.py", BODY + "# more\n")
+    ours(f'[settings]\nexclude = ["gen/"]\n[job.list]\nitems = ["{name}\\ta", "{name}\\tb", "stock.py"]\n'
+         'prompt = "{1}"\n')
+    capsys.readouterr()
+    assert [t.file for t in offered(shop, "list")] == ["stock.py"]
+    assert capsys.readouterr().out == f"note: no list jobs for {name} ({why})\n"
 
 
 def test_a_submodule_is_no_file(shop, tmp_path):
@@ -159,14 +186,16 @@ def test_small_files_and_long_lists(shop):
     assert len(offered(shop, "list")) == 30  # somebody has written down all of them
 
 
-def test_a_folder_further_down(shop):
+def test_a_folder_further_down(shop, capsys):
     """Paths begin at the top of the repository, whatever folder laststand is run for. But no job is about a file
     outside of it: nobody could read that one."""
     ours('[job.look]\nfiles = ["/api/*.py", "stock.py"]\nprompt = "{path}"\n'
          '[job.list]\nitems = ["api/orders.py", "stock.py\\tx", "Other"]\nprompt = "{1}"\n')
     assert [(t.file, t.prompt.split("\n")[0]) for t in offered(shop / "api", "look")] == [("orders.py", "orders.py")]
+    capsys.readouterr()
     assert [(t.file, t.prompt.split("\n")[0]) for t in offered(shop / "api", "list")] == [
         ("orders.py", "orders.py"), ("", "Other")]
+    assert capsys.readouterr().out == "note: no list jobs for stock.py (not in this folder)\n"
 
 
 def test_without_git(tmp_path):
@@ -204,12 +233,12 @@ def test_a_built_in_kind_can_be_changed(shop):
     ("[job.x]\nvalue = 3", "[job.x] needs a prompt, which says what is to be done"),
     ("[job.test]\nvalue = 90", "Or did you mean [job.tests]?"),
     ('[job.x]\nprompt = "x"\nfiles = 3', "[job.x] files takes a list of patterns, as in a .gitignore, not 3"),
-    ('[job.x]\nprompt = "x"\nfiles = ["!x"]', "would allow something again"),
+    ('[job.x]\nprompt = "x"\nfiles = ["!x"]', "would take something back"),
     ('[job.x]\nprompt = "{path}"\nfiles = ["*.py"]\nitems = ["x"]', "both files and items say what the jobs are about"),
     ('[job.x]\nprompt = "x"\nfiles = ["*.py"]', "the prompt has to say {path}, or no job would know what it is about"),
     ('[job.x]\nprompt = "{path}"\nitems = ["x"]', "the prompt has to say {1}"),
-    ('[job.x]\nprompt = "Fix {path}"', "nothing stands for {path} here, unless there are files"),
-    ('[job.x]\nprompt = "Fix {1}"', "nothing stands for {1} here, unless there are items"),
+    ('[job.x]\nprompt = "Fix {path}"', "nothing stands for {path} here, unless the table has files"),
+    ('[job.x]\nprompt = "Fix {1}"', "nothing stands for {1} here, unless the table has items or each"),
     ('[job.security]\nprompt = "Fix {path}"', "nothing stands for {path} here\n"),
     ('[job.tests]\nprompt = "Write tests"', "[job.tests]: the prompt has to say {path}"),
     ("[job.tests]\nwrite = false", "[job.tests] write: nobody can change that for a kind of job that is built in"),
@@ -329,7 +358,7 @@ def test_two_at_a_time_never_work_on_the_same_file(shop, monkeypatch):
     def session(prompt, cwd, *_, **__):
         name = prompt.split("\n")[0]
         at_work.append(name)
-        laststand.time.sleep(0.2)
+        time.sleep(0.2)
         together.add(tuple(sorted(at_work)))
         at_work.remove(name)
         return Result(True, tokens=10_000, usd=0.01, text="done")
@@ -368,3 +397,205 @@ def test_long_lines_are_cut_in_a_title(shop):
     text, file = offered(shop, "chore")
     assert text.title == f"chore: {('word ' * 60)[:100]}..." and file.title == f"chore: {deep}"
     assert text.prompt.startswith(("word " * 60).strip() + "\n")
+
+
+# ----------------------------------------------------------------- a command that says what there is to do
+
+PYTHON = f'"{sys.executable}"'
+
+
+@pytest.fixture(autouse=True)
+def no_secrets(monkeypatch):
+    """A command that finds nothing also names the variables that it did not get. Here, there are none."""
+    for name, value in list(os.environ.items()):
+        if laststand.PRIVATE.search(name) or laststand.HAS_PASSWORD.search(value):
+            monkeypatch.delenv(name)
+
+
+def listing(shop, code, more="", prompt="{1}: {2}"):
+    """A kind of job whose command runs this program, in the user's own settings file."""
+    write(shop, "tools/list.py", code)
+    commit(shop)
+    ours(f'{more}\n[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = {json.dumps(prompt)}\n')
+
+
+def nothing_left(root):
+    """No copy that a command has run in, and nothing new for the user."""
+    return only_checkout(root) and not list(laststand.state_dir(root).glob("bench/*")) and clean(root)
+
+
+def chores(out):
+    return [line.split("tok  ")[1] for line in out.splitlines() if " chore-" in line and "tok  " in line]
+
+
+def test_one_job_for_each_line_that_a_command_prints(shop, capsys, work):
+    listing(shop, 'print("stock.py\\tE501\\n\\nFree text\\tx\\nstock.py\\tE501\\n  ./web/cart.js  \\ty")\n')
+    code, out = said(capsys, "scan", shop)
+    assert code == 0 and chores(out) == ["chore: stock.py", "chore: Free text", "chore: web/cart.js"]
+    assert "for chore, on a copy of your last commit: " in out and "tools/list.py" in out  # so everybody knows
+    assert nothing_left(shop)
+    prompts = work()
+    r = go(shop, "--only", "chore")
+    assert {p.split("\n")[0] for p in prompts} == {"stock.py: E501", "Free text: x", "web/cart.js: y"}
+    assert len(r["jobs"]) == 3 and nothing_left(shop)
+    capsys.readouterr()
+    assert chores(said(capsys, "scan", shop)[1]) == []  # done, until the lines change
+
+
+def test_it_sees_the_last_commit_and_cannot_change_anything(shop, capsys):
+    listing(shop, 'import pathlib\nprint(pathlib.Path("stock.py").read_text().count("return"))\n'
+                  'pathlib.Path("stock.py").write_text("")\npathlib.Path("new.txt").write_text("")\n')
+    before = picture(shop)
+    write(shop, "stock.py", "")
+    assert chores(said(capsys, "scan", shop)[1]) == ["chore: 8"]
+    write(shop, "stock.py", BODY)
+    assert picture(shop)[0] == before[0] and nothing_left(shop)
+
+
+def test_each_command_gets_a_clean_copy(shop, capsys):
+    listing(shop, 'import pathlib\nprint(len(list(pathlib.Path().glob("*.txt"))))\npathlib.Path("new.txt").touch()\n')
+    text = (laststand.HOME / "config.toml").read_text()
+    ours(text + text.replace("[job.chore]", "[job.other]"))
+    out = said(capsys, "scan", shop)[1]
+    assert chores(out) == ["chore: 0"] and " other: 0\n" in out
+
+
+def test_paths_in_the_copy_are_paths_here(shop, capsys):
+    """Some tools print the whole path. That one is new in every run, and nobody could find the file by it."""
+    listing(shop, 'import os\nprint(os.path.abspath("stock.py") + "\\t" + os.path.realpath("api") + "/orders.py:3")\n'
+                  'print("/etc/passwd\\tx\\n../x.py\\ty")\n')
+    s = scan(shop)
+    laststand.settings({"cmd": "scan"}, shop)
+    laststand.list_work(s, 60, locked=False)
+    laststand.find_targets(s)
+    lines = [(line.replace("\\", "/"), f and f.path) for line, f in s.targets["chore"].items()]
+    assert lines == [("stock.py\tapi/orders.py:3", "stock.py"), ("/etc/passwd\tx", None), ("../x.py\ty", None)]
+
+
+@pytest.mark.parametrize("line, file", [
+    ("stock.py", "stock.py"), ("./stock.py", "stock.py"), ("api/../stock.py\tE501", "stock.py"),
+    ("stock.py:12: # HACK", "stock.py"), ("./api/orders.py:12:3: E501 Line too long", "api/orders.py"),
+    ("stock.py(12,3): error TS2322", "stock.py"), ("stock.py:12", "stock.py"), ("a 12:3 b.py", ""),
+    ("odd:3.py", "odd:3.py"), ("odd:3.py:12: x", ""), ("stock.py is slow", ""), ("stock.py: slow", ""), ("api", ""),
+    (".", ""), (":3: x", "")])
+def test_which_file_a_line_begins_with(shop, line, file):
+    """Such a job is about this file alone, and what is not asked for is not guessed."""
+    if not laststand.WINDOWS:
+        write(shop, "odd:3.py", BODY)
+        commit(shop)
+    elif "odd" in line:
+        pytest.skip("no such names on Windows")
+    ours(f'[job.list]\nitems = [{json.dumps(line)}]\nprompt = "{{1}} | {{2}}"\n')
+    [job] = offered(shop, "list")
+    assert job.file == file
+    assert job.prompt.split(" | ")[0] == line.removeprefix("./").replace("api/../", "").split("\t")[0]
+
+
+def test_two_ways_to_name_a_file_are_one_job(shop):
+    ours('[job.list]\nitems = ["stock.py\\ta", "./stock.py\\ta", "stock.py\\tb"]\nprompt = "{1} {2}"\n')
+    assert [t.prompt.split("\n")[0] for t in offered(shop, "list")] == ["stock.py a", "stock.py b"]
+
+
+def test_a_command_that_fails_has_still_found_something(shop, capsys):
+    """Linters end with 1 if they do."""
+    listing(shop, 'import sys\nprint("stock.py")\nprint("1 error", file=sys.stderr)\nsys.exit(1)\n')
+    out = said(capsys, "scan", shop)[1]
+    assert chores(out) == ["chore: stock.py"] and "\n  it lists 1 thing\n" in out and "1 error" not in out
+
+
+@pytest.mark.parametrize("code, message", [
+    ('import sys\nprint("cannot read\\x1b[2J x.cfg", file=sys.stderr)\nsys.exit(2)\n',
+     "  it lists nothing. It has ended with code 2, and says: cannot read x.cfg\n"),
+    ('import sys\nprint("no such tool", file=sys.stderr)\n', "  it lists nothing, and says: no such tool\n"),
+    ("import sys\nsys.exit(3)\n", "  it lists nothing. It has ended with code 3\n"), ("", "  it lists nothing\n"),
+])
+def test_one_that_finds_nothing_says_why(shop, capsys, code, message):
+    listing(shop, code)
+    status, out = said(capsys, "scan", shop)
+    assert status == 0 and message in out and chores(out) == [] and " tests-" in out  # all others are still there
+
+
+def test_it_does_not_get_the_passwords_of_the_user(shop, capsys, monkeypatch):
+    monkeypatch.setenv("SHOP_TOKEN", "hunter2")
+    listing(shop, 'import os\nprint(os.environ.get("SHOP_TOKEN", "none"))\n')
+    out = said(capsys, "scan", shop)[1]
+    assert chores(out) == ["chore: none"] and "hunter2" not in out and "SHOP_TOKEN" not in out
+    listing(shop, 'import os\nos.environ["SHOP_TOKEN"]\n')
+    out = said(capsys, "scan", shop)[1]
+    assert ("code 1, and says: KeyError: 'SHOP_TOKEN'. These variables were kept from it, because they look like "
+            "secrets: SHOP_TOKEN\n") in out
+
+
+def test_one_that_does_not_end_is_stopped(shop, capsys):
+    listing(shop, 'import time\nprint("stock.py\\nweb/cart", flush=True, end="")\ntime.sleep(60)\n',
+            '[settings]\ntask-timeout = "1s"')
+    out = said(capsys, "scan", shop)[1]
+    assert "  stopped after 1s. Only what it had listed by then counts\n" in out
+    assert chores(out) == ["chore: stock.py"] and nothing_left(shop)  # the other line may not be whole
+
+
+def test_the_next_one_gets_another_copy_if_one_had_to_be_stopped(shop, capsys, monkeypatch):
+    """Something can still be at work in the first."""
+    listing(shop, 'import os, sys, time\nprint(os.path.basename(os.getcwd()), flush=True)\n'
+                  'len(sys.argv) > 1 and time.sleep(60)\n', '[settings]\ntask-timeout = "1s"')
+    text = (laststand.HOME / "config.toml").read_text()
+    chore = text[text.index("[job.chore]"):]
+    ours("\n".join([text.replace("list.py", "list.py x"), chore.replace("chore", "b"), chore.replace("chore", "c")]))
+    first, second, third = re.findall(r" (?:chore|b|c): (\d+)\n", said(capsys, "scan", shop)[1])
+    assert first != second == third and nothing_left(shop)
+
+
+def test_no_more_than_a_thousand_lines(shop, capsys):
+    listing(shop, 'for n in range(1200):\n    print(n)\n')
+    code, out = said(capsys, "plan", shop, "-b", "900M", "--only", "chore")
+    assert "  it lists 1,200 things. Only the first 1,000 count\n" in out and " of 80 jobs " in out
+    listing(shop, 'while True:\n    print("x" * 999)\n    print("y" * 5000)\n')
+    code, out = said(capsys, "scan", shop)
+    assert "  stopped after 1 MB of output" in out and [len(title) for title in chores(out)] == [110, 110]
+
+
+def test_a_command_that_nobody_wants_does_not_run(shop, capsys, trap):
+    command, sprung = trap
+    ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
+    for options in (["--skip", "chore"], ["--only", "tests"], ["--no-config"]):
+        assert said(capsys, "scan", shop, *options)[0] == 0 and not sprung()
+    assert said(capsys, "scan", shop)[0] == 0 and sprung()
+
+
+def test_it_waits_for_no_other_run(shop, capsys, trap):
+    command, sprung = trap
+    ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
+    with laststand.run_lock(shop):
+        code, out = said(capsys, "scan", shop)
+    assert code == 0 and not sprung() and " tests-" in out
+    assert "note: no jobs of these kinds: chore. Another laststand run is using this repository\n" in out
+
+
+def test_it_needs_a_commit(tmp_path, capsys, trap):
+    command, sprung = trap
+    ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
+    write(tmp_path / "plain", "a.py", BODY)
+    code, out = said(capsys, "scan", tmp_path / "plain")
+    assert code == 0 and not sprung() and " security-" in out
+    assert ("note: no jobs of these kinds: chore. "
+            "Their commands run in a copy of the last commit, and there is none\n") in out
+
+
+def test_ctrl_c_ends_it(shop, capsys, tmp_path):
+    mark = tmp_path / "mark"
+    listing(shop, f'import pathlib, time\npathlib.Path({str(mark)!r}).touch()\ntime.sleep(60)\n')
+    threading.Thread(target=lambda: until(mark.exists) and signal.raise_signal(signal.SIGINT), daemon=True).start()
+    began = time.monotonic()
+    code, out = said(capsys, "scan", shop)
+    assert code == 130 and "interrupted, no job was started" in out and time.monotonic() - began < 30
+    assert nothing_left(shop)
+
+
+def test_the_time_that_it_takes_counts_for_the_deadline(shop, work, monkeypatch):
+    listing(shop, 'import time\ntime.sleep(2)\nprint("x")\n')
+    ends, real = [], laststand.execute
+    monkeypatch.setattr(laststand, "execute", lambda *a, **k: ends.append(k["deadline"]) or real(*a, **k))
+    work()
+    began = time.time()
+    go(shop, "--deadline", "5m")
+    assert began + 299 < ends[0] < began + 302

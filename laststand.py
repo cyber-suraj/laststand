@@ -285,7 +285,8 @@ class Kind:
     source: str = ""  # which of these it has
     files: list = field(default_factory=list)  # patterns: one job for each file
     items: list = field(default_factory=list)  # one for each of these lines
-    folder: str = ""  # where that settings file is, as git names it: patterns and lines name files from there
+    each: str = ""  # one for each line that this command prints
+    folder: str = ""  # where that settings file is, as git names it: what these name is looked for in there
 
 
 BUILT_IN = tomllib.loads(CATALOG)
@@ -367,6 +368,11 @@ def printable(text: str) -> str:
     """Drop control and invisible characters. Text that a model or a repo wrote must not be able to drive the
     terminal it is shown in, nor say more to a model than to the human who approves it."""
     return UNSEEN.sub("", "".join(c for c in text if c in "\n\t" or c.isprintable()))
+
+
+def printed(raw: bytes) -> str:
+    """What a program has printed, without colours."""
+    return printable(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw.decode("utf-8", "replace")))
 
 
 def one_line(text: str) -> str:
@@ -933,12 +939,41 @@ def is_secret(name: str) -> bool:
                for glob in SECRETS)
 
 
-def find_targets(s: RepoScan) -> None:
-    """Find out what the jobs are about that a settings file describes. For each there is a line, and the file that it
-    begins with, or None if it does not begin with one."""
+def list_work(s: RepoScan, limit: float, locked: bool) -> dict:
+    """What the commands print that say what there is to do: kind of job -> lines. Each gets so many seconds, and a
+    clean copy of the last commit. So it can change nothing, and finds nothing that the jobs would not see."""
+    kinds = {name: k for name, k in KINDS.items() if k.source == "each" and s.wants(name)}
+    root, found = Path(s.root), {}
+    if not kinds:
+        return found
+    place = state_dir(root) / "bench"
+    try:
+        if not s.is_git:
+            raise RuntimeError("their commands run in a copy of the last commit, and there is none")
+        with contextlib.nullcontext() if locked else run_lock(root):
+            try:
+                bench = Bench("", root, place, s.base, lambda: limit, lambda: "")
+                for name, k in kinds.items():
+                    say(f"what there is to do for {name}, on a copy of your last commit: {k.each}")
+                    found[name], problem = bench.listing(k, limit)
+                    say(f"  {problem or f'it lists {len(found[name])} thing' + 's' * (len(found[name]) > 1)}")
+            finally:
+                for path in place.glob("*"):  # and what others have left there that were killed
+                    drop_worktree(root, path)
+    except (RuntimeError, OSError) as e:
+        why = one_line(str(e))[:300]
+        say(f"note: no jobs of these kinds: {', '.join(name for name in kinds if name not in found)}. "
+            f"{why[:1].upper()}{why[1:]}")
+    return found
+
+
+def find_targets(s: RepoScan, limit: float = math.inf, locked: bool = False) -> None:
+    """Find out what the jobs are about that a settings file describes: a line for each, and the file that it begins
+    with, or None if it does not begin with one. `locked`: no other run can be using this repository."""
     kinds = {name: k for name, k in KINDS.items() if k.source and s.wants(name)}
     if not kinds:
         return
+    lists = {name: k.items for name, k in kinds.items()} | list_work(s, limit, locked)
     known, root = {f.path: f for f in s.files}, Path(s.root)
     listed = [s.here + name for name in (s.listed if s.listed is not None else [
         p.relative_to(root).as_posix() for p in _candidate_files(root, None)])]
@@ -956,17 +991,29 @@ def find_targets(s: RepoScan) -> None:
         return known[path]
 
     for name, k in kinds.items():
-        lines = k.items if k.source == "items" else matched(
-            root, [Pattern(text, k.folder, "") for text in k.files], listed)
-        s.targets[name] = []
-        for line in dict.fromkeys(lines):
-            place = line if k.source == "files" else posixpath.normpath(k.folder + line.split("\t")[0])
+        lines, folder, left_out = lists[name], k.folder, []
+        if k.source == "files":
+            lines, folder = matched(root, [Pattern(text, folder, "") for text in k.files], listed), ""
+        s.targets[name] = {}
+        for line in lines:
+            first = line.split("\t")[0]
+            for said in (first, re.split(r"[:(]\d", first)[0]):  # many tools write src/a.py:12:3 or src/a.py(12,3)
+                if (place := posixpath.normpath(folder + said.replace(os.sep, "/"))) in tracked:
+                    break
+            else:
+                s.targets[name][line] = None
+                continue
             path = place[len(s.here):]
-            if place not in tracked:
-                s.targets[name].append((line, None))
-            elif (place.startswith(s.here) and path not in s.dirty | s.off and not is_secret(place)
-                    and (f := look(path)) and f.loc >= k.min_lines):
-                s.targets[name].append((path if k.source == "files" else line, f))
+            if why := ("not in this folder" if not place.startswith(s.here) else
+                       "uncommitted changes" if path in s.dirty else
+                       "off limits" if path in s.off else
+                       "it may hold secrets" if is_secret(place) else
+                       "" if look(path) else "a link, empty or too big"):
+                left_out.append(f"{place} ({why})")
+            elif look(path).loc >= k.min_lines:
+                s.targets[name][path + line[len(said):]] = look(path)
+        if left_out and k.source != "files":  # those were named one by one
+            say(f"note: no {name} jobs for {some(list(dict.fromkeys(left_out)))}")
 
 
 # ----------------------------------------------------------------- how to run the tests
@@ -1454,13 +1501,12 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         if not k.source:  # without source files, any change makes it worth doing again
             about = everything or dict.fromkeys(s.listed or (), 0)
             add(kind, k.prompt, {}, min(s.tokens, 60_000), about=about, file="")
-        targets = s.targets.get(kind, [])
-        for line, f in sorted(targets, key=lambda x: -heat(x[1])) if k.source == "files" else targets:
+        targets = s.targets.get(kind, {})
+        for line in sorted(targets, key=lambda x: -heat(targets[x])) if k.source == "files" else targets:
+            f = targets[line]
             slots = ["path"] if k.source == "files" else "123456789"
             words = [one_line(word) for word in line.split("\t")[:9]]
-            names = [short(word, 100) for word in words]
-            if f:
-                words[0] = names[0] = f.path  # the line can name it in another way
+            names = [word if f and word == f.path else short(word, 100) for word in words]
             add(kind, line, dict(zip(slots, words, strict=False)), f.size / 4 if f else 20_000,
                 sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
                 len(targets) if k.source == "items" else per_kind, file=f.path if f else "",
@@ -1729,8 +1775,8 @@ LIMIT = "your usage limit is reached"
 class Live:
     """A running session: what it has used so far, what it is doing, and how to end it."""
 
-    def __init__(self, max_tokens: float = math.inf, testing: bool = False):
-        self.max_tokens, self.testing = max_tokens, testing  # or it is a run of the user's tests
+    def __init__(self, max_tokens: float = math.inf, testing: str = ""):
+        self.max_tokens, self.testing = max_tokens, testing  # or it is a command of the user's: "the tests are"
         self.usage: dict = {}  # response id -> usage, exact once the response is complete
         self.doing = ""  # its last tool call
         self.stopped = ""  # why laststand ended it
@@ -1788,7 +1834,7 @@ class Live:
             return ""
         self._told, minutes = now, f"{(now - self._began) / 60:.0f} min"
         if self.testing:
-            return f"{minutes}, the tests are still running"
+            return f"{minutes}, {self.testing} still running"
         return f"{minutes}, {human(self.tokens)} tok so far" + (f", last step: {self.doing}" if self.doing else "")
 
     def attach(self, proc) -> None:
@@ -2241,6 +2287,7 @@ FAILED_RES = [re.compile(line, re.M) for line in (r"^(?![ \t]*=).*(?:\bFAIL|\bno
                                                   r"^.*(?:Error|\berror|\bERROR)\b.*$")]
 OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the last ones
 FLOOD = 100_000_000  # bytes that they may print
+LISTING = 1_000_000  # bytes that a command may print which lists what there is to do
 
 
 def site_packages(path: tuple) -> list:
@@ -2363,52 +2410,98 @@ class Bench:
         for path in map(self.copy.path.joinpath, self.there(broken)):
             path.write_text(BROKEN[path.suffix.lower()], encoding="utf-8")
 
-    def run(self, commit: str, live: Live, broken: tuple = (), tell=None) -> Trial:
-        """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
+    def ready(self, commit: str, broken: tuple = ()) -> None:
+        """prepare(), with a second chance in a new copy: `git reset` cannot undo all that tests can do to one, and the
+        user may change a dependency while it is copied."""
         for last in (False, True):
             try:
                 if self.lost:
                     self.move(commit)
-                self.prepare(commit, broken)
-                break
-            except (RuntimeError, OSError) as e:
-                # `git reset` cannot undo all that tests can do to a copy, and the user may change a dependency while
-                # it is copied. So this gets a second chance, in a new copy.
+                return self.prepare(commit, broken)
+            except (RuntimeError, OSError):
                 self.lost = True
                 if last or self.ended():
-                    return Trial(self.ended() or one_line(str(e))[:300], none=True)
-        began, limit = time.monotonic(), self.limit()
-        with scratch_file() as out:  # not a pipe: a server that a test has left behind would keep that open
-            with subprocess.Popen(self.command, shell=True, cwd=self.copy.folder, env=self.env,
-                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **OWN_GROUP) as p:
-                live.attach(p)
-                try:
-                    while p.poll() is None:
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            p.wait(1)
-                        if why := self.ended():
-                            live.stop(why)
-                        elif time.monotonic() - began > limit:
-                            live.stop(f"stopped after {limit:.0f}s")
-                        elif os.fstat(out.fileno()).st_size > FLOOD:
-                            live.stop(f"stopped after {FLOOD / 1e6:.0f} MB of output")
-                        if tell and (news := live.news()):
-                            tell(f"  {news}")
-                finally:
-                    live.kill()  # whatever it has started and left behind
-                    live.attach(None)
+                    raise
+
+    def run(self, commit: str, live: Live, broken: tuple = (), tell=None) -> Trial:
+        """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
+        try:
+            self.ready(commit, broken)
+        except (RuntimeError, OSError) as e:
+            return Trial(self.ended() or one_line(str(e))[:300], none=True)
+        began = time.monotonic()
+        with scratch_file() as out:
+            code = self.watch(self.command, self.copy.folder, live, self.limit(), FLOOD, out, tell=tell)
             seconds = time.monotonic() - began
             out.seek(max(0, out.seek(0, os.SEEK_END) - OUTPUT_LIMIT))
-            said = printable(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.read().decode("utf-8", "replace")))
+            said = printed(out.read())
         why = live.stopped
         self.lost = bool(why)  # something can still be at work in there: a container outlives what has started it
-        if p.returncode and not why:
-            why = next((one_line(line[0])[:150] for r in FAILED_RES if (line := r.search(said))),
-                       f"exit code {p.returncode}")
+        if code and not why:
+            why = next((one_line(line[0])[:150] for r in FAILED_RES if (line := r.search(said))), f"exit code {code}")
         if not why:
             self.spoilt = False
         end = self.ended() if live.stopped else ""
         return Trial(end or why, said, seconds, bool(live.stopped), bool(end))
+
+    def watch(self, command: str, folder: Path, live: Live, limit: float, flood: int, out, err=subprocess.STDOUT,
+              tell=None) -> int:
+        """Run a command in this copy. Returns its exit code. If it had to be ended, live.stopped says why. What it
+        prints goes to files, not into a pipe: a server that a test has left behind would keep that open."""
+        began = time.monotonic()
+        with subprocess.Popen(command, shell=True, cwd=folder, env=self.env, stdin=subprocess.DEVNULL, stdout=out,
+                              stderr=err, **OWN_GROUP) as p:
+            live.attach(p)
+            try:
+                while p.poll() is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(1)
+                    if why := self.ended():
+                        live.stop(why)
+                    elif time.monotonic() - began > limit:
+                        live.stop(f"stopped after {limit:.0f}s")
+                    elif os.fstat(out.fileno()).st_size > flood:
+                        live.stop(f"stopped after {flood / 1e6:.0f} MB of output")
+                    if tell and (news := live.news()):
+                        tell(f"  {news}")
+            finally:
+                live.kill()  # whatever it has started and left behind
+                live.attach(None)
+        return p.returncode
+
+    def listing(self, k: Kind, limit: float) -> tuple[list, str]:
+        """The lines that the command of such a kind prints, and what the user should know about them. What it says
+        besides, on the way for errors, only matters if there are none."""
+        self.ready(self.copy.start)
+        self.spoilt = False  # the next command can have the same dependencies
+        live, folder = Live(testing="the command is"), self.copy.path / k.folder
+        with scratch_file() as out, scratch_file() as err:
+            code = self.watch(k.each, folder, live, limit, LISTING, out, err, say)
+            size, last = out.seek(0, os.SEEK_END), max(0, err.seek(0, os.SEEK_END) - 5000)
+            out.seek(0)
+            err.seek(last)
+            text, said = printed(out.read(LISTING)), printed(err.read()).split("\n")
+        self.lost = bool(live.stopped)  # see run()
+        problem = f"{live.stopped}. Only what it had listed by then counts" if live.stopped else ""
+        if size > LISTING and not problem:
+            problem = "it lists more than 1 MB. The rest does not count"
+        if problem:
+            text = text[:text.rfind("\n") + 1]  # the last line may not be whole
+        # Some tools print whole paths. Those of this copy are gone in a moment, and new every time.
+        for path in (folder, folder.resolve(), self.copy.path, self.copy.path.resolve()):
+            text = text.replace(f"{path}{os.sep}", "").replace(f"{path.as_posix()}/", "")
+        lines = ["\t".join(one_line(word)[:2000] for word in line.split("\t")).strip() for line in text.split("\n")]
+        lines = list(dict.fromkeys(filter(None, lines)))
+        if len(lines) > 1000:
+            problem = f"it lists {len(lines):,} things. Only the first 1,000 count"
+        if not (lines or problem):
+            said = next((one_line(line)[:200] for line in reversed(said) if line.strip()), "")
+            problem = ("it lists nothing" + (f". It has ended with code {code}" if code else "")
+                       + (f", and says: {said}" if said else ""))
+            if self.left_out and (code or said):
+                problem += (". These variables were kept from it, because they look like secrets: "
+                            f"{', '.join(self.left_out)}")
+        return lines[:1000], problem
 
     def installed_in(self) -> str:
         """Where the command has installed this copy for the user, or ""."""
@@ -2730,7 +2823,7 @@ class Run:
                             self.settle(job, f"parked: no test result ({end})", "parked")
                             continue
                         self.say(f"  [{job.number}] now the tests, with its work and all that has landed before")
-                        job.live = Live(testing=True)
+                        job.live = Live(testing="the tests are")
                         job.future = self.pool.submit(self.try_out, job)
                         return
                     if job.commit:
@@ -2798,10 +2891,10 @@ class Run:
         problem, advice, code, place, proof = "", "", (), "", Trial()
         try:
             self.bench = Bench(self.s.test, self.root, self.state / "bench", self.s.base, self.test_limit, self.ended)
-            trial = self.bench.run(self.s.base, Live(testing=True), tell=self.say)
+            trial = self.bench.run(self.s.base, Live(testing="the tests are"), tell=self.say)
             self.longest, code, place = trial.seconds, self.sources(), self.bench.installed_in()
             if code and not (trial.why or place):
-                proof = self.bench.run(self.s.base, Live(testing=True), code, tell=self.say)
+                proof = self.bench.run(self.s.base, Live(testing="the tests are"), code, tell=self.say)
         except (RuntimeError, OSError) as e:
             trial = Trial(one_line(str(e))[:300], none=True)
         self.look()
@@ -2846,7 +2939,7 @@ class Run:
             if not trial.why:
                 trial.doubt = self.doubt(job, trial)
             elif self.red and not (trial.none or self.ended()):
-                job.live = Live(testing=True)
+                job.live = Live(testing="the tests are")
                 again = self.bench.run(self.tip, job.live)
                 trial.alone = bool(again.why) and not again.none
             return trial
@@ -2865,7 +2958,7 @@ class Run:
         code = [path for path, _ in changed if can_break(path)]
         code = [path for path in code if not is_test_path(path)] or code
         if (broken := self.bench.there(code)) and not self.ended():
-            job.live = Live(testing=True)
+            job.live = Live(testing="the tests are")
             again = self.bench.run(job.commit, job.live, broken)
             trial.more = again.seconds
             if not again.why:
@@ -3224,8 +3317,8 @@ def some_patterns(value) -> list:
         if ".." in pattern.split("/"):
             raise ValueError(f'"{short(pattern)}" leads out of the folder that it stands for. No pattern can do that')
         if pattern.startswith("!"):
-            raise ValueError(f'"{short(pattern)}" would allow something again, and that is not possible. Name only '
-                             "what is off limits")
+            raise ValueError(f'"{short(pattern)}" would take something back, and that is not possible. Name only what '
+                             "is meant")
     if len(patterns) > 1000:
         raise ValueError(f"{len(patterns):,} patterns are too many. Name whole folders")
     return patterns
@@ -3275,6 +3368,7 @@ JOB = {
     "write": ("true or false", a_switch),
     "files": ("a list of patterns, as in a .gitignore", some_patterns),
     "items": ("a list of lines", some_items),
+    "each": ("a command", a_line),
     "value": ("a number from 0 to 1,000,000", lambda value: a_measure(value, 1_000_000)),
     "words": ("a list of words", lambda value: [word.lower() for word in a_list(value)]),
     "most": ("a whole number from 1 on", lambda value: a_number(value, 1)),
@@ -3283,7 +3377,7 @@ JOB = {
     "tokens": ("a whole number from 0 on", lambda value: a_number(value, 0)),
     "per-token": ("a number from 0 to 1,000", lambda value: a_measure(value, 1000)),
 }
-SOURCES = {"files": "path", "items": "1"}  # where jobs come from, and what stands in braces for each thing there
+SOURCES = {"files": "path", "items": "1", "each": "1"}  # where jobs come from, and what is in the braces for each
 TABLES = ("settings", "job", "mode", "model")
 MODEL = {"price": "dollars for a million input tokens, from 0.001 to 1,000,000",
          "quality": "a number from 0.001 to 1,000,000, such as 0.6 for haiku and 1 for opus"}
@@ -3412,7 +3506,7 @@ def make_kind(label: str, name: str, *tables: dict) -> Kind:
     if about and f"{{{about}}}" not in prompt:
         raise RuntimeError(f"{label}: the prompt has to say {{{about}}}, or no job would know what it is about")
     if not about and (stray := re.search(r"\{(path|1)\}", prompt)):
-        needs = "" if ours else f", unless there are {'files' if stray[1] == 'path' else 'items'}"
+        needs = "" if ours else f", unless the table has {'files' if stray[1] == 'path' else 'items or each'}"
         raise RuntimeError(f"{label}: nothing stands for {stray[0]} here{needs}")
     return Kind(**{key.replace("-", "_"): value for key, value in found.items()})
 
@@ -3592,9 +3686,9 @@ def main(argv=None) -> int:
 
 
 def command(args, root: Path) -> int:
-    s = scan(root, args.exclude)
+    began, s = time.time(), scan(root, args.exclude)
     s.only, s.skip = args.only, args.skip
-    find_targets(s)
+    find = functools.partial(find_targets, s, min(args.task_timeout, args.deadline or math.inf), args.cmd == "run")
     s.test, told, theirs = args.test or "", "", ""
     # If nothing can be changed, there is nothing to test.
     changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
@@ -3612,6 +3706,7 @@ def command(args, root: Path) -> int:
         print(f"note: the same goes for {len(s.unused) - 5} more of these patterns")
     past = Past(s, again=args.again)
     if args.cmd == "scan":
+        find()
         tasks = build_tasks(s, past=past)
         calib = Calibration()
         print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
@@ -3652,6 +3747,7 @@ def command(args, root: Path) -> int:
         print(f"error: {problem}\n{quoted(theirs)}\n{way}, or go without: then add --no-test, and nothing checks what "
               "the jobs change", file=sys.stderr)
         return 2
+    find()
     calib = Calibration()
     per_kind, dropped = 5, 0
     while True:  # burn mode: widen the job pool until it can soak up the whole budget
@@ -3752,7 +3848,7 @@ def command(args, root: Path) -> int:
             return 1
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
-                deadline=time.time() + args.deadline if args.deadline is not None else None,
+                deadline=(began if args.yes else time.time()) + args.deadline if args.deadline is not None else None,
                 task_timeout=args.task_timeout, workers=args.jobs, max_commits=args.max_commits,
                 approved={t.id: allowed[t.id] for t, _ in picks + standby})
     say(f"\ndone: {counts(r['jobs'])} | spent {budget.fmt(r['spent'])} of "

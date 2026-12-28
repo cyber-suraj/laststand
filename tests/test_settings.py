@@ -284,7 +284,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ("[settings]\nreserve = false", "reserve takes"),
     ('[settings]\nexclude = [1]', "exclude takes a list of patterns"),
     ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "exclude takes"),
-    ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would allow something again'),
+    ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would take something back'),
     ('[settings]\nexclude = ["./"]', "exclude takes"), ('[settings]\nexclude = ["."]', "exclude takes"),
     ('[settings]\nexclude = ["\\u3164"]', "exclude takes"),  # looks empty
     ('[settings]\nexclude = ["../docs/"]', 'exclude: "../docs/" leads out of the folder'),
