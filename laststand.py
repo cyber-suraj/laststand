@@ -1889,7 +1889,7 @@ class Run:
         something that the command names."""
         words = re.split(r"[\s'\"=;&|()<>]+", self.s.test.replace("\\", "/"))
         return bool(TEST_SETUP_RE.search(path)) or not is_test_path(path) and any(
-            f"/{path}".endswith(f"/{word.removeprefix('./')}") for word in words if word.strip("./"))
+            f"/{path}".endswith(f"/{word.removeprefix('./')}") for word in words)
 
     def sources(self) -> tuple:
         """The source files of the last commit, as git names them. Those that decide what the tests say only count if

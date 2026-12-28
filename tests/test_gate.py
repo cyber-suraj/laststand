@@ -8,6 +8,7 @@ import threading
 import time
 import venv
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,10 +86,11 @@ def test_tests_that_do_not_notice_broken_code_stop_the_run(tested, calib, monkey
     assert not r["jobs"] and picture(tested) == before
 
 
-def test_a_broken_configuration_proves_nothing(tested, calib, monkeypatch):
+@pytest.mark.parametrize("name", ["run.config.py", "vendor/lib.py"])
+def test_broken_settings_and_libraries_prove_nothing(tested, calib, monkeypatch, name):
     """A runner that cannot start fails as well. That does not say that it looks at the code."""
-    write(tested, "run.config.py", "ready = True\n")
-    write(tested, "tests/run.py", "exec(open('run.config.py').read())\n")
+    write(tested, name, "ready = True\n")
+    write(tested, "tests/run.py", f"exec(open({name!r}).read())\n")
     sh(tested, "add", "-A")
     sh(tested, "commit", "-q", "-m", "runner")
     Team(monkeypatch, work=no_session)
@@ -140,6 +142,32 @@ def test_what_starts_the_tests_is_not_broken(tested, calib, monkeypatch, name, t
     Team(monkeypatch, work=no_session)
     r = run(tested, calib, edits("a"), test=command)
     assert r["stop"].startswith("needs setup: the tests pass even with broken code")
+
+
+@pytest.mark.parametrize("command, path, decides", [
+    ("cd web && 'scripts/check.sh'", "web/scripts/check.sh", True),
+    (r"powershell scripts\check.ps1", "scripts/check.ps1", True),
+    ("check.sh", "src/precheck.sh", False),
+    ("pytest tests/test_shop.py", "tests/test_shop.py", False),  # this one is a test itself
+    ("npm test", "src/npm.js", False),
+])
+def test_what_the_command_names_decides_what_the_tests_say(command, path, decides):
+    assert laststand.Run.decides(SimpleNamespace(s=SimpleNamespace(test=command)), path) is decides
+
+
+def test_in_a_subfolder_the_code_in_there_is_tested(tmp_path, calib, monkeypatch):
+    """Paths are given in two ways then: as seen from there, and as seen from the top."""
+    root = tmp_path / "shops"
+    write(root, "web/src/shop.py", "x = 1\n")
+    write(root, "web/tests/check.py", "exec(open('src/shop.py').read())\n")
+    write(root, "other.py", "x = 1\n")
+    sh(root, "init", "-q", "-b", "main")
+    sh(root, "add", "-A")
+    sh(root, "commit", "-q", "-m", "init")
+    Team(monkeypatch, work=lambda folder, prompt, live:
+         write(folder, "src/shop.py", "x = 2\n" if prompt == "edit 1" else "def (\n"))
+    r = run(root / "web", calib, edits("a", "a"))
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked"}
 
 
 def test_a_job_that_changes_what_starts_the_tests_is_not_called_verified(tested, calib, monkeypatch):
@@ -266,6 +294,14 @@ def test_the_other_packages_of_a_workspace_are_those_of_the_copy_too(editable, c
     Team(monkeypatch, work=job)
     r = run(editable, calib, edits("a"), test=command.replace(PYTHON, "python"))
     assert verdicts(r) == {"edit 1": "parked" if bad else "verified"}
+
+
+def test_a_note_about_another_project_changes_nothing(editable, calib, monkeypatch, tmp_path):
+    """Python would look there last. What it finds there must not hide what is installed."""
+    write(tmp_path, "other/helper.py", "raise ImportError('the wrong one')\n")
+    write(site_packages(editable / ".venv"), "other.pth", str(tmp_path / "other") + "\n")
+    Team(monkeypatch, work=break_the_shop)
+    assert verdicts(run(editable, calib, edits("a"), test="python tests/check.py")) == {"edit 1": "parked"}
 
 
 def test_a_module_does_not_count_as_looked_at_because_of_its_package(editable, calib, monkeypatch):
@@ -579,6 +615,7 @@ def test_dependencies_that_cannot_be_copied_get_a_second_chance(tested, calib, m
     else:
         assert verdicts(r) == {"edit 1": "parked", "edit 2": "parked"} and r["skipped"] == ["edit 3", "edit 4"]
         assert "no test result (cannot copy node_modules: it has just gone)" in statuses(r)["edit 2"]
+        assert len(seen) == 3  # nobody tries to find out whether the tests fail by themselves
         assert "the remaining editing jobs were dropped: their work could not be tested either" in r["stop"]
 
 
@@ -599,6 +636,17 @@ def test_tests_that_cannot_even_be_started_do_not_crash_the_run(tested, calib, m
     assert r["stop"].startswith(stop) and only_checkout(tested)
     assert statuses(r).get("edit 1", "parked: no test result ([Errno 11] too many)").startswith(
         "parked: no test result ([Errno 11] too many)")
+
+
+def test_tests_that_cannot_be_run_on_broken_code_have_not_noticed_it(tested, calib, monkeypatch):
+    def prepare(self, commit, broken, real=laststand.Bench.prepare):
+        if broken:
+            raise RuntimeError("the disk is full")
+        real(self, commit, broken)
+    monkeypatch.setattr(laststand.Bench, "prepare", prepare)
+    Team(monkeypatch, work=no_session)
+    r = run(tested, calib, edits("a"))
+    assert r["stop"] == "stopped before the first job: the disk is full" and r["exit"] == 1
 
 
 def test_a_file_that_nobody_can_copy_is_named(tested, calib, monkeypatch):
@@ -944,14 +992,20 @@ def test_a_new_copy_has_its_files_broken_as_well(tested, calib, monkeypatch):
 
 
 @pytest.mark.skipif(WINDOWS, reason="no named pipes")
-def test_git_does_not_wait_for_ever_for_something_that_the_tests_have_left(tested, calib, monkeypatch):
+@pytest.mark.parametrize("patience, deadline", [(1, None), (60, 4)])
+def test_git_does_not_wait_for_ever_for_something_that_the_tests_have_left(tested, calib, monkeypatch, patience,
+                                                                           deadline):
     """It reads `.gitattributes`, and nobody ever writes into this one."""
-    monkeypatch.setattr(laststand, "PATIENCE", 1)
+    monkeypatch.setattr(laststand, "PATIENCE", patience)
     command = suite(tested, CHECK + "import os\nif not os.path.exists('.gitattributes'): os.mkfifo('.gitattributes')\n")
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
     began = time.monotonic()
-    r = run(tested, calib, edits("a"), test=command)
-    assert verdicts(r) == {"edit 1": "verified"} and time.monotonic() - began < 30 and only_checkout(tested)
+    r = run(tested, calib, edits("a"), test=command, deadline=deadline and time.time() + deadline)
+    assert time.monotonic() - began < 30 and only_checkout(tested)
+    if deadline:
+        assert r["stop"] == "stopped before the first job: the deadline has come"
+    else:
+        assert verdicts(r) == {"edit 1": "verified"}
 
 
 @pytest.mark.skipif(WINDOWS or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="rights that do not hold here")
@@ -1283,10 +1337,10 @@ def test_the_deadline_ends_the_tests_and_keeps_the_work(tested, calib, monkeypat
         write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
         write(folder, "src/late.py", "x = 1\n")
     Team(monkeypatch, 2, work=job)
-    r = run(tested, calib, edits("a", "b"), 2, test=suite(tested, waits_for(tmp_path / "never", "src/late.py")))
+    r = run(tested, calib, edits("a", "b", "b"), 2, test=suite(tested, waits_for(tmp_path / "never", "src/late.py")))
     assert all(s.startswith("parked: no test result (the deadline has come)") for s in statuses(r).values())
     assert [f"src/{j['title'][-1]}.py" in patch_of(r, j) for j in r["jobs"]] == [True, True]
-    assert r["stop"] in ("deadline reached", "all jobs done") and time.monotonic() - began < 25
+    assert r["stop"] == "deadline reached" and r["skipped"] == ["edit 3"] and time.monotonic() - began < 25
 
 
 # ------------------------------------------------------------ what the user and the models are told
