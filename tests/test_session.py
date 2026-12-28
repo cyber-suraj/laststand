@@ -9,7 +9,20 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import FAKE_CLAUDE, QUIET, REAL_CLAUDE_CLI, REAL_RUN_CLAUDE, clean, sh
+from conftest import (
+    FAKE_CLAUDE,
+    QUIET,
+    REAL_CLAUDE_CLI,
+    REAL_RUN_CLAUDE,
+    clean,
+    make_messy,
+    only_checkout,
+    patch_of,
+    picture,
+    records,
+    report,
+    sh,
+)
 from laststand import Live, Result, build_tasks, execute, parse_budget, scan
 
 WINDOWS = sys.platform == "win32"
@@ -75,6 +88,7 @@ def test_every_session_is_isolated_from_the_repo_and_the_users_setup(fake_claude
     seen = started()["args"]
     after = {flag: seen[i + 1] for i, flag in enumerate(seen[:-1]) if flag.startswith("--")}
     assert "--restricted" in seen and "--strict-mcp-config" in seen  # no hooks, plugins, MCP servers, outside files
+    assert "--no-session-persistence" in seen  # and nothing left among the user's own sessions
     assert after["--tools"] == after["--allowedTools"] == tools  # and never a shell
     assert "Read(**/.env*)" in after["--disallowedTools"]
     assert ("acceptEdits" in seen) is write
@@ -183,7 +197,7 @@ def test_a_finished_session_that_does_not_end_is_put_to_an_end(fake_claude, monk
 def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo):
     fake_claude("overage")
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
-    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text(encoding="utf-8"))
+    [run] = records(repo)
     assert len(run["jobs"]) == 1 and run["stop"] == "stopped: " + laststand.OVERAGE
     assert 0 < run["spent"] < 3 * 5010 and clean(repo)
 
@@ -226,7 +240,7 @@ def start_run(repo, tmp_path, **popen):
 
 
 @pytest.mark.parametrize("name", ["SIGBREAK"] if WINDOWS else ["SIGTERM", "SIGHUP", "SIGINT"])
-def test_a_signal_ends_the_session_restores_the_repo_and_writes_the_report(repo, tmp_path, name):
+def test_a_signal_ends_the_session_keeps_its_changes_and_writes_the_report(repo, tmp_path, name):
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
     p = start_run(repo, tmp_path, stdout=subprocess.PIPE, **group)
     p.stdout.close()  # the terminal is gone: printing fails from now on
@@ -237,13 +251,12 @@ def test_a_signal_ends_the_session_restores_the_repo_and_writes_the_report(repo,
         p.send_signal(signal.SIGTERM)  # a second signal must not cut the cleanup short
     p.wait(30)
     assert p.returncode == 130, p.stderr.read()
-    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text(encoding="utf-8"))
+    [run] = records(repo)
     [job] = run["jobs"]
-    assert run["stop"].startswith("interrupted") and "interrupted (changes parked in git stash)" in job["status"]
+    assert run["stop"] == "interrupted" and job["status"].startswith("failed: interrupted (its changes: out/")
     assert job["tokens"] == 3 * 1002  # what it really used, not the estimate
-    assert list((repo / ".laststand").glob("report-*.md"))
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo)
-    assert "laststand-parked" in sh(repo, "stash", "list")
+    assert "half.py" in patch_of(run, job) and "interrupted" in report(repo)
+    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo) and only_checkout(repo)
 
 
 def test_an_interrupt_while_a_session_is_being_started_does_not_wait_for_it(fake_claude, monkeypatch, tmp_path):
@@ -275,6 +288,17 @@ def test_a_second_run_in_the_same_repo_is_refused(repo, tmp_path, capsys):
         pass
 
 
+def test_a_killed_run_has_not_touched_the_checkout_and_the_next_one_cleans_up(repo, tmp_path):
+    make_messy(repo)
+    before = picture(repo)
+    p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL)
+    p.kill()  # no clean-up at all, like a power cut
+    p.communicate()
+    assert picture(repo) == before and not only_checkout(repo)
+    assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 0
+    assert picture(repo) == before and only_checkout(repo)
+
+
 # ------------------------------------------------------------ what a token of each model takes from a token budget
 
 def test_a_run_books_tokens_by_the_price_of_the_model(plain, calib, monkeypatch):
@@ -290,7 +314,7 @@ def test_plan_and_report_say_how_tokens_are_counted(repo, capsys):
     assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 0
     out = capsys.readouterr().out
     assert line in out and "counts as" in out and "est $" not in out
-    assert line in next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
+    assert line in report(repo)
     for flags in (["-b", "2M", "--models", "haiku"], ["-b", "$2"]):  # one measure only: nothing to explain
         assert laststand.main(["plan", str(repo), *flags]) == 0
         assert "tokens count at" not in capsys.readouterr().out

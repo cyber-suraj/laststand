@@ -9,7 +9,7 @@ import pytest
 
 import laststand
 from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, answer_auth, clean, make_files,
-                      sh)
+                      patch_of, records, report, sh, todo_jobs, writer_stub)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                        goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
@@ -199,12 +199,8 @@ def test_conserve_keeps_the_best_value_tier_of_a_job_the_user_asked_for(calib):
 
 def run_mock_main(repo, capsys, *flags):
     """Plan and mock-run through the command line; returns (jobs shown as approved, jobs that ran)."""
-    for old in (repo / ".laststand").glob("run-*.json"):
-        old.unlink()
     assert laststand.main(["run", str(repo), "--executor", "mock", "-y", *flags]) == 0
-    out = capsys.readouterr().out
-    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
-    return out, run
+    return capsys.readouterr().out, records(repo)[-1]
 
 
 def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
@@ -236,7 +232,7 @@ def test_conserve_has_no_standby(repo, capsys):
 
 def test_scan_non_git(plain):
     s = scan(plain)
-    assert not s.is_git and not s.dirty and s.branch == ""
+    assert not s.is_git and not s.dirty and s.base == ""
     by = {f.path: f for f in s.files}
     assert set(by) == {"src/alpha.py", "src/beta.py", "tests/test_beta.py"}
     assert by["src/alpha.py"].todos == 2
@@ -268,16 +264,16 @@ def test_build_tasks_kinds_and_untested(plain):
 
 def test_scan_git_repo_and_review_task(repo):
     s = scan(repo)
-    assert s.is_git and not s.dirty and s.branch == "main"
+    assert s.is_git and not s.dirty and s.base == sh(repo, "rev-parse", "main")
     assert {f.path: f.churn for f in s.files}["src/alpha.py"] == 1
     assert [t.title for t in build_tasks(s) if t.kind == "review"] == ["Review last 10 commits"]
-    (repo / "src" / "beta.py").write_text("x = 1\n")
     (repo / "requirements.txt").write_text("requests\n")
     s = scan(repo)
-    assert s.dirty and s.manifests == ["requirements.txt"]
-    kinds = [t.kind for t in build_tasks(s)]
-    assert "deps" in kinds
+    assert s.dirty == {"requirements.txt"} and s.manifests == []  # jobs see committed files only
     assert [t.title for t in build_tasks(s) if t.kind == "review"] == ["Review uncommitted changes"]
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "deps")
+    assert scan(repo).manifests == ["requirements.txt"] and "deps" in [t.kind for t in build_tasks(scan(repo))]
 
 
 def test_scan_readme_and_ci_suppress_jobs(plain):
@@ -381,10 +377,9 @@ def test_execute_mock_writes_report_and_leaves_repo_alone(repo, calib):
     r = execute(s, build_tasks(s), parse_budget("2M"), calib, "ship", ["opus"], executor="mock",
                 say=lambda *_: None)
     assert r["jobs"] and all(j["status"] == "ok" for j in r["jobs"])
-    assert (repo / r["report"]).is_file()
-    run = json.loads((repo / ".laststand" / f"run-{r['stamp']}.json").read_text())
+    [run] = records(repo)
     assert run["spent"] == r["spent"] and len(run["jobs"]) == len(r["jobs"])
-    assert all((repo / j["output"]).is_file() for j in r["jobs"])
+    assert Path(r["report"]).is_file() and all((Path(r["report"]).parent / j["output"]).is_file() for j in r["jobs"])
     assert r["branch"] == ""
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert sh(repo, "rev-parse", "HEAD") == head
@@ -397,7 +392,7 @@ def test_execute_mock_non_git_dir(plain, calib):
     s = scan(plain)
     r = execute(s, [t for t in build_tasks(s) if not t.write], parse_budget("1M"), calib, "", ["opus"],
                 executor="mock", say=lambda *_: None)
-    assert r["jobs"] and (plain / r["report"]).is_file()
+    assert r["jobs"] and Path(r["report"]).is_file()
 
 
 def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
@@ -420,25 +415,7 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     subjects = sh(repo, "log", "--format=%s", f"main..{r['branch']}").splitlines()
     assert len(subjects) == sum(calls) and all(x.startswith("laststand: ") for x in subjects)
     assert sum("(committed)" in j["status"] for j in r["jobs"]) == sum(calls)
-    assert ".laststand" not in sh(repo, "ls-tree", "-r", "--name-only", r["branch"])
     assert len(Calibration(path=calib.path).rows) == len(calls)
-
-
-def test_execute_failing_stub_parks_changes_in_stash(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        if write:
-            (Path(cwd) / "half_done.py").write_text("x = 1\n")
-        return Result(False, tokens=40_000, usd=0.2, error="boom")
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    s = scan(repo)
-    tasks = [t for t in build_tasks(s) if t.kind == "tests"]
-    r = execute(s, tasks, parse_budget("400k"), calib, "", ["opus"], say=lambda *_: None)
-    assert [j["status"] for j in r["jobs"]] == ["failed: boom (changes parked in git stash)"]
-    assert "laststand-parked-" in sh(repo, "stash", "list")
-    assert r["branch"] == "" and r["value"] == 0
-    assert sh(repo, "branch", "--list", "laststand/*") == ""
-    assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
-    assert clean(repo) and not (repo / "half_done.py").exists()
 
 
 def test_execute_unknown_spend_charges_estimate(repo, calib, monkeypatch):
@@ -466,7 +443,7 @@ def test_main_plan(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "2M", "-g", "test coverage"]) == 0
     out = capsys.readouterr().out
     assert "plan:" in out and "Write tests for src/alpha.py" in out
-    assert not (repo / ".laststand").exists()
+    assert not laststand.HOME.exists()  # a plan leaves no trace
 
 
 def test_main_plan_nothing_fits_or_empty(repo, tmp_path, capsys):
@@ -491,7 +468,7 @@ def test_main_run_mock(repo, capsys):
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock", "-y"]) == 0
     out = capsys.readouterr().out
     assert "done:" in out and "report:" in out
-    assert list((repo / ".laststand").glob("report-*.md"))
+    assert f"report: {laststand.state_dir(repo)}" in out and "stopped because" in report(repo)
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main" and clean(repo)
     assert not (laststand.HOME / "history.jsonl").exists()
 
@@ -499,14 +476,14 @@ def test_main_run_mock(repo, capsys):
 def test_main_run_requires_confirmation(repo, monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock"]) == 2
-    assert not (repo / ".laststand").exists()
+    assert records(repo) == []
 
 
 def test_main_drops_write_jobs_outside_git(plain, capsys):
     assert laststand.main(["run", str(plain), "-b", "1M", "--executor", "mock", "-y", "-w", "edit stuff"]) == 0
     out = capsys.readouterr().out
-    assert "repo-editing jobs dropped: not a git repo" in out
-    run = json.loads(next((plain / ".laststand").glob("run-*.json")).read_text())
+    assert "repo-editing jobs dropped: they need a git repository" in out
+    [run] = records(plain)
     assert run["jobs"] and not {j["kind"] for j in run["jobs"]} & {"tests", "todo", "bughunt", "docs", "ci"}
     assert "edit stuff" not in [j["title"] for j in run["jobs"]]
 
@@ -578,11 +555,6 @@ def test_execute_mock_sweep_stays_within_budget(tmp_path, calib, shard):
 
 
 # ------------------------------------------------------------ fixes from the adversarial review
-
-def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
-    if write:
-        (Path(cwd) / "w.py").write_text("x = 1\n")
-    return Result(True, tokens=40_000, usd=0.2, text="t")
 
 
 def test_parse_duration_rejects_zero():
@@ -666,19 +638,6 @@ def test_oracle_cannot_smuggle_editing_jobs_into_an_unprotected_tree(plain, monk
     assert len(calls) >= 2 and not any(calls)
 
 
-def test_execute_refuses_editing_jobs_on_a_dirty_tree(repo, calib, monkeypatch):
-    (repo / "src" / "alpha.py").write_text("user work in progress\n")
-    calls = []
-    monkeypatch.setattr(laststand, "run_claude",
-                        lambda prompt, cwd, model, write, *a, **k: calls.append(write) or Result(True, 1000, 0.01, "t"))
-    s = scan(repo)
-    assert s.dirty
-    execute(s, build_tasks(s), parse_budget("2M"), calib, "", ["opus"], **QUIET)
-    assert calls and not any(calls)
-    assert (repo / "src" / "alpha.py").read_text() == "user work in progress\n"
-    assert sh(repo, "branch", "--list", "laststand*") == ""
-
-
 def test_oracle_applies_nothing_when_its_answer_is_invalid(plain, calib):
     s = scan(plain)
     tasks = build_tasks(s)
@@ -746,21 +705,6 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     assert "keep.txt" in sh(top, "show", "--stat", r["branch"])  # everything the job touched is in its commit
 
 
-def test_report_job_that_edits_files_is_parked_and_failed(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        (Path(cwd) / "src" / "alpha.py").write_text("clobbered\n")
-        return Result(True, tokens=1000, usd=0.01, text="t")
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    before = (repo / "src" / "alpha.py").read_text()
-    s = scan(repo)
-    r = execute(s, [t for t in build_tasks(s) if t.kind == "security"], parse_budget("1M"), calib, "", ["opus"],
-                **QUIET)
-    assert r["jobs"][0]["status"].startswith("failed: read-only job changed files")
-    assert r["value"] == 0
-    assert (repo / "src" / "alpha.py").read_text() == before
-    assert "laststand-unexpected" in sh(repo, "stash", "list")
-
-
 def test_existing_branch_named_laststand_does_not_crash(repo, calib, monkeypatch):
     sh(repo, "branch", "laststand")
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
@@ -817,49 +761,6 @@ def test_jobs_proposed_by_the_oracle_are_shown_in_full_and_cannot_paint_the_term
 
 # ------------------------------------------------------------ fixes from the second review round
 
-def todo_jobs(s):
-    return [t for t in build_tasks(s) if t.kind == "todo"]
-
-
-def test_branch_sharing_its_name_with_a_tag_is_restored(repo, calib, monkeypatch):
-    sh(repo, "checkout", "-q", "-b", "v1")
-    sh(repo, "tag", "v1")
-    monkeypatch.setattr(laststand, "run_claude", writer_stub)
-    s = scan(repo)
-    assert s.branch == "v1" and s.head == "refs/heads/v1"
-    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/v1" and "WARNING" not in r["stop"]
-    assert r["jobs"][0]["status"] == "ok (committed)" and r["branch"]
-
-
-def test_job_that_switches_branch_is_not_committed_anywhere(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        sh(cwd, "checkout", "-q", "main")
-        (Path(cwd) / "src" / "alpha.py").write_text("written on main\n")
-        return Result(True, tokens=1000, usd=0.01, text="t")
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    tip = sh(repo, "rev-parse", "main")
-    s = scan(repo)
-    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"].startswith("failed: job left the work branch") and r["value"] == 0
-    assert sh(repo, "rev-parse", "main") == tip and sh(repo, "status", "--porcelain") == ""
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and r["branch"] == ""
-    assert "laststand-parked" in sh(repo, "stash", "list")
-
-
-def test_agent_commit_on_the_users_branch_is_called_out(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        sh(cwd, "checkout", "-q", "main")
-        (Path(cwd) / "w.py").write_text("x = 1\n")
-        sh(cwd, "add", "-A")
-        sh(cwd, "commit", "-q", "-m", "rogue")
-        return Result(True, tokens=1000, usd=0.01, text="t")
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    tip = sh(repo, "rev-parse", "main")
-    s = scan(repo)
-    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert f"main itself moved during the run (it was at {tip[:10]})" in r["stop"]
-
 
 def test_conserve_does_not_exempt_oracle_extras(plain, calib):
     s = scan(plain)
@@ -868,34 +769,6 @@ def test_conserve_does_not_exempt_oracle_extras(plain, calib):
     price(tasks, "", parse_budget("2M"), ["haiku"], calib)
     ids = set(laststand.allowed_tiers(tasks, "conserve"))
     assert "custom-zz" not in ids and any(t.pinned and t.id in ids for t in tasks)
-
-
-def test_interrupted_job_is_reported_charged_and_its_stash_named(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
-        raise KeyboardInterrupt
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    s = scan(repo)
-    b = parse_budget("1M")
-    r = execute(s, todo_jobs(s), b, calib, "", ["opus"], **QUIET)
-    assert r["stop"].startswith("interrupted") and "laststand-interrupted" in r["stop"]
-    assert len(r["jobs"]) == 1 and r["jobs"][0]["status"].startswith("interrupted")
-    assert b.spent > 0 and r["value"] == 0
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and sh(repo, "status", "--porcelain") == ""
-    assert "laststand-interrupted" in sh(repo, "stash", "list")
-
-
-def test_crash_restores_the_repo_writes_the_report_and_reraises(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
-        (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
-        raise ValueError("boom")
-    monkeypatch.setattr(laststand, "run_claude", stub)
-    s = scan(repo)
-    with pytest.raises(ValueError):
-        execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and sh(repo, "status", "--porcelain") == ""
-    reports = list((repo / ".laststand").glob("report-*.md"))
-    assert len(reports) == 1 and "crashed: ValueError: boom" in reports[0].read_text()
 
 
 def test_commits_do_not_go_through_the_repos_hooks_or_signing(repo, calib, monkeypatch):
@@ -943,8 +816,9 @@ def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(rep
     s = scan(repo)
     r = execute(s, build_tasks(s), parse_budget("5M"), calib, "", ["opus"], **QUIET)
     assert calls.count(True) == 1 and calls.count(False) >= 1  # report jobs still run
-    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git refused to commit")]
-    assert len(failed) == 1 and "cleanup mode bogus" in failed[0]["status"] and "editing jobs dropped" in r["stop"]
+    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git commit failed")]
+    assert len(failed) == 1 and "cleanup mode bogus" in failed[0]["status"] and "jobs were dropped" in r["stop"]
+    assert "w.py" in patch_of(r, failed[0])
     assert r["branch"] == "" and sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main"
     assert sh(repo, "status", "--porcelain") == ""
 
@@ -974,10 +848,10 @@ def test_project_inside_a_parent_repo_that_ignores_it(tmp_path):
     assert not any(t.write for t in build_tasks(s)) or laststand.main(["plan", str(proj), "-b", "1M"]) in (0, 1)
 
 
-def test_dirty_paths_handles_worktree_renames(repo):
+def test_both_names_of_a_renamed_file_count_as_changed(repo):
     (repo / "src" / "alpha.py").rename(repo / "src" / "moved.py")
     sh(repo, "add", "-N", "src/moved.py")
-    assert laststand.dirty_paths(repo) == ["src/moved.py"]
+    assert laststand.dirty_paths(repo) == ["src/moved.py", "src/alpha.py"]
 
 
 @pytest.mark.parametrize("path,expected", [
@@ -1027,7 +901,7 @@ def test_an_outage_stops_the_queue_books_nothing_and_exits_nonzero(repo, monkeyp
         return read_result(API_ERRORS[name])
     monkeypatch.setattr(laststand, "run_claude", stub)
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
-    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
+    [run] = records(repo)
     assert len(calls) == 1 and run["spent"] == 0 and len(run["jobs"]) == 1
     assert run["jobs"][0]["title"] not in run["skipped"] and len(run["skipped"]) > 3  # the rest is still to do
     assert API_ERRORS[name]["result"][:40] in run["stop"] and "stopped" in run["stop"]
@@ -1044,7 +918,7 @@ def test_an_outage_in_the_middle_of_a_job_charges_what_was_measured(repo, calib,
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["spent"] == SAMPLE_TOKENS and "parked in git stash" in r["jobs"][0]["status"]
+    assert r["spent"] == SAMPLE_TOKENS and "half.py" in patch_of(r, r["jobs"][0])
     assert clean(repo) and r["exit"] == 1
 
 
@@ -1159,8 +1033,7 @@ def test_the_run_record_is_written_after_every_job(repo, calib, monkeypatch):
     seen = []
 
     def stub(*a, **k):
-        records = [json.loads(f.read_text()) for f in (repo / ".laststand").glob("run-*.json")]
-        seen.append([(r["stop"], len(r["jobs"]), r["spent"]) for r in records])
+        seen.append([(r["stop"], len(r["jobs"]), r["spent"]) for r in records(repo)])
         return Result(True, 1000, 0.01, "t")
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
@@ -1196,8 +1069,7 @@ def test_names_outside_the_consoles_encoding_do_not_crash_the_plan(repo):
     for encoding in ("cp1252", "ascii"):
         p = cli(repo, "run", "-b", "1M", "--executor", "mock", "-y", PYTHONIOENCODING=encoding)
         assert p.returncode == 0 and b"Write tests for src/??.py" in p.stdout, p.stderr.decode()
-    report = next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
-    assert "src/\u767d\u6ca2.py" in report
+    assert "src/\u767d\u6ca2.py" in report(repo)
 
 
 @pytest.mark.parametrize("committed", [False, True])
@@ -1232,8 +1104,7 @@ def test_dollar_figures_are_labelled_as_estimates(repo, capsys, monkeypatch):
 
 def test_the_report_labels_dollar_figures_as_estimates(repo, capsys):
     run_mock_main(repo, capsys, "-b", "1M")
-    report = next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
-    assert "| est $ |" in report and "estimates at API list prices" in report
+    assert "| est $ |" in report(repo) and "estimates at API list prices" in report(repo)
 
 
 @pytest.mark.parametrize("terminal", [True, False])

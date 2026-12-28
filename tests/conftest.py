@@ -1,5 +1,6 @@
 """What the test files share: a sandbox, sample repositories, and a stand-in for the `claude` CLI."""
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -8,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import laststand  # noqa: E402
-from laststand import Calibration  # noqa: E402
+from laststand import Calibration, Result, build_tasks  # noqa: E402
 
 REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
 REAL_CLAUDE_CLI = laststand.claude_cli
@@ -34,6 +35,7 @@ def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
+    monkeypatch.setenv("LASTSTAND_HOME", str(tmp_path / "home"))  # for tests that start it as a program
     for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"),
                  ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")):
         monkeypatch.setenv(k, v)
@@ -42,6 +44,10 @@ def _isolate(tmp_path, monkeypatch):
         raise AssertionError("real claude must never be called from tests")
     monkeypatch.setattr(laststand, "run_claude", boom)
     answer_auth(monkeypatch, PLAN_LOGIN)
+    handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
+    yield
+    for sig, handler in handlers.items():  # a run ignores signals once it cleans up
+        signal.signal(sig, handler)
 
 
 @pytest.fixture
@@ -96,3 +102,68 @@ def fake_claude(monkeypatch, tmp_path):
 
 def clean(root):
     return sh(root, "status", "--porcelain") == ""
+
+
+def records(root):
+    """The run records of a repository, oldest first."""
+    runs = [json.loads(f.read_text(encoding="utf-8")) for f in laststand.state_dir(root).glob("run-*.json")]
+    return sorted(runs, key=lambda r: r["stamp"])
+
+
+def report(root):
+    """The newest report about a repository."""
+    return (laststand.state_dir(root) / f"report-{records(root)[-1]['stamp']}.md").read_text(encoding="utf-8")
+
+
+def todo_jobs(s):  # one editing job
+    return [t for t in build_tasks(s) if t.kind == "todo"]
+
+
+def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
+    if write:
+        (Path(cwd) / "w.py").write_text("x = 1\n")
+    return Result(True, tokens=40_000, usd=0.2, text="t")
+
+
+def patch_of(run, job):
+    """The patch that keeps what a job changed but did not deliver, as text."""
+    return next(laststand.state_dir(run["repo"]).glob(f"out/{run['stamp']}-{job['id']}.patch")).read_text("utf-8")
+
+
+def make_messy(root):
+    """Leave every kind of unfinished work in a checkout."""
+    for name, text in ((".gitignore", "private/\n*.local\n"), ("config.py", "HOST = 'prod'\n"),
+                       ("staged.py", "x = 1\n"), ("old.py", "x = 1\n")):
+        (root / name).write_text(text)
+    sh(root, "add", "-A")
+    sh(root, "commit", "-q", "-m", "more")
+    (root / "src" / "beta.py").write_text("put aside\n")
+    sh(root, "stash", "push", "-q", "-m", "mine")
+    (root / "staged.py").write_text("x = 'staged'\n")
+    sh(root, "add", "staged.py")
+    (root / "staged.py").write_text("x = 'staged, then changed'\n")
+    (root / "src" / "beta.py").write_text("x = 'changed'\n")
+    (root / "old.py").unlink()
+    (root / "new file.py").write_text("x = 'new'\n")
+    (root / "config.py").write_text("HOST = 'localhost'\n")
+    sh(root, "update-index", "--assume-unchanged", "config.py")  # `git status` does not show this one
+    (root / "private").mkdir()
+    (root / "private" / "data.txt").write_text("ignored\n")
+    (root / "key.local").write_text("ignored\n")
+    (root / "empty folder").mkdir()
+
+
+def picture(root):
+    """All that a run has to leave alone: refs, stash, index, settings, and every file and folder with its times."""
+    refs = [r for r in sh(root, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+            if not r.startswith("refs/heads/laststand")]
+    files = {f.relative_to(root).as_posix(): (f.stat().st_mtime_ns, f.read_bytes() if f.is_file() else None)
+             for f in root.rglob("*") if f.relative_to(root).parts[0] != ".git"}
+    inside = {f: (root / ".git" / f).read_bytes() for f in ("HEAD", "index", "config", "logs/HEAD", "info/exclude")
+              if (root / ".git" / f).exists()}
+    return refs, sh(root, "stash", "list"), files, inside
+
+
+def only_checkout(root):
+    """True when no working copy of laststand's is left."""
+    return len(sh(root, "worktree", "list").splitlines()) == 1 and not list(laststand.state_dir(root).glob("work/*"))
