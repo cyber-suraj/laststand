@@ -280,6 +280,15 @@ def test_nothing_is_killed_after_a_session_has_ended(fake_claude, monkeypatch, t
     live.kill()
 
 
+def test_a_session_that_has_to_end_before_it_has_begun_is_not_waited_for(fake_claude, tmp_path):
+    """The run was told to end while the program was being started."""
+    fake_claude("silent")
+    live, began = Live(), time.monotonic()
+    live.stop("interrupted")
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60, live=live)
+    assert r.error == "interrupted" and not r.known and time.monotonic() - began < laststand.GRACE / 2
+
+
 def test_a_used_up_limit_ends_the_session():
     live = Live()
     live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}))
@@ -429,9 +438,10 @@ def unlucky(monkeypatch):
     submit = laststand.ThreadPoolExecutor.submit
 
     def interrupted(self, *args, **kwargs):
-        submit(self, *args, **kwargs)
+        session = submit(self, *args, **kwargs)
         signal.raise_signal(signal.SIGINT)
         signal.raise_signal(signal.SIGINT)
+        return session
     monkeypatch.setattr(laststand.ThreadPoolExecutor, "submit", interrupted)
 
 
@@ -447,8 +457,8 @@ def test_an_interrupt_while_a_job_is_being_started_does_not_wait_for_it(fake_cla
     began = time.monotonic()
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 130
     [run] = records(repo)
-    assert [j["status"] for j in run["jobs"]] == ["interrupted (spend unknown, its cap is booked)"]
-    assert run["spent"] > 0 and time.monotonic() - began < 15 and only_checkout(repo)
+    assert [j["status"].split(" (")[0] for j in run["jobs"]] == ["failed: interrupted"] and run["stop"] == "interrupted"
+    assert time.monotonic() - began < 15 and only_checkout(repo)
 
 
 def test_an_interrupt_during_the_planning_call_ends_that_session_too(fake_claude, monkeypatch, repo, capsys):
@@ -467,6 +477,37 @@ def test_an_interrupt_during_the_planning_call_ends_that_session_too(fake_claude
     assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 130
     assert finished[0].error == "interrupted"  # laststand has waited for its end: nothing works on in the background
     assert "no job was started" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("moment", ["_signal", "Timer"])
+def test_a_second_signal_while_the_sessions_are_told_to_end_leaves_none_at_work(fake_claude, monkeypatch, repo, moment):
+    """It hits before the first one has been told, or before it is sure to be killed if it does not listen."""
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    fake_claude("stuck" if moment == "_signal" else "deaf")
+    at_work, hit, attach = [], [], Live.attach
+    place = Live if moment == "_signal" else laststand.threading
+    original = getattr(place, moment)
+
+    def noted(self, proc):
+        at_work.append(self)
+        attach(self, proc)
+
+    def unlucky(*args):
+        if at_work and at_work[0].stopped and not hit:
+            hit.append(signal.raise_signal(signal.SIGINT))
+        return original(*args)
+
+    def press():
+        until(lambda: len(at_work) == 3 and all(live.tokens == 3 * 1002 for live in at_work))
+        signal.raise_signal(signal.SIGINT)
+    monkeypatch.setattr(Live, "attach", noted)
+    monkeypatch.setattr(place, moment, unlucky)
+    threading.Thread(target=press, daemon=True).start()
+    began = time.monotonic()
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "3"]) == 130
+    [run] = records(repo)
+    assert hit and time.monotonic() - began < 20 and only_checkout(repo)
+    assert [j["status"].split(" (")[0] for j in run["jobs"]] == ["failed: interrupted"] * 3
 
 
 def test_a_second_run_in_the_same_repo_is_refused(repo, tmp_path, capsys):

@@ -20,7 +20,8 @@ settled.
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.
 - Every line about a job begins with its number.
-- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment. A second one breaks off what hangs.
+- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment. If git hangs, pressing it again
+  breaks that off.
 
 ## [0.1.2] - 2026-12-28
 

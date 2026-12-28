@@ -208,17 +208,45 @@ def ignore_signals() -> None:
             signal.signal(sig, signal.SIG_IGN)
 
 
+GIT_AT_WORK: list = []  # the git command that is running right now, and since when
+PATIENCE = 2  # seconds after which it may be one that hangs: normally they take a moment
+
+
+def note_signals(noted: list) -> None:
+    """From now on signals are only noted, so that none can hit in the middle of a commit or of the books, and it is
+    up to the run to end in good order. Only git can hang, if a program of the user's that it has to ask never
+    answers. So a second signal ends such a command, and another one kills it."""
+    told: list = []
+
+    def note(*_):
+        noted.append(True)
+        for p, began in GIT_AT_WORK:
+            if len(noted) > 1 and time.monotonic() - began > PATIENCE:  # some people always press Ctrl-C twice
+                signal_all(p, "SIGKILL" if p in told else "SIGTERM")  # told to end, git leaves no lock behind
+                told.append(p)
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) != signal.SIG_IGN:
+            signal.signal(sig, note)
+
+
+def signal_all(proc, name: str) -> None:
+    """Signal a program and all that it has started. It may only be a launcher, which keeps a signal to itself."""
+    if WINDOWS:  # by its full path: Windows looks for a program in the current folder first
+        taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
+        subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+    else:
+        with contextlib.suppress(OSError):  # nothing of it is left
+            os.killpg(proc.pid, getattr(signal, name))
+
+
 @contextlib.contextmanager
-def stoppable(noted: threading.Event | None = None):
+def stoppable():
     """Ctrl-C, `kill` and a closed terminal all raise KeyboardInterrupt, exactly once: further signals are
-    ignored, so that they cannot cut the clean-up short. With `noted`, the first one only sets that. A run then ends
-    in good order, whatever it is doing at that moment, and it takes a second one to break off what hangs."""
+    ignored, so that they cannot cut the clean-up short."""
     stopping = []
 
     def stop(*_):
-        if noted and not noted.is_set():
-            noted.set()
-        elif not stopping:  # a second signal can already be pending when the first is handled
+        if not stopping:  # a second signal can already be pending when the first is handled
             stopping.append(True)
             ignore_signals()
             raise KeyboardInterrupt
@@ -359,10 +387,22 @@ def _git_call(root, args, env) -> dict:
 
 def _git(root, *args: str, **env):
     """Raw git call. None when git itself cannot be run."""
+    if not find_tool("git"):
+        return None
     try:
-        return find_tool("git") and subprocess.run(**_git_call(root, args, env), capture_output=True)
+        with subprocess.Popen(**_git_call(root, args, env), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            GIT_AT_WORK.append((p, time.monotonic()))
+            try:
+                while p.returncode is None:  # step by step: on Windows no signal gets in while Python waits
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        out, err = p.communicate(timeout=1)
+            finally:
+                GIT_AT_WORK.pop()
+                if p.returncode is None:  # Ctrl-C while nothing is being run
+                    signal_all(p, "SIGKILL")
     except OSError:
         return None
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 
 def git_top(root, limit: int, *args: str, **env) -> str:
@@ -370,14 +410,16 @@ def git_top(root, limit: int, *args: str, **env) -> str:
     if not find_tool("git"):
         return ""
     with subprocess.Popen(**_git_call(root, args, env), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
-        text = p.stdout.read(limit)
-        p.kill()
-    return text
+        try:
+            return p.stdout.read(limit)
+        finally:
+            signal_all(p, "SIGKILL")
 
 
 def git_failed(name: str, p) -> RuntimeError:
     """What git said about it, which can quote the settings and the file names of a repository."""
-    return RuntimeError(f"git {name} failed: {one_line(p.stderr)[:300] if p else 'git not found'}")
+    why = one_line(p.stderr)[:300] or "it was broken off" if p else "git not found"
+    return RuntimeError(f"git {name} failed: {why}")
 
 
 def git(root, *args: str, check: bool = False, **env) -> str:
@@ -980,16 +1022,9 @@ class Live:
         self._signal("SIGKILL")
 
     def _signal(self, name: str) -> None:
-        """Signal all that was started. The first process may only be a launcher, which keeps a signal to itself."""
         with self._lock:
-            if self._proc is None:
-                return
-            if WINDOWS:  # by its full path: Windows looks for a program in the current folder first
-                taskkill = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe")
-                subprocess.run([taskkill, "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
-            else:
-                with contextlib.suppress(OSError):  # nothing of it is left
-                    os.killpg(self._proc.pid, getattr(signal, name))
+            if self._proc is not None:
+                signal_all(self._proc, name)
 
 
 def claude_command() -> list:
@@ -1316,7 +1351,7 @@ class Job:
     live: Live
     copy: Worktree | None
     session: Future | None = None
-    landed: bool = False
+    landed: str = ""  # its status, once all that it has changed is on the run's branch
 
 
 class Run:
@@ -1348,15 +1383,13 @@ class Run:
         self.log: list = []
         self.notes: list = []
         self.stop, self.code = "", 0  # why no other job starts, and the exit code
-        self.interrupted = threading.Event()
+        self.signals: list = []  # an entry for each one that has arrived
         self.pool = ThreadPoolExecutor(workers)
 
     def work(self) -> None:
         """Keep as many jobs at work as allowed, until none is left that can start."""
         waiting = False  # nothing else can start before a job has ended
         while True:
-            if self.interrupted.is_set():
-                self.halt("interrupted", 130, "interrupted")
             while not (self.stop or waiting) and len(self.running) < self.workers:
                 if choice := self.choose():
                     self.start(*choice)
@@ -1365,14 +1398,21 @@ class Run:
             if not self.running:
                 return
             done, _ = wait([job.session for job in self.running], timeout=1, return_when=FIRST_COMPLETED)
+            self.look()
             for job in list(self.running):
-                if job.live.over:
-                    self.halt(f"stopped: {job.live.over}", 1, job.live.over)
                 if job.session in done:
                     self.finish(job)
                     waiting = False
                 elif news := job.live.news():
                     self.say(f"  [{job.number}] {news}")
+
+    def look(self) -> None:
+        """See whether the user wants the run to end, or whether a session has come to a limit or to paid usage."""
+        if self.signals:
+            self.halt("interrupted", 130, "interrupted")
+        for job in self.running:
+            if job.live.over:
+                self.halt(f"stopped: {job.live.over}", 1, job.live.over)
 
     def no_more(self, stop: str, code: int) -> None:
         """Start no other job. The first reason for that is the one to report."""
@@ -1421,14 +1461,18 @@ class Run:
                    for other in (job.task for job in self.running) if other.write)
 
     def start(self, task: Task, opt: Option, cap: float) -> None:
-        copy = None
+        copy, problem = None, ""
         if self.s.is_git and not self.mock:
             try:
                 copy = self.copies.pop() if self.copies else Worktree(self.root, self.state / "work", self.s.base)
                 copy.reset(self.s.base if task.kind == "review" else self.tip)  # a review is about the user's changes
             except RuntimeError as e:
-                self.no_more(f"stopped: {e}", 1)
-                return
+                problem = f"stopped: {e}"
+        self.look()  # a copy of a large repository takes a while, and a lot can happen meanwhile
+        if problem:
+            self.no_more(problem, 1)
+        if self.stop:
+            return
         del self.pending[task.id]
         self.begun[task.kind] = self.begun.get(task.kind, 0) + 1
         entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model, est_tokens=opt.tokens, tokens=0,
@@ -1453,8 +1497,8 @@ class Run:
         job.session = self.pool.submit(session)
 
     def finish(self, job: Job) -> None:
-        """Book what a job has cost, keep what it has made, and write both down. If a signal breaks this off,
-        it is done again, and must not book anything twice."""
+        """Book what a job has cost, keep what it has made, and write both down. If this crashes it is done again, and
+        must not do anything twice."""
         res, task, entry = job.session.result(), job.task, job.entry
         cost = self.budget.cost(res.tokens, res.usd, job.opt.model)
         if not res.known:
@@ -1470,7 +1514,7 @@ class Run:
             out.write_text(f"# {task.title}\n\n{printable(res.text)}\n", encoding="utf-8")
             entry["output"] = f"out/{out.name}"
         if job.copy and task.write and res.ok:
-            status = self.land(job)
+            status = job.landed or self.land(job)
         entry["status"] = status + self.leftovers(job)
         self.say(f"  [{job.number}] {entry['status']}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
         if res.known and res.tokens > 0 and not self.mock:
@@ -1490,14 +1534,16 @@ class Run:
             commit = job.copy.commit(f"laststand: {job.task.title}", self.tip)
             if commit:
                 self.publish(commit)
-            job.landed = True
-            return "ok (committed)" if commit else "ok (nothing to commit)"
+            job.landed = "ok (committed)" if commit else "ok (nothing to commit)"
+            return job.landed
         except Misfit as e:
             return f"failed: {e}"
-        except RuntimeError as e:  # git would refuse the next one just the same
-            for t in [t for t in self.pending.values() if t.write]:
-                self.skipped.append(self.pending.pop(t.id).title)
-            self.notes.append("the remaining editing jobs were dropped: their work could not be committed either")
+        except RuntimeError as e:  # git would refuse the next one just the same, unless the user has broken it off
+            self.look()
+            dropped = [] if self.stop else [t for t in self.pending.values() if t.write]
+            if dropped:
+                self.skipped += [self.pending.pop(t.id).title for t in dropped]
+                self.notes.append("the remaining editing jobs were dropped: their work could not be committed either")
             return f"failed: {e}"
 
     def publish(self, commit: str) -> None:
@@ -1519,18 +1565,19 @@ class Run:
         """Save what an editing job changed but did not deliver. Returns what to say about it."""
         if not (job.copy and job.task.write):
             return ""
-        return job.copy.keep(self.state / "out" / f"{self.stamp}-{job.task.id}", job.landed)
+        return job.copy.keep(self.state / "out" / f"{self.stamp}-{job.task.id}", bool(job.landed))
 
     def close(self) -> None:
-        """Clean up. A job that is still at work was cut off by a crash or a second signal."""
+        """Clean up. If a job is still at work, the run has crashed."""
         for job in self.running:
             job.live.stop("interrupted")
         for job in list(self.running):
             try:
                 self.finish(job)
             except Exception:  # this one has crashed
-                job.entry["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if job.cap else "")
-                                       + self.leftovers(job))
+                if job.entry["status"] == "running":
+                    job.entry["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if job.cap else "")
+                                           + self.leftovers(job))
                 self.budget.spent += job.cap
         self.pool.shutdown()
         drop_worktrees(self.root, self.state / "work")  # this run's, and those of runs that were killed
@@ -1552,16 +1599,12 @@ class Run:
 def execute(*args, **options) -> dict:
     """Do a Run, and clean up behind it however it ends. Returns its record."""
     run, crash = Run(*args, **options), None
+    note_signals(run.signals)
     try:
-        with stoppable(run.interrupted):
-            run.work()
-    except KeyboardInterrupt:
-        run.no_more("interrupted", 130)
-    except Exception as e:  # clean up and write the report first; re-raised below
+        run.work()
+    except BaseException as e:  # clean up and write the report first; re-raised below
         crash, run.stop, run.code = e, f"crashed: {type(e).__name__}: {e}", 1
-    finally:
-        ignore_signals()  # until the stoppable() of main() ends: from here on, none must cut this short
-        run.close()
+    run.close()
     if not run.code and not any(j["status"].startswith("ok") for j in run.log):
         run.code = 1  # nothing was delivered
     record = run.save(" | ".join([run.stop, *run.notes]), run.code)

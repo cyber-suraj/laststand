@@ -12,6 +12,7 @@ import laststand
 from conftest import (
     QUIET,
     clean,
+    kept_files,
     only_checkout,
     patch_of,
     picture,
@@ -401,27 +402,95 @@ def test_a_signal_while_work_is_being_committed_does_not_cost_it(repo, calib, mo
     assert r["stop"] == "interrupted" and len(r["jobs"]) == 2 and only_checkout(repo)
 
 
-def test_a_second_signal_breaks_off_what_hangs(repo, calib, monkeypatch):
-    """Two signals in the middle of a commit: git may wait for a filter of the user's that never answers."""
-    commit, broken_off = laststand.Worktree.commit, []
+@pytest.fixture
+def stuck(repo, monkeypatch, tmp_path):
+    """Lets git hang: a filter of the user's never answers. Somebody presses Ctrl-C until it goes on."""
+    monkeypatch.setattr(laststand, "PATIENCE", 1.5 if WINDOWS else 0.5)
+    hangs, over = tmp_path / "hangs", threading.Event()
 
-    def hanging(self, *args):
-        if not broken_off:
-            broken_off.append(True)
-            signal.raise_signal(signal.SIGINT)
-            signal.raise_signal(signal.SIGINT)
-            pytest.fail("the second signal has done nothing")
-        return commit(self, *args)
-    monkeypatch.setattr(laststand.Worktree, "commit", hanging)
+    def press():
+        pressed = 0.0
+        while not over.is_set():
+            for _, began in list(laststand.GIT_AT_WORK) if hangs.exists() else ():
+                if time.monotonic() - max(began, pressed) > laststand.PATIENCE + 0.1:
+                    signal.raise_signal(signal.SIGINT)
+                    pressed = time.monotonic()
+            time.sleep(0.05)
+
+    def when(what, files):
+        (repo / ".gitattributes").write_text(f"{files} filter=stuck\n")
+        sh(repo, "add", "-A")
+        sh(repo, "commit", "-q", "-m", "filter")
+        sh(repo, "config", f"filter.stuck.{what}", f"touch '{hangs.as_posix()}'; sleep 60; cat")
+        threading.Thread(target=press, daemon=True).start()
+    yield when
+    over.set()
+
+
+def test_who_presses_ctrl_c_again_gets_rid_of_a_git_that_hangs(repo, calib, monkeypatch, stuck):
+    """It hangs twice: first when it has to commit the work, and then when it has to say what is left to save."""
+    stuck("clean", "w.py")
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
+    began = time.monotonic()
     r = run(repo, calib, edits("a", "b"), 1)
-    assert r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
-    assert statuses(r) == {"edit 1": "ok (committed)"} and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
+    assert time.monotonic() - began < 40 and r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
+    [job] = r["jobs"]
+    assert job["status"].startswith("failed: git add failed: it was broken off (kept in out/")
+    assert kept_files(r, job) == {"w.py": "x = 1\n"} and r["spent"] == job["tokens"] > 0
+
+
+def test_a_copy_that_the_user_has_broken_off_is_not_an_error(repo, calib, monkeypatch, stuck):
+    stuck("smudge", "*.py")
+    Team(monkeypatch, 1)
+    began = time.monotonic()
+    r = run(repo, calib, edits("a", "b"), 2)
+    assert time.monotonic() - began < 40 and r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
+    assert r["jobs"] == [] and len(r["skipped"]) == 2
+
+
+def test_a_git_that_hangs_is_told_to_end_before_it_is_killed(monkeypatch):
+    """Then it takes its lock away, which would be in the way of saving the work."""
+    sent, noted = [], []
+    monkeypatch.setattr(laststand, "signal_all", lambda p, name: sent.append((p, name)))
+    monkeypatch.setattr(laststand, "GIT_AT_WORK", [])
+    with laststand.stoppable():  # it puts everything back in the end
+        laststand.note_signals(noted)
+        for name, seconds in (("add", 60), ("add", 0), ("add", 0), ("add", 60), ("add", 60), ("ls-files", 60)):
+            laststand.GIT_AT_WORK[:] = [(name, time.monotonic() - seconds)]
+            signal.raise_signal(signal.SIGINT)
+            sent.append(len(noted))
+    # Not by the first one, however long it takes, and not by any while it has only just begun.
+    assert sent == [1, 2, 3, ("add", "SIGTERM"), 4, ("add", "SIGKILL"), 5, ("ls-files", "SIGTERM"), 6]
+
+
+@pytest.mark.parametrize("why", ["interrupted", "stopped: " + laststand.OVERAGE])
+def test_no_job_starts_once_the_run_has_to_end(repo, calib, monkeypatch, why):
+    """In a large repository it takes a while to make a copy for the next one, and a lot can happen meanwhile."""
+    make, begun, now = laststand.Worktree.__init__, [], threading.Event()
+
+    def slow(self, *args):
+        make(self, *args)
+        assert not begun or now.wait(20)
+
+    def job(folder, prompt, live):
+        begun.append(prompt)
+        if why == "interrupted":
+            signal.raise_signal(signal.SIGINT)
+        else:
+            live.over = laststand.OVERAGE
+        now.set()
+        return at_work_until_stopped(folder, prompt, live)
+    monkeypatch.setattr(laststand.Worktree, "__init__", slow)
+    Team(monkeypatch, 1, job)
+    r = run(repo, calib, edits(*"abcd"), 4)
+    assert begun == ["edit 1"] and len(r["jobs"]) == 1 and len(r["skipped"]) == 3 and r["stop"] == why
+    assert only_checkout(repo)
 
 
 @pytest.mark.skipif(WINDOWS, reason="a program cannot press Ctrl-C there")
-def test_the_first_signal_does_not_break_off_git(repo, calib, monkeypatch, tmp_path):
-    """A git that is killed leaves a lock behind, and then nothing can be saved from that copy any more."""
+@pytest.mark.parametrize("times", [1, 2])
+def test_ctrl_c_does_not_break_off_a_git_that_works(repo, calib, monkeypatch, tmp_path, times):
+    """Even if it is pressed twice, as some people always do. The work would only be saved as a patch."""
     (repo / ".gitattributes").write_text("w.py filter=slow\n")
     sh(repo, "add", "-A")
     sh(repo, "commit", "-q", "-m", "filter")
@@ -429,7 +498,9 @@ def test_the_first_signal_does_not_break_off_git(repo, calib, monkeypatch, tmp_p
 
     def press():
         until((tmp_path / "adding").exists)
-        os.kill(os.getpid(), signal.SIGINT)
+        for _ in range(times):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.1)
     threading.Thread(target=press).start()
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
     r = run(repo, calib, edits("a", "b"), 1)
@@ -489,6 +560,28 @@ def test_a_crash_ends_the_other_sessions_too(repo, calib, monkeypatch):
     assert statuses(r).pop("edit 1").startswith("interrupted (spend unknown, its cap is booked)")
     assert sum(s.startswith("failed: interrupted (its changes: ") for s in statuses(r).values()) == 2
     assert picture(repo) == before and only_checkout(repo)
+
+
+def test_a_git_that_takes_no_work_at_all_is_reported_once(repo, calib, monkeypatch):
+    def no(*_):
+        raise RuntimeError("git write-tree failed: No space left on device")
+    monkeypatch.setattr(laststand.Worktree, "commit", no)
+    Team(monkeypatch, 3, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
+    r = run(repo, calib, edits(*"abcde"), 3)
+    assert len(r["jobs"]) == 3 and len(r["skipped"]) == 2 and r["stop"].count("were dropped") == 1
+
+
+def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo, calib, monkeypatch):
+    def full(*_, **__):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(calib, "record", full)
+    Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
+    with pytest.raises(OSError):
+        run(repo, calib, edits("a", "b"), 1)
+    [r] = records(repo)
+    assert statuses(r) == {"edit 1": "ok (committed)"} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert r["stop"].startswith("crashed: OSError") and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
+    assert sh(repo, "branch", "--list", "laststand*").split() == [r["branch"]] and only_checkout(repo)
 
 
 def test_a_copy_that_cannot_be_made_does_not_end_the_jobs_at_work(repo, calib, monkeypatch):
@@ -599,6 +692,23 @@ def test_every_line_says_which_job_it_is_about(repo, calib, monkeypatch):
         assert about[0].startswith(f"> [{n}] read {n}  (opus, est 20.0k tok")
         assert f"last step: Read read {n}" in about[1]
         assert about[-1].startswith(f"  [{n}] ok: 20.0k tok")
+
+
+@pytest.mark.skipif(WINDOWS, reason="looks for a process by the number that the shell knows it by")
+@pytest.mark.parametrize("ask, more", [("git", ()), ("git_top", (9,))])
+def test_ctrl_c_while_nothing_is_being_run_ends_git_and_what_it_waits_for(repo, tmp_path, ask, more):
+    """Such as a filter that hangs while the repository is being scanned."""
+    child = tmp_path / "child"
+
+    def press():
+        until(lambda: child.exists() and child.read_text().strip())
+        os.kill(os.getpid(), signal.SIGINT)  # to the main thread, which waits for git
+    threading.Thread(target=press, daemon=True).start()
+    began = time.monotonic()
+    with pytest.raises(KeyboardInterrupt), laststand.stoppable():
+        getattr(laststand, ask)(repo, *more, "-c", f"alias.stuck=!echo $$ > '{child}'; exec sleep 60", "stuck")
+    assert time.monotonic() - began < 20 and laststand.GIT_AT_WORK == []
+    assert until(lambda: subprocess.run(["ps", "-p", child.read_text().strip()], capture_output=True).returncode)
 
 
 @pytest.mark.skipif(WINDOWS, reason="process groups are a POSIX idea")

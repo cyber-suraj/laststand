@@ -102,8 +102,9 @@ ten seconds later, it is killed. Windows has no way to interrupt another program
 at once, and the usage seen so far is booked at list price. A session whose last response is complete is not
 interrupted: it is paid for, and gets those ten seconds to hand over its result.
 
-Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. If something hangs
-meanwhile, a second Ctrl-C breaks it off.
+Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. That can take some
+seconds. If git hangs meanwhile, for example because a filter in your git settings never answers, press Ctrl-C again
+to break it off.
 
 ### In a copy
 
