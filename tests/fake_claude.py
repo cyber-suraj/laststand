@@ -1,0 +1,81 @@
+"""Stands in for the `claude` CLI: reads the prompt, then streams events as the real one does.
+
+FAKE_CLAUDE says how it behaves:
+  replay   the recorded session in fixtures/session.jsonl
+  endless  one response of 1,002 tokens after the other, until it is interrupted
+  overage  the same, but from the second response on it is paid usage beyond the plan
+  stuck    three such responses, then nothing more until it is interrupted
+  deaf     the same, but it ignores the interrupt
+  silent   no output at all, and it ignores the interrupt
+  hang     a complete answer, but the process does not end
+  refuse   an error on stderr, before it reads the prompt
+
+A session that may edit leaves half.py behind. FAKE_CLAUDE_LOG names a file for its arguments and prompt.
+"""
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+how = os.environ["FAKE_CLAUDE"]
+done = 0
+
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def finish(ok):
+    """The final event. It bills far below list price: a cap in dollars would let it run on and on."""
+    usage = {"inputTokens": 2 * done, "outputTokens": 1000 * done}
+    emit({"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok,
+          "terminal_reason": "completed" if ok else "aborted_streaming", "total_cost_usd": 0.0001 * done,
+          "usage": {}, "modelUsage": {"claude-haiku-5-5": usage}, "result": "done" if ok else None})
+
+
+def interrupted(*_):
+    if how not in ("deaf", "silent"):
+        finish(ok=False)
+        os._exit(0)
+
+
+def wait():
+    """Say nothing more, for a minute or until whoever started it is gone."""
+    parent = os.getppid()
+    for _ in range(300):
+        if os.getppid() != parent:
+            sys.exit()
+        time.sleep(0.2)
+
+
+if how == "refuse":
+    sys.exit("error: unknown option '--restricted'")
+signal.signal(signal.SIGINT, interrupted)
+prompt = sys.stdin.read()
+if "acceptEdits" in sys.argv:
+    Path("half.py").write_text("x = 1\n", encoding="utf-8")
+if log := os.environ.get("FAKE_CLAUDE_LOG"):
+    Path(log).write_text(json.dumps({"args": sys.argv[1:], "prompt": prompt}), encoding="utf-8")
+if how == "replay":
+    for line in (Path(__file__).parent / "fixtures" / "session.jsonl").read_text(encoding="utf-8").splitlines():
+        print(line, flush=True)
+    sys.exit()
+if how == "hang":
+    finish(ok=True)
+if how in ("hang", "silent"):
+    wait()
+while done < 1500:
+    if how in ("stuck", "deaf") and done == 3:
+        wait()
+    usage = {"input_tokens": 2, "output_tokens": 1}
+    emit({"type": "stream_event",
+          "event": {"type": "message_start", "message": {"id": f"msg_{done + 1}", "usage": usage}}})
+    if how == "overage" and done == 1:
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": True}})
+    time.sleep(0.02)
+    done += 1
+    emit({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                                            "usage": dict(usage, output_tokens=1000)}})
+finish(ok=True)

@@ -8,9 +8,13 @@ A *billable* token is an input token, an output token or a token written to the 
 from the cache counts as a tenth. Sessions of Claude Code are mostly cache reads, so counting them in full
 would make every job look several times bigger than it is.
 
-A **token budget** counts these tokens, whatever the model. The strongest model you allow then always wins,
-because it costs the same and is worth more. Use a **dollar budget** or `--models` if you want smaller models
-to be chosen: there, the optimiser weighs price against quality.
+A **token budget** is measured in tokens of the strongest model you allow. A token of another model takes less
+from it, in proportion to the list price: next to Opus, a Sonnet token counts half and a Haiku token a fortieth.
+Dearer models use up the limits of a plan faster. Anthropic does not publish how much faster, so the price has to
+stand in for it. A plan for a token budget shows both numbers, the tokens of a job and what they count as.
+
+This way the optimiser weighs price against quality in both kinds of budget: a big budget buys Opus for
+everything, a small one keeps it for the jobs where it matters most.
 
 ## Jobs
 
@@ -76,11 +80,18 @@ add a job that you did not see.
 | What happens | What is booked |
 |---|---|
 | The job ends, well or badly | What Claude Code reports |
-| The job runs into `--task-timeout`, or you interrupt it | Its estimate, because the real cost is unknown |
+| laststand stops it: its cap, `--task-timeout`, the deadline, or you | What it really used |
+| The same, and it had not answered once | Its estimate, because the real cost is unknown |
+| Paid usage beyond your plan begins | What it really used, and the run stops |
 | An outage, a usage limit, a rejected login | Nothing, and the run stops |
 
-A job may cost four times its estimate, but never more than what is left. The cap is in dollars, since that is
-what Claude Code can enforce. A token budget is converted at the median rate seen for that model.
+A job may cost four times its estimate, but never more than what is left. laststand reads the events of the
+session while it runs. They carry the exact usage of every response, so a token budget is passed by one response
+at most. Dollar budgets are left to Claude Code, which checks them after each response too.
+
+To stop a session, laststand interrupts it, which makes Claude Code report its totals and end. If it has not ended
+ten seconds later, it is killed. Windows has no way to interrupt another program like that, so there it is killed
+at once, and the usage seen so far is booked at list price.
 
 ## Sessions
 

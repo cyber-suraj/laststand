@@ -23,7 +23,10 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,18 +41,20 @@ VERSION = "0.1.1"
 STATE_DIR = ".laststand"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
 MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
+PROGRESS = 60  # seconds between two lines about a running job
+GRACE = 10  # seconds a session gets to end by itself once it is interrupted
 ESTIMATES = "dollar figures are estimates at API list prices"  # Claude Code computes them, nobody bills them
 
-# Priors only. usd_per_mtok is the blended $ per 1M *billable* tokens of an agent
-# session, taken as ~2.5x the list input price (sessions are mostly 1h cache
-# writes at 2x plus output at 5x). List input prices on 2026-12-27: Haiku 5.5
-# $0.10, Sonnet 5.6 $2, Opus 5.6 $4 per MTok. Rates observed in real runs replace
-# these (see Calibration). quality scales the value a job delivers.
+# price: list price in $ per 1M input tokens on 2026-12-27 (Haiku 5.5, Sonnet 5.6, Opus 5.6).
+# quality: scales the value a job delivers.
 MODELS = {
-    "haiku": {"usd_per_mtok": 0.25, "quality": 0.60},
-    "sonnet": {"usd_per_mtok": 5.0, "quality": 0.85},
-    "opus": {"usd_per_mtok": 10.0, "quality": 1.00},
+    "haiku": {"price": 0.10, "quality": 0.60},
+    "sonnet": {"price": 2.0, "quality": 0.85},
+    "opus": {"price": 4.0, "quality": 1.00},
 }
+# What a token costs, as a multiple of the input price. A billable token of a typical session
+# comes to about 2.5; the rates seen in real runs replace that (see Calibration).
+OUTPUT, CACHE_WRITE, CACHE_READ, TYPICAL = 5.0, 2.0, 0.1, 2.5
 
 
 @dataclass(frozen=True)
@@ -222,9 +227,21 @@ def run_lock(root):
 
 @dataclass
 class Budget:
+    """Dollars, or tokens of the strongest model allowed. A token of a model at half its price counts
+    half: dearer models use up a plan's limits faster, and the price is the only public measure of how much."""
     unit: str  # "tokens" | "usd"
     total: float
     spent: float = 0.0
+    top: float = MODELS["opus"]["price"]  # list price of that strongest model
+
+    def cost(self, tokens: float, usd: float, model: str) -> float:
+        return usd if self.unit == "usd" else tokens * (MODELS[model]["price"] / self.top)
+
+    def counting(self, models: list) -> str:
+        """How tokens are counted, in words. Empty if there is nothing to explain."""
+        top = max(models, key=lambda m: MODELS[m]["price"])
+        rates = ", ".join(f"a {m} token is {self.cost(1, 0, m):g}" for m in models if m != top)
+        return f"tokens count at the price of {top}: {rates}" if rates and self.unit == "tokens" else ""
 
     @property
     def left(self) -> float:
@@ -581,7 +598,7 @@ class Calibration:
         return min(4.0, max(0.25, statistics.median(xs[-20:]))) if xs else 1.0
 
     def usd_per_token(self, model: str) -> float:
-        prior = MODELS.get(model, MODELS["sonnet"])["usd_per_mtok"] / 1e6
+        prior = MODELS.get(model, MODELS["sonnet"])["price"] * TYPICAL / 1e6
         xs = [_num(r.get("usd")) / _num(r.get("tokens")) for r in self.rows
               if r.get("model") == model and _num(r.get("usd")) > 0 and _num(r.get("tokens")) > 0]
         if not xs:
@@ -621,6 +638,7 @@ def goal_affinity(goal: str, kind: str) -> float:
 def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibration,
           done_per_kind: dict | None = None) -> None:
     """Fill task.value and task.options (one option per allowed model)."""
+    budget.top = max(MODELS[m]["price"] for m in models)
     for t in tasks:
         # An oracle score sits on the same 0..3 scale as the keyword match it replaces.
         affinity = 3.0 * t.score / 100 if t.score is not None else goal_affinity(goal, t.kind)
@@ -636,7 +654,7 @@ def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibrati
         for m in models:
             usd = tok * calib.usd_per_token(m)
             val = t.value * MODELS[m]["quality"] ** KINDS[t.kind].difficulty
-            t.options.append(Option(m, usd if budget.unit == "usd" else float(tok), tok, usd, val))
+            t.options.append(Option(m, budget.cost(tok, usd, m), tok, usd, val))
 
 
 def allowed_tiers(tasks: list, mode: str) -> dict:
@@ -709,19 +727,34 @@ class Result:
     outage: bool = False  # the API, the limit or the CLI said no: the next job would fail too
 
 
-def billable(usage: dict) -> int:
-    """Billable-token approximation: cache reads count at 10%."""
+def _tokens(usage: dict) -> tuple:
+    """(input, output, cache writes, cache reads) of a usage record, in either spelling of the CLI."""
     def g(*keys):
         return next((int(usage[k]) for k in keys if usage.get(k)), 0)
-    return (g("input_tokens", "inputTokens") + g("output_tokens", "outputTokens")
-            + g("cache_creation_input_tokens", "cacheCreationInputTokens")
-            + g("cache_read_input_tokens", "cacheReadInputTokens") // 10)
+    return (g("input_tokens", "inputTokens"), g("output_tokens", "outputTokens"),
+            g("cache_creation_input_tokens", "cacheCreationInputTokens"),
+            g("cache_read_input_tokens", "cacheReadInputTokens"))
 
 
-def parse_claude_json(stdout: str) -> Result:
-    data = json.loads(stdout)
-    if isinstance(data, list):  # --verbose prints an event array; the result is last
-        data = next(d for d in reversed(data) if isinstance(d, dict) and d.get("type") == "result")
+def billable(usage: dict) -> int:
+    """Billable-token approximation: cache reads count at 10%."""
+    sent, written, stored, reread = _tokens(usage)
+    return sent + written + stored + reread // 10
+
+
+def list_cost(usage: dict, model: str) -> float:
+    """Dollars at list price, for a session that ended before it could report its own cost."""
+    sent, written, stored, reread = _tokens(usage)
+    return MODELS[model]["price"] / 1e6 * (sent + OUTPUT * written + CACHE_WRITE * stored + CACHE_READ * reread)
+
+
+ENDINGS = {"error_max_budget_usd": "stopped at its cost cap", "error_max_turns": "stopped at its turn limit",
+           "error_during_execution": "the session broke off"}
+
+
+def read_result(data: dict) -> Result:
+    """The final event of a session. Its `usage` misses the last response of a session that was
+    stopped; `modelUsage` never does."""
     per_model = data.get("modelUsage") or {}
     tokens = sum(billable(u) for u in per_model.values() if isinstance(u, dict)) or billable(data.get("usage") or {})
     ok = not data.get("is_error") and data.get("subtype", "success") == "success"
@@ -729,17 +762,99 @@ def parse_claude_json(stdout: str) -> Result:
     outage = not ok and data.get("terminal_reason") == "api_error"  # its subtype still says "success"
     if outage:
         text, error = "", " ".join(printable(text).split())[:200] or "API error"
-    return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), text, error="" if ok else error,
-                  outage=outage)
+    return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), text,
+                  error="" if ok else ENDINGS.get(error, error), outage=outage)
 
 
-def claude_cli(args: list, prompt: str = "", cwd=None, timeout: float = 30) -> subprocess.CompletedProcess:
-    """The one place that starts the `claude` CLI. FileNotFoundError when it is not installed."""
+OVERAGE = "paid usage beyond your plan has begun"
+
+
+class Live:
+    """A running session: what it has used so far, what it is doing, and how to end it."""
+
+    def __init__(self, max_tokens: float = math.inf):
+        self.max_tokens = max_tokens
+        self.usage: dict = {}  # response id -> usage, exact once the response is complete
+        self.doing = ""  # its last tool call
+        self.stopped = ""  # why laststand ended it
+        self._response = self._proc = None
+        self._lock = threading.Lock()
+
+    @property
+    def tokens(self) -> int:
+        return sum(billable(u) for u in list(self.usage.values()))
+
+    def read(self, line: str) -> dict | None:
+        """Take in one event of the stream. Returns the final one."""
+        if "content_block_delta" in line[:100]:  # nine lines in ten, and none has numbers
+            return None
+        try:
+            e = json.loads(line)
+            event = e.get("event") or {}
+            if e["type"] == "result":
+                return e
+            if event.get("type") == "message_start":
+                self._response = event["message"]["id"]
+                self.usage[self._response] = event["message"]["usage"]
+            elif event.get("type") == "message_delta":
+                self.usage[self._response] = {**self.usage[self._response], **event["usage"]}
+                last = (event.get("delta") or {}).get("stop_reason") == "end_turn"
+                if self.tokens >= self.max_tokens and not last:  # the last response is paid for: keep the work
+                    self.stop(f"stopped at its cap of {human(self.max_tokens)} tokens")
+            elif e["type"] == "assistant":
+                for part in e["message"]["content"]:
+                    if part["type"] == "tool_use":
+                        target = str(part["input"].get("file_path") or part["input"].get("pattern") or "")
+                        name = target.replace("\\", "/").rsplit("/", 1)[-1]
+                        self.doing = printable(f"{part['name']} {name}").strip()
+            elif e["type"] == "rate_limit_event" and e["rate_limit_info"].get("isUsingOverage"):
+                self.stop(OVERAGE)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass  # not an event we know, and the final one has the totals
+        return None
+
+    def attach(self, proc) -> None:
+        with self._lock:
+            self._proc = proc
+        if self.stopped:  # before it had even started
+            self.kill()
+
+    def stop(self, why: str) -> None:
+        """End the session, once. Interrupted, the CLI still reports what it has spent. Windows cannot
+        interrupt it, so there the numbers seen so far have to do."""
+        with self._lock:
+            first, self.stopped = not self.stopped, self.stopped or why
+        if not first or self._proc is None or self._proc.poll() is not None:
+            return
+        if WINDOWS:
+            self.kill()
+        else:
+            self._proc.send_signal(signal.SIGINT)
+            last_resort = threading.Timer(GRACE, self.kill)
+            last_resort.daemon = True
+            last_resort.start()
+
+    def kill(self) -> None:
+        if self._proc.poll() is not None:
+            return
+        if WINDOWS:  # claude.cmd starts a child of its own, which would live on
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
+        else:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+
+
+def claude_command() -> list:
+    """The `claude` CLI, as the start of a command. FileNotFoundError when it is not installed."""
     exe = find_tool("claude")
     if not exe:
         raise FileNotFoundError("claude CLI not found on PATH")
-    return subprocess.run([exe, *args], cwd=cwd, input=prompt, capture_output=True, encoding="utf-8",
-                          errors="replace", timeout=timeout)
+    return [exe]
+
+
+def claude_cli(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
+    """Ask the CLI something that costs nothing."""
+    return subprocess.run([*claude_command(), *args], stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def preflight() -> tuple[str, str]:
@@ -771,33 +886,61 @@ def preflight() -> tuple[str, str]:
 
 
 def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
-               tools: str | None = None) -> Result:
+               tools: str | None = None, live: Live | None = None) -> Result:
+    """Run one isolated session, and follow it. It ends by itself, after `timeout` seconds, or at a cap:
+    after each response the CLI checks `max_usd`, and `live` its own cap in tokens."""
     if tools is None:
         tools = EDIT_TOOLS if write else READ_TOOLS
     extra = os.environ.get("LASTSTAND_CLAUDE_ARGS", "")
     if WINDOWS:
         extra = extra.replace("\\", "\\\\")  # shlex would eat the backslashes of a path
-    # The prompt goes in on stdin: no argv length limit, and text that looks like
-    # a flag ("--foo") can never be parsed as a CLI option.
-    args = ["-p", "--output-format", "json", "--model", model,
+    args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
             "--max-budget-usd", f"{max(0.01, max_usd):.4f}", "--restricted", "--strict-mcp-config",
             "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
             *shlex.split(extra)]
-    t0 = time.time()
+    live = live or Live()
+    # A group of its own: Ctrl-C in the terminal reaches laststand, which then ends the session itself.
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+    final, t0 = None, time.monotonic()
+    watchdog = threading.Timer(max(1.0, timeout), live.stop, [f"timeout after {timeout:.0f}s"])
     try:
-        p = claude_cli(args, prompt, str(cwd), max(5.0, timeout))
-    except subprocess.TimeoutExpired:
-        return Result(False, seconds=time.time() - t0, error="timeout", known=False)
+        with tempfile.TemporaryFile() as log:
+            with subprocess.Popen([*claude_command(), *args], cwd=str(cwd), stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=log, encoding="utf-8", errors="replace",
+                                  **group) as p:
+                live.attach(p)
+                watchdog.start()
+                # The prompt goes in on stdin: no argv length limit, and text that looks like
+                # a flag ("--foo") can never be parsed as a CLI option.
+                try:
+                    p.stdin.write(prompt)
+                    p.stdin.close()
+                except OSError:  # it gave up before it had read everything, and says why below
+                    pass
+                for line in p.stdout:
+                    if final := live.read(line):
+                        break
+                try:
+                    p.wait(GRACE)
+                except subprocess.TimeoutExpired:  # it has said all it had to say, and hangs
+                    live.kill()
+            log.seek(0)
+            said = " ".join(printable(log.read().decode("utf-8", "replace")).split())[-300:]
     except OSError as e:
         return Result(False, error=str(e), outage=True)
-    try:
-        r = parse_claude_json(p.stdout)
-    except (ValueError, StopIteration, AttributeError, TypeError):
-        tail = " ".join(printable(p.stderr or p.stdout or "no output").split())[-300:]
-        return Result(False, seconds=time.time() - t0, error=f"claude exited {p.returncode}: {tail}",
-                      known=False, outage=True)
-    r.seconds = time.time() - t0
+    finally:
+        watchdog.cancel()
+    if final:
+        r = read_result(final)
+    elif live.usage:
+        r = Result(False, live.tokens, sum(list_cost(u, model) for u in live.usage.values()),
+                   error=f"claude exited {p.returncode} without a result: {said or 'no message'}")
+    else:
+        r = Result(False, error=f"claude exited {p.returncode}: {said or 'no output'}", known=False, outage=True)
+    if live.stopped and not r.ok:
+        r.error, r.outage = live.stopped, live.stopped == OVERAGE
+    r.seconds = time.monotonic() - t0
     return r
 
 
@@ -830,14 +973,12 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
         '"prompt": "<full instructions>", "write": <true if it must edit files>, "score": <int>, '
         '"est_tokens": <int>}]}'
     )
-    rate = calib.usd_per_token(model)
-    total_usd = budget.total if budget.unit == "usd" else budget.total * rate
-    left_usd = budget.left if budget.unit == "usd" else budget.left * rate
-    cap_usd = min(max(0.05, 0.03 * total_usd), 0.25 * left_usd)  # never a big slice of what is left
+    rate = 1.0 if budget.unit == "usd" else budget.top * TYPICAL / 1e6  # dollars per unit of the budget
+    cap_usd = rate * min(max(0.05 / rate, 0.03 * budget.total), 0.25 * budget.left)  # never a big slice of it
     if cap_usd < 0.01:
         return "oracle skipped: the budget is too small to pay for it; using heuristic values"
     r = runner(prompt, s.root, model, False, cap_usd, 180, tools="")
-    budget.spent += r.usd if budget.unit == "usd" else r.tokens
+    budget.spent += budget.cost(r.tokens, r.usd, model)
     try:
         data = json.loads(r.text[r.text.index("{"): r.text.rindex("}") + 1])
         raw = data.get("scores") or {}
@@ -864,6 +1005,30 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 
 
 # ----------------------------------------------------------------- execution loop
+
+def attend(session, live: Live, say) -> tuple[Result, bool]:
+    """Run a session in a thread, and say once a minute how it goes. The main thread stays free for
+    signals: one of them ends the session, whose real spend still gets booked.
+    Returns the session's result, and whether it was interrupted."""
+    job, interrupted = None, False
+    began = told = time.monotonic()
+    with ThreadPoolExecutor(1) as pool:
+        while True:
+            try:
+                job = job or pool.submit(session)
+                return job.result(timeout=1), interrupted
+            except TimeoutError:
+                now = time.monotonic()
+                if now - told >= PROGRESS:
+                    told = now
+                    say(f"  {(now - began) / 60:.0f} min, {human(live.tokens)} tok so far"
+                        + (f", last step: {live.doing}" if live.doing else ""))
+            except KeyboardInterrupt:
+                live.stop("interrupted")
+                if interrupted and job.done():  # not a signal: the session itself raised it
+                    raise
+                interrupted = True
+
 
 def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
             mode: str = "burn", executor: str = "claude", deadline: float | None = None,
@@ -918,7 +1083,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
     def save(stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
         r = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
-                 budget=budget.total, spent=round(budget.spent, 4), stop=stop, exit=code, branch=work,
+                 budget=budget.total, spent=round(budget.spent, 4), counting=budget.counting(models),
+                 stop=stop, exit=code, branch=work,
                  value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
                  jobs=log, skipped=[t.title for t in pending.values()] + held_back)
         (state / f"run-{stamp}.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
@@ -961,13 +1127,18 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             if mock:
                 res = run_mock(task, opt)
             else:
-                rate = calib.usd_per_token(opt.model)
-                left_usd = budget.left if budget.unit == "usd" else budget.left * rate
                 timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
-                res = run_claude(task.prompt, root, opt.model, task.write,
-                                 min(4 * opt.usd, left_usd), timeout)
+                share = min(4.0, budget.left / opt.cost)  # of its estimate: that is its cap
+                live, cap_usd = Live(), share * opt.usd
+                if budget.unit == "tokens":  # counted here; the dollar cap, at the dearest rate, is a backstop
+                    live = Live(share * opt.tokens)
+                    cap_usd = live.max_tokens * MODELS[opt.model]["price"] * OUTPUT / 1e6
+                res, interrupted = attend(functools.partial(
+                    run_claude, task.prompt, root, opt.model, task.write, cap_usd, timeout, live=live), live, say)
+                if interrupted:
+                    stop, code = "interrupted", 130
             if res.known:
-                spent = res.usd if budget.unit == "usd" else float(res.tokens)
+                spent = budget.cost(res.tokens, res.usd, opt.model)
             elif res.outage:  # it never got to work
                 spent = 0.0
             else:  # timeout: spend unknown, charge the estimate to stay safe
@@ -1029,8 +1200,10 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             if stuck:
                 stop, code = "could not park a job's stray changes; stopped to protect the repo", 1
                 break
+            if code:  # interrupted
+                break
             if res.outage:  # the CLI has already retried: every further job would fail the same way
-                stop, code = f"stopped, no job can run: {res.error}", 1
+                stop, code = f"stopped: {res.error}", 1
                 break
     except KeyboardInterrupt:
         stop, code = "interrupted", 130
@@ -1072,6 +1245,8 @@ def render_report(r: dict, budget: Budget) -> str:
              f"- mode: {r['mode']}",
              f"- spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({used:.0%})",
              f"- value delivered: {r['value']}", f"- stopped because: {r['stop']}"]
+    if r["counting"]:
+        lines.insert(6, f"- {r['counting']}")
     if r["branch"]:
         lines.append(f"- changes: branch `{r['branch']}` (review: `git diff HEAD...{r['branch']}`)")
     lines += ["", "| # | job | model | est tok | actual tok | est $ | status | output |",
@@ -1088,12 +1263,12 @@ def render_report(r: dict, budget: Budget) -> str:
 # ----------------------------------------------------------------- CLI
 
 def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float) -> None:
-    per = "value/$" if budget.unit == "usd" else "value/100k"
-    scale = 1 if budget.unit == "usd" else 1e5
-    print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{'est $':>8}{'value':>7}{per:>12}")
+    usd = budget.unit == "usd"
+    takes, per, scale = ("est $", "value/$", 1) if usd else ("counts as", "value/100k", 1e5)
+    print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{takes:>10}{'value':>7}{per:>12}")
     for i, (t, o) in enumerate(picks, 1):
-        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}{o.usd:>8.3f}"
-              f"{o.value:>7.0f}{o.roi * scale:>12.1f}")
+        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}"
+              f"{f'{o.usd:.3f}' if usd else human(o.cost):>10}{o.value:>7.0f}{o.roi * scale:>12.1f}")
     used = sum(o.cost for _, o in picks)
     listed = {t.id for t, _ in picks + standby}
     left_out = [t.title for t in tasks if t.id not in listed]
@@ -1204,7 +1379,7 @@ def command(args, root: Path) -> int:
             dropped = sum(1 for t in tasks if t.write)
             tasks = [t for t in tasks if not t.write]
         price(tasks, args.goal, budget, models, calib)
-        need = sum(min(o.cost for o in t.options) for t in tasks)
+        need = sum(max(o.cost for o in t.options) for t in tasks)
         if args.mode != "burn" or need >= budget.total or per_kind >= 80:
             break
         per_kind *= 2
@@ -1235,6 +1410,8 @@ def command(args, root: Path) -> int:
     print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
           f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}")
     print(f"paid by: {payer or 'nobody yet: ' + problem}")
+    if budget.counting(models):
+        print(budget.counting(models))
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
     show_plan(picks, standby, tasks, budget, capacity)
     used = sum(o.cost for _, o in picks)

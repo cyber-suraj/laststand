@@ -157,7 +157,8 @@ Your work is protected by git:
 And so is your budget:
 
 - **Each job is capped** at four times its estimate, and at what is left.
-- **An outage, a usage limit or a rejected login stops the run.** Nothing is booked for jobs that never ran.
+- **An outage, a usage limit or a rejected login stops the run**, and so does paid usage beyond your plan.
+  Nothing is booked for jobs that never ran.
 - **What a model proposes, you read first.** Jobs that `--smart` adds are shown with their full prompt.
 
 What it does not do: it cannot tell you that a change is right. Read the diff before you merge it, above
@@ -172,20 +173,20 @@ The plan and the question name who pays, because it may not be what you expect: 
 `ANTHROPIC_API_KEY` set, Claude Code bills that API account, and the plan that is about to expire stays
 untouched. `unset ANTHROPIC_API_KEY` to use your plan.
 
-**Turn off paid usage beyond your plan first**, if you have it on. laststand 0.1 does not see how much of
-your plan's limit is left. With paid extra usage enabled, Claude Code goes on at your expense once the limit
-is reached; without it, the run stops there.
+**Turn off paid usage beyond your plan first**, if you never want to pay for any. laststand stops the run as
+soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then. How
+much of your plan's limit is left, laststand cannot tell yet.
 
 Dollar figures are estimates that Claude Code makes from API list prices. A plan is not billed per token.
-Token budgets count input, output and cache writes in full, and cache reads at 10%.
+Token budgets count input, output and cache writes in full, and cache reads at 10%. They are measured in tokens
+of the strongest model you allow. A token of a cheaper model takes less, in proportion to its list price: Sonnet
+half as much as Opus, Haiku a fortieth.
 
 ## Limits today
 
 - Jobs run one after the other, so a short deadline leaves budget unused.
 - The run works in your checkout: leave the repository alone until it is done.
-- A token budget is enforced through a dollar cap for each job, converted at the rate seen so far. The very
-  first job on a model can miss it.
-- It does not see your plan's limit, nor when paid extra usage begins. See [Who pays](#who-pays).
+- It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
 - Nothing runs your tests on the result.
 - What a job is worth is a rough score to rank jobs, not a measurement.
 - The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See

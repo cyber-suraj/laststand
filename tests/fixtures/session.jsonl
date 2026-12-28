@@ -1,0 +1,50 @@
+{"type": "system", "subtype": "init"}
+{"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_1", "model": "claude-haiku-5-5", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 374, "cache_read_input_tokens": 6106, "output_tokens": 16}}}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/repo/bookshop/stock.py"}}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 374, "cache_read_input_tokens": 6106, "output_tokens": 16}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "user"}
+{"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "tool_use", "name": "Glob", "input": {"pattern": "**/*.py"}}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 374, "cache_read_input_tokens": 6106, "output_tokens": 16}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"input_tokens": 2, "cache_creation_input_tokens": 374, "cache_read_input_tokens": 6106, "output_tokens": 185}}}
+{"type": "stream_event", "event": {"type": "message_stop"}}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1798999200, "rateLimitType": "seven_day", "isUsingOverage": false, "unifiedWindows": {"seven_day": {"utilization": 0.2, "resetsAt": 1798999200, "status": "allowed"}}}}
+{"type": "user"}
+{"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_2", "model": "claude-haiku-5-5", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 975, "cache_read_input_tokens": 6480, "output_tokens": 2}}}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "assistant", "message": {"id": "msg_2", "content": [{"type": "thinking"}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 975, "cache_read_input_tokens": 6480, "output_tokens": 2}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "assistant", "message": {"id": "msg_2", "content": [{"type": "tool_use", "name": "Glob", "input": {"pattern": "**/*.py"}}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 975, "cache_read_input_tokens": 6480, "output_tokens": 2}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"input_tokens": 2, "cache_creation_input_tokens": 975, "cache_read_input_tokens": 6480, "output_tokens": 361}}}
+{"type": "stream_event", "event": {"type": "message_stop"}}
+{"type": "user"}
+{"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_3", "model": "claude-haiku-5-5", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 393, "cache_read_input_tokens": 7455, "output_tokens": 8}}}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "assistant", "message": {"id": "msg_3", "content": [{"type": "thinking"}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 393, "cache_read_input_tokens": 7455, "output_tokens": 8}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta"}}}
+{"type": "assistant", "message": {"id": "msg_3", "content": [{"type": "tool_use", "name": "Write", "input": {"file_path": "/repo/tests/test_stock.py"}}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 393, "cache_read_input_tokens": 7455, "output_tokens": 8}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"input_tokens": 2, "cache_creation_input_tokens": 393, "cache_read_input_tokens": 7455, "output_tokens": 3181}}}
+{"type": "stream_event", "event": {"type": "message_stop"}}
+{"type": "user"}
+{"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg_4", "model": "claude-haiku-5-5", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 3273, "cache_read_input_tokens": 7848, "output_tokens": 3}}}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "assistant", "message": {"id": "msg_4", "content": [{"type": "thinking"}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 3273, "cache_read_input_tokens": 7848, "output_tokens": 3}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "content_block_start"}}
+{"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta"}}}
+{"type": "assistant", "message": {"id": "msg_4", "content": [{"type": "text"}], "usage": {"input_tokens": 2, "cache_creation_input_tokens": 3273, "cache_read_input_tokens": 7848, "output_tokens": 3}}}
+{"type": "stream_event", "event": {"type": "content_block_stop"}}
+{"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"input_tokens": 2, "cache_creation_input_tokens": 3273, "cache_read_input_tokens": 7848, "output_tokens": 311}}}
+{"type": "stream_event", "event": {"type": "message_stop"}}
+{"type": "result", "subtype": "success", "is_error": false, "terminal_reason": "completed", "num_turns": 5, "total_cost_usd": 0.00330169, "usage": {"input_tokens": 8, "cache_creation_input_tokens": 5015, "cache_read_input_tokens": 27889, "output_tokens": 4038}, "modelUsage": {"claude-haiku-5-5": {"inputTokens": 8, "outputTokens": 4038, "cacheReadInputTokens": 27889, "cacheCreationInputTokens": 5015, "costUSD": 0.00330169}}, "result": "I wrote `tests/test_stock.py`. Nothing is left undone."}

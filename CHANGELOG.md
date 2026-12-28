@@ -8,6 +8,24 @@ settled.
 
 ## [Unreleased]
 
+### Added
+
+- laststand follows a job while it runs. A token budget is now a real one: a job is stopped at its cap, and the
+  budget can be passed by one response at most. It used to depend on a dollar cap at a guessed rate.
+- The run stops when paid usage beyond your plan begins.
+- A job that takes longer than a minute says how far it is, once a minute.
+
+### Changed
+
+- A token budget is measured in tokens of the strongest model you allow. A token of a cheaper model takes less
+  from it, in proportion to its list price. Smaller models are now chosen where they give more for the budget.
+  Before, every model's tokens counted the same, so Opus always won.
+
+### Fixed
+
+- A job that is stopped, by its cap, a timeout, the deadline or Ctrl-C, is booked with what it really used. It
+  used to be booked with its estimate, however little or much it had spent.
+
 ## [0.1.1] - 2026-12-28
 
 The first public release. laststand scans a repository, plans the most valuable jobs that a token or dollar

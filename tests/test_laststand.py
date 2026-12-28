@@ -1,19 +1,17 @@
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import laststand  # noqa: E402
-
 import itertools
 import json
 import random
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+import laststand
+from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, answer_auth, clean, make_files,
+                      sh)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
-                      goal_affinity, knapsack, parse_budget, parse_claude_json, parse_duration,
-                      price, scan)
+                       goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
 SAMPLE = {"type": "result", "subtype": "success", "is_error": False, "result": "OK",
           "total_cost_usd": 0.0076,
@@ -23,70 +21,6 @@ SAMPLE = {"type": "result", "subtype": "success", "is_error": False, "result": "
                                               "cacheReadInputTokens": 11491,
                                               "cacheCreationInputTokens": 37509, "costUSD": 0.0076}}}
 SAMPLE_TOKENS = 2 + 4 + 37509 + 11491 // 10
-
-
-# What `claude auth status` answers, with invented identity fields.
-IDENTITY = {"email": "someone@example.org", "orgId": "org-1234", "orgName": "Someone's Organization"}
-PLAN_LOGIN = {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max",
-              **IDENTITY}
-KEY_LOGIN = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstParty",
-             "apiKeySource": "ANTHROPIC_API_KEY", **IDENTITY}
-
-
-def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
-    """A `claude` that only answers the two free questions; a job must never reach it."""
-    def cli(args, prompt="", cwd=None, timeout=30):
-        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth)}
-        return subprocess.CompletedProcess(args, 0, out[tuple(args)], "")
-    monkeypatch.setattr(laststand, "claude_cli", cli)
-
-
-@pytest.fixture(autouse=True)
-def _isolate(tmp_path, monkeypatch):
-    monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
-    for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"),
-                 ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")):
-        monkeypatch.setenv(k, v)
-
-    def boom(*a, **k):
-        raise AssertionError("real claude must never be called from tests")
-    monkeypatch.setattr(laststand, "run_claude", boom)
-    answer_auth(monkeypatch, PLAN_LOGIN)
-
-
-@pytest.fixture
-def calib(tmp_path):
-    return Calibration(path=tmp_path / "home" / "history.jsonl")
-
-
-def sh(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                          check=True).stdout.strip()
-
-
-def make_files(root):
-    (root / "src").mkdir(parents=True)
-    (root / "tests").mkdir()
-    body = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(40))
-    (root / "src" / "alpha.py").write_text(body + "\n# TODO: one\n# FIXME: two\n")
-    (root / "src" / "beta.py").write_text(body)
-    (root / "tests" / "test_beta.py").write_text("def test_b():\n    assert True\n")
-    (root / "notes.txt").write_text("TODO not code\n")
-    return root
-
-
-@pytest.fixture
-def plain(tmp_path):
-    return make_files(tmp_path / "plain")
-
-
-@pytest.fixture
-def repo(tmp_path):
-    root = make_files(tmp_path / "repo")
-    sh(root, "init", "-q", "-b", "main")
-    sh(root, "add", "-A")
-    sh(root, "commit", "-q", "-m", "init")
-    return root
 
 
 # ------------------------------------------------------------ parsing
@@ -200,12 +134,14 @@ def test_price_goal_boosts_matching_kind(calib):
     assert b.value == pytest.approx(40)
 
 
-def test_price_token_budget_picks_best_model(calib):
+def test_price_token_budget_buys_the_best_model_it_can_afford(calib):
     t = T("bughunt", "b")
     price([t], "", Budget("tokens", 1e6), ["haiku", "sonnet", "opus"], calib)
-    assert len({o.cost for o in t.options}) == 1
-    picks = knapsack([t], 1e6)
-    assert picks[0][1].model == "opus"
+    haiku, sonnet, opus = (o.cost for o in t.options)
+    assert [haiku, sonnet] == pytest.approx([opus / 40, opus / 2])
+    assert knapsack([t], opus)[0][1].model == "opus"
+    assert knapsack([t], opus * 0.99)[0][1].model == "sonnet"
+    assert knapsack([t], sonnet * 0.99)[0][1].model == "haiku"
 
 
 def test_price_usd_budget_can_pick_cheaper_model(calib):
@@ -214,7 +150,8 @@ def test_price_usd_budget_can_pick_cheaper_model(calib):
     price([t], "", b, ["haiku", "sonnet", "opus"], calib)
     by = {o.model: o for o in t.options}
     assert by["haiku"].cost < by["sonnet"].cost < by["opus"].cost
-    assert by["haiku"].cost == pytest.approx(by["haiku"].tokens * laststand.MODELS["haiku"]["usd_per_mtok"] / 1e6)
+    haiku = laststand.MODELS["haiku"]["price"] * laststand.TYPICAL / 1e6
+    assert by["haiku"].cost == pytest.approx(by["haiku"].tokens * haiku)
     assert knapsack([t], by["opus"].cost)[0][1].model == "opus"
     assert knapsack([t], by["sonnet"].cost * 0.99)[0][1].model == "haiku"
 
@@ -278,7 +215,7 @@ def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
     assert conserve["spent"] < burn["spent"] / 20 and 0 < len(conserve["jobs"]) < len(burn["jobs"])
 
 
-@pytest.mark.parametrize("budget", ["40k", "60k", "$0.01"])
+@pytest.mark.parametrize("budget", ["500", "1k", "$0.01"])
 def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget):
     """Jobs turn out ten times cheaper than planned: the money left over may only go to listed jobs."""
     monkeypatch.setattr(laststand, "run_mock", lambda task, opt: Result(True, opt.tokens // 10, opt.usd / 10, "t"))
@@ -379,8 +316,8 @@ def test_calibration_usd_per_token(tmp_path):
                    for u in (0.001, 0.002, 0.009)])
     c = Calibration(path=p)
     assert c.usd_per_token("haiku") == pytest.approx(2e-6)
-    assert c.usd_per_token("opus") == pytest.approx(laststand.MODELS["opus"]["usd_per_mtok"] / 1e6)
-    assert c.usd_per_token("mystery") == pytest.approx(laststand.MODELS["sonnet"]["usd_per_mtok"] / 1e6)
+    assert c.usd_per_token("opus") == pytest.approx(laststand.MODELS["opus"]["price"] * laststand.TYPICAL / 1e6)
+    assert c.usd_per_token("mystery") == pytest.approx(laststand.MODELS["sonnet"]["price"] * laststand.TYPICAL / 1e6)
 
 
 def test_calibration_tolerates_garbage_lines_and_records(tmp_path):
@@ -409,38 +346,23 @@ def test_billable():
     assert billable({}) == 0
 
 
-def test_parse_claude_json_success():
-    r = parse_claude_json(json.dumps(SAMPLE))
+def test_read_result_success():
+    r = read_result(SAMPLE)
     assert (r.ok, r.tokens, r.usd, r.text, r.error) == (True, SAMPLE_TOKENS, 0.0076, "OK", "")
 
 
-def test_parse_claude_json_usage_fallback():
-    d = {k: v for k, v in SAMPLE.items() if k != "modelUsage"}
-    assert parse_claude_json(json.dumps(d)).tokens == SAMPLE_TOKENS
+def test_read_result_falls_back_to_the_usage_of_the_last_response():
+    assert read_result({k: v for k, v in SAMPLE.items() if k != "modelUsage"}).tokens == SAMPLE_TOKENS
 
 
-def test_parse_claude_json_error_subtype():
-    d = dict(SAMPLE, subtype="error_max_budget_usd", is_error=True, result=None)
-    r = parse_claude_json(json.dumps(d))
-    assert not r.ok and r.error == "error_max_budget_usd" and r.text == ""
+def test_read_result_of_a_capped_session():
+    r = read_result(dict(SAMPLE, subtype="error_max_budget_usd", is_error=True, result=None))
+    assert not r.ok and r.error == "stopped at its cost cap" and r.text == ""
     assert r.tokens == SAMPLE_TOKENS and r.usd == 0.0076
-    assert not parse_claude_json(json.dumps(dict(SAMPLE, is_error=True))).ok
-
-
-def test_parse_claude_json_verbose_list():
-    events = [{"type": "system", "subtype": "init"}, {"type": "assistant", "message": {}}, SAMPLE]
-    r = parse_claude_json(json.dumps(events))
-    assert r.ok and r.tokens == SAMPLE_TOKENS
-    with pytest.raises(StopIteration):
-        parse_claude_json(json.dumps(events[:2]))
-    with pytest.raises(ValueError):
-        parse_claude_json("not json")
+    assert not read_result(dict(SAMPLE, is_error=True)).ok
 
 
 # ------------------------------------------------------------ execute
-
-def clean(root):
-    return sh(root, "status", "--porcelain") == ""
 
 
 @pytest.mark.parametrize("budget", ["60k", "150k", "300k", "400k", "1M", "$0.50", "$3"])
@@ -481,7 +403,7 @@ def test_execute_mock_non_git_dir(plain, calib):
 def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         calls.append(write)
         if write:
             (Path(cwd) / f"gen_{len(calls)}.py").write_text("x = 1\n")
@@ -503,7 +425,7 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
 
 
 def test_execute_failing_stub_parks_changes_in_stash(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         if write:
             (Path(cwd) / "half_done.py").write_text("x = 1\n")
         return Result(False, tokens=40_000, usd=0.2, error="boom")
@@ -548,7 +470,7 @@ def test_main_plan(repo, capsys):
 
 
 def test_main_plan_nothing_fits_or_empty(repo, tmp_path, capsys):
-    assert laststand.main(["plan", str(repo), "-b", "500"]) == 1
+    assert laststand.main(["plan", str(repo), "-b", "100"]) == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     assert laststand.main(["plan", str(empty), "-b", "2M"]) == 1
@@ -609,7 +531,7 @@ def test_scan_spec_prefixed_source_is_not_a_test(plain):
 
 
 def test_execute_reports_branch_when_agent_commits_itself(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / "w.py").write_text("x = 1\n")
         sh(cwd, "add", "-A")
         sh(cwd, "commit", "-q", "-m", "agent commit")
@@ -624,7 +546,7 @@ def test_execute_reports_branch_when_agent_commits_itself(repo, calib, monkeypat
 def test_execute_two_write_runs_same_second(repo, calib, monkeypatch):
     monkeypatch.setattr(laststand.time, "strftime", lambda *_: "20260101-000000")
 
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / f"w{len(list(Path(cwd).iterdir()))}.py").write_text("x = 1\n")
         return Result(True, tokens=40_000, usd=0.2, text="t")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -657,12 +579,7 @@ def test_execute_mock_sweep_stays_within_budget(tmp_path, calib, shard):
 
 # ------------------------------------------------------------ fixes from the adversarial review
 
-REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
-REAL_CLAUDE_CLI = laststand.claude_cli
-QUIET = dict(say=lambda *_: None)
-
-
-def writer_stub(prompt, cwd, model, write, max_usd, timeout):
+def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
     if write:
         (Path(cwd) / "w.py").write_text("x = 1\n")
     return Result(True, tokens=40_000, usd=0.2, text="t")
@@ -737,7 +654,7 @@ def test_conserve_always_keeps_jobs_the_user_asked_for(plain, calib):
 def test_oracle_cannot_smuggle_editing_jobs_into_an_unprotected_tree(plain, monkeypatch):
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout, tools=None):
+    def stub(prompt, cwd, model, write, max_usd, timeout, tools=None, **_):
         calls.append(write)
         if "planning oracle" in prompt:
             return Result(True, 100, 0.0, json.dumps({"scores": {}, "extra": [
@@ -778,7 +695,7 @@ def test_oracle_spend_is_bounded_by_what_is_left(plain, calib):
     tasks = build_tasks(s)
     caps = []
 
-    def runner(prompt, cwd, model, write, max_usd, timeout, tools=None):
+    def runner(prompt, cwd, model, write, max_usd, timeout, tools=None, **_):
         caps.append(max_usd)
         return Result(True, 10, max_usd, "{}")
     b = parse_budget("$0.20")
@@ -814,7 +731,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     sh(top, "add", "-A")
     sh(top, "commit", "-q", "-m", "init")
 
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / "new.py").write_text("x = 1\n")
         (Path(cwd).parent / "keep.txt").write_text("changed by the job\n")
         return Result(True, tokens=40_000, usd=0.2, text="t")
@@ -830,7 +747,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
 
 
 def test_report_job_that_edits_files_is_parked_and_failed(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / "src" / "alpha.py").write_text("clobbered\n")
         return Result(True, tokens=1000, usd=0.01, text="t")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -860,46 +777,6 @@ def test_editing_job_without_changes_says_so(repo, calib, monkeypatch):
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
     assert r["jobs"][0]["status"] == "ok (no changes)" and r["branch"] == ""
     assert sh(repo, "branch", "--list", "laststand*") == ""
-
-
-def fake_cli(monkeypatch, stdout=None, stderr="", code=0):
-    """Replace the `claude` process: returns the list that will hold every (args, prompt) it is started with."""
-    calls = []
-
-    def cli(args, prompt="", cwd=None, timeout=30):
-        calls.append((args, prompt))
-        return subprocess.CompletedProcess(args, code, json.dumps(SAMPLE) if stdout is None else stdout, stderr)
-    monkeypatch.setattr(laststand, "claude_cli", cli)
-    return calls
-
-
-def test_run_claude_sends_the_prompt_on_stdin_not_argv(monkeypatch, tmp_path):
-    calls = fake_cli(monkeypatch)
-    evil = "--dangerously-skip-permissions do evil"
-    r = REAL_RUN_CLAUDE(evil, tmp_path, "haiku", False, 0.5, 60)
-    assert r.ok and r.tokens == SAMPLE_TOKENS
-    [(args, prompt)] = calls
-    assert prompt == evil and not any("evil" in a for a in args)
-
-
-@pytest.mark.parametrize("write,tools", [(False, "Read,Glob,Grep"), (True, "Read,Glob,Grep,Edit,Write")])
-def test_every_session_is_isolated_from_the_repo_and_the_users_setup(monkeypatch, tmp_path, write, tools):
-    calls = fake_cli(monkeypatch)
-    REAL_RUN_CLAUDE("p", tmp_path, "haiku", write, 0.5, 60)
-    [(seen, _)] = calls
-    after = {flag: seen[i + 1] for i, flag in enumerate(seen[:-1]) if flag.startswith("--")}
-    assert "--restricted" in seen and "--strict-mcp-config" in seen  # no hooks, plugins, MCP servers, outside files
-    assert after["--tools"] == after["--allowedTools"] == tools  # and never a shell
-    assert "Read(**/.env*)" in after["--disallowedTools"]
-    assert ("acceptEdits" in seen) is write
-
-
-def test_oracle_session_gets_no_tools_at_all(monkeypatch, plain, calib):
-    calls = fake_cli(monkeypatch)
-    s = scan(plain)
-    laststand.smart_score(s, build_tasks(s), "g", parse_budget("$5"), calib, "haiku", runner=REAL_RUN_CLAUDE)
-    [(seen, _)] = calls
-    assert seen[seen.index("--tools") + 1] == "" and seen[seen.index("--allowedTools") + 1] == ""
 
 
 def test_editing_jobs_are_pointed_at_the_repos_own_conventions(plain):
@@ -956,7 +833,7 @@ def test_branch_sharing_its_name_with_a_tag_is_restored(repo, calib, monkeypatch
 
 
 def test_job_that_switches_branch_is_not_committed_anywhere(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         sh(cwd, "checkout", "-q", "main")
         (Path(cwd) / "src" / "alpha.py").write_text("written on main\n")
         return Result(True, tokens=1000, usd=0.01, text="t")
@@ -971,7 +848,7 @@ def test_job_that_switches_branch_is_not_committed_anywhere(repo, calib, monkeyp
 
 
 def test_agent_commit_on_the_users_branch_is_called_out(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         sh(cwd, "checkout", "-q", "main")
         (Path(cwd) / "w.py").write_text("x = 1\n")
         sh(cwd, "add", "-A")
@@ -994,7 +871,7 @@ def test_conserve_does_not_exempt_oracle_extras(plain, calib):
 
 
 def test_interrupted_job_is_reported_charged_and_its_stash_named(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
         raise KeyboardInterrupt
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -1009,7 +886,7 @@ def test_interrupted_job_is_reported_charged_and_its_stash_named(repo, calib, mo
 
 
 def test_crash_restores_the_repo_writes_the_report_and_reraises(repo, calib, monkeypatch):
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         (Path(cwd) / "src" / "alpha.py").write_text("half done\n")
         raise ValueError("boom")
     monkeypatch.setattr(laststand, "run_claude", stub)
@@ -1057,7 +934,7 @@ def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(rep
     sh(repo, "config", "commit.cleanup", "bogus")  # git commit refuses to run, everything else works
     calls = []
 
-    def stub(prompt, cwd, model, write, max_usd, timeout):
+    def stub(prompt, cwd, model, write, max_usd, timeout, **_):
         calls.append(write)
         if write:
             (Path(cwd) / "w.py").write_text("x = 1\n")
@@ -1115,7 +992,7 @@ def test_is_test_path(path, expected):
 def test_absurd_history_values_are_contained(tmp_path):
     p = tmp_path / "h.jsonl"
     write_hist(p, [dict(kind="x", model="haiku", est=1, tokens=1, usd=50, ok=True)])
-    prior = laststand.MODELS["haiku"]["usd_per_mtok"] / 1e6
+    prior = laststand.MODELS["haiku"]["price"] * laststand.TYPICAL / 1e6
     assert Calibration(path=p).usd_per_token("haiku") == pytest.approx(prior * 50)
     write_hist(p, [dict(kind="tests", model="haiku", est=float("inf"), tokens=5, usd=0.1, ok=True)])
     assert Calibration(path=p).ratio("tests") == 1.0
@@ -1129,15 +1006,16 @@ API_ERRORS = json.loads((Path(__file__).parent / "fixtures" / "api_errors.json")
 @pytest.mark.parametrize("name", sorted(API_ERRORS))
 def test_api_errors_are_recognised_as_outages(name):
     """Shapes recorded from Claude Code 2.1.358, which reports them with subtype "success"."""
-    r = parse_claude_json(json.dumps(API_ERRORS[name]))
+    r = read_result(API_ERRORS[name])
     assert r.outage and not r.ok and r.known and (r.tokens, r.usd, r.text) == (0, 0.0, "")
     assert API_ERRORS[name]["result"][:40] in r.error
 
 
 def test_a_cap_or_turn_limit_is_not_an_outage():
-    r = parse_claude_json(json.dumps(dict(SAMPLE, subtype="error_max_budget_usd", is_error=True, result=None,
-                                          terminal_reason="max_budget_usd")))
-    assert not r.ok and not r.outage and r.error == "error_max_budget_usd"
+    """Shape recorded from Claude Code 2.1.358."""
+    r = read_result(dict(SAMPLE, subtype="error_max_budget_usd", is_error=True, result=None,
+                         terminal_reason="budget_exhausted"))
+    assert not r.ok and not r.outage and r.error == "stopped at its cost cap"
 
 
 @pytest.mark.parametrize("name", ["rate_limit", "connection_refused"])
@@ -1146,7 +1024,7 @@ def test_an_outage_stops_the_queue_books_nothing_and_exits_nonzero(repo, monkeyp
 
     def stub(*a, **k):
         calls.append(a)
-        return parse_claude_json(json.dumps(API_ERRORS[name]))
+        return read_result(API_ERRORS[name])
     monkeypatch.setattr(laststand, "run_claude", stub)
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
     run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
@@ -1162,25 +1040,12 @@ def test_an_outage_in_the_middle_of_a_job_charges_what_was_measured(repo, calib,
 
     def stub(prompt, cwd, *a, **k):
         (Path(cwd) / "half.py").write_text("x = 1\n")
-        return parse_claude_json(json.dumps(part))
+        return read_result(part)
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
     assert r["spent"] == SAMPLE_TOKENS and "parked in git stash" in r["jobs"][0]["status"]
     assert clean(repo) and r["exit"] == 1
-
-
-def test_a_missing_cli_is_an_outage(monkeypatch, tmp_path):
-    monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
-    monkeypatch.setattr(laststand, "find_tool", lambda name: None)
-    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
-    assert r.outage and not r.ok and "not found" in r.error
-
-
-def test_a_cli_that_answers_no_json_is_an_outage_with_its_message(monkeypatch, tmp_path):
-    fake_cli(monkeypatch, stdout="", stderr="error: unknown option '--restricted'", code=1)
-    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
-    assert r.outage and not r.known and "unknown option '--restricted'" in r.error
 
 
 def test_unknown_spend_of_an_outage_is_not_booked(repo, calib, monkeypatch):
@@ -1290,64 +1155,6 @@ def test_programs_are_never_taken_from_the_repo_or_a_relative_path_entry(tmp_pat
 
 # ------------------------------------------------------------ signals, lock, run record
 
-RUNNER = """
-import sys, time
-from pathlib import Path
-sys.path.insert(0, {root!r})
-import laststand
-def job(prompt, cwd, model, write, max_usd, timeout, tools=None):
-    (Path(cwd) / "half.py").write_text("x = 1\\n")
-    Path({flag!r}).write_text("started")
-    time.sleep(60)
-laststand.run_claude = job
-laststand.preflight = lambda: ("a test", "")
-sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y"]))
-"""
-
-
-def start_run(repo, tmp_path, **popen):
-    """A real `laststand run` in its own process, stopped in the middle of its first job."""
-    flag = tmp_path / "started"
-    code = RUNNER.format(root=str(Path(laststand.__file__).parent), flag=str(flag), repo=str(repo))
-    env = dict(laststand.os.environ, LASTSTAND_HOME=str(tmp_path / "home"))
-    p = subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.PIPE, text=True, **popen)
-    for _ in range(300):
-        if flag.exists() or p.poll() is not None:
-            break
-        laststand.time.sleep(0.05)
-    assert flag.exists(), p.communicate()
-    return p
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send these signals to another process")
-@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
-def test_a_signal_restores_the_repo_and_still_writes_the_report(repo, tmp_path, name):
-    import signal
-    p = start_run(repo, tmp_path, stdout=subprocess.PIPE)
-    p.stdout.close()  # the terminal is gone: printing fails from now on
-    p.send_signal(getattr(signal, name))
-    p.send_signal(signal.SIGTERM)  # a second signal must not cut the cleanup short
-    p.wait(20)
-    assert p.returncode == 130, p.stderr.read()
-    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
-    assert run["stop"].startswith("interrupted") and len(run["jobs"]) == 1
-    assert list((repo / ".laststand").glob("report-*.md"))
-    assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo)
-    assert "laststand-interrupted" in sh(repo, "stash", "list")
-
-
-def test_a_second_run_in_the_same_repo_is_refused(repo, tmp_path, capsys):
-    p = start_run(repo, tmp_path, stdout=subprocess.DEVNULL)
-    try:
-        assert laststand.main(["run", str(repo / "src"), "-b", "2M", "--executor", "mock", "-y"]) == 2
-        assert "another laststand run" in capsys.readouterr().err
-    finally:
-        p.kill()
-        p.communicate()
-    with laststand.run_lock(repo):  # a killed run leaves no stale lock behind
-        pass
-
-
 def test_the_run_record_is_written_after_every_job(repo, calib, monkeypatch):
     seen = []
 
@@ -1391,24 +1198,6 @@ def test_names_outside_the_consoles_encoding_do_not_crash_the_plan(repo):
         assert p.returncode == 0 and b"Write tests for src/??.py" in p.stdout, p.stderr.decode()
     report = next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
     assert "src/\u767d\u6ca2.py" in report
-
-
-def test_prompts_and_answers_travel_as_utf8(monkeypatch):
-    seen = {}
-    monkeypatch.setattr(laststand, "find_tool", lambda name: name)
-    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.update(kw))
-    REAL_CLAUDE_CLI(["-p"], "p")
-    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace"
-
-
-@pytest.mark.parametrize("name", ["nt", "posix"])
-def test_extra_cli_arguments_keep_windows_paths(monkeypatch, tmp_path, name):
-    calls = fake_cli(monkeypatch)
-    extra = r'--settings "C:\my files\s.json"' if name == "nt" else "--settings '/a b'"
-    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", extra)
-    monkeypatch.setattr(laststand, "WINDOWS", name == "nt")
-    REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
-    assert calls[0][0][-1] == (r"C:\my files\s.json" if name == "nt" else "/a b")
 
 
 @pytest.mark.parametrize("committed", [False, True])
