@@ -106,3 +106,19 @@ What it finds is part of the plan, and of the question before a run. `--yes` ski
 that is about money, and nobody who has it in a script has agreed to run code that a model has written. So with `--yes`
 a run in a repository with tests ends with exit code 2, until `--test` or `--no-test` says what to do. That stops
 scripts which worked with 0.1. We prefer that to starting the tests, and also to going on without them in silence.
+
+## 11. A run makes at most 15 commits, and reviews them itself (2026-12-28)
+
+laststand is made to use up a budget, so it seems odd that it stops editing before the budget is gone. But tokens are
+not what is scarce the next morning. Somebody has to read each commit, and a branch with 80 of them is one that nobody
+merges. Then all of it was wasted. Fifteen is what we would still read ourselves, not a measured number, and
+`--max-commits` changes it. The money goes to better models and to reports, which nobody has to read before a merge.
+
+The last job reads all commits together, because the jobs could not: each one saw only its own. In a real run one job
+wrote a test that took a bug for granted, and another one fixed that bug. In the next one the new README listed three
+bugs as open that other jobs had just fixed, and a job that should only write tests had changed prices. The review found
+all of that. It took about a sixth of what the run has cost. A review after each commit would need a session each
+time, and could not see what does not fit together.
+
+It has no power. If it could take commits back, a model would decide what you get to see, for reasons that you
+would have to check anyway.

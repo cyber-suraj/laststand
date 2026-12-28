@@ -33,10 +33,11 @@ targets. Each finding turns into a job:
 | `security` | no | repository | 65 | 6,000 | 1.1 |
 | `deps` | no | repository with a dependency manifest | 30 | 6,000 | 1.0 |
 | `review` | no | uncommitted changes, or else the last 10 commits | 55 | 8,000 | 2.2 |
+| `commits` | no | run that makes commits: [a review of them](#reviewed) | 80 | 12,000 | 2.2 |
 | `arch` | no | repository with 5 source files or more | 35 | 6,000 | 0.7 |
 | `custom` | your choice | `--task` or `--write-task` | 80 | 10,000 | 1.0 |
 
-The costs were fitted to 14 real jobs with Haiku 5.5 on 2026-12-28. They are only the starting point: see
+The costs were fitted to real jobs with Haiku 5.5 on 2026-12-28, 20 in all. They are only the starting point: see
 [Learning](#learning).
 
 There are at most five jobs of a kind at first, fewer for `bughunt` and `refactor`. In burn mode the scan
@@ -71,6 +72,11 @@ the budget.
   *standby* list, for the money left over when jobs cost less than planned.
 - **Conserve mode** keeps 20%, has no standby list, and only allows options whose worth per cost is at least
   that of the median job's best option. A job you asked for always keeps its best option.
+
+**At most 15 commits per run**, or as many as `--max-commits` says, because somebody has to review them. If the budget
+would buy more, the editing jobs that are worth most stay in the plan. What the others would have cost goes to better
+models and to jobs that only read. The others are on standby, because a job that changes nothing, or whose work does not
+land, does not count. Jobs from `--write-task` always stay, but they count.
 
 ## Running
 
@@ -257,6 +263,21 @@ history of your repository is not part of the copy. If the program that starts t
 
 On Windows, links between packages in `node_modules` are not copied, and a program that the tests leave running is not
 ended.
+
+### Reviewed
+
+The last job reviews the commits of the run. It starts once all editing is over, and before any other reports that are
+left. It gets the title of each commit, what the tests have said about it, and the whole diff, up to 200,000 characters.
+Of files that may hold secrets, it only gets the names. Its report begins with a table that says for each commit whether
+to keep it, to look at it or to drop it, and why. That is the best place to start reading, so the last lines of the run
+lead to it, unless it was cut off.
+
+It only reads. Nothing is taken back because of what it says: it is a model too, and can be wrong in both directions.
+
+It has to be worth its price like any other job, and there has to be something to review: if the budget is too small for
+both, it buys the editing job. If the review is in the plan, the others leave it the money that it will probably need,
+and the time as well if there is a deadline. How much there really is to review is only known when it starts, so its
+price can still change then. If too little is left, it is skipped, and the report says so.
 
 ## Sessions
 

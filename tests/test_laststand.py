@@ -226,7 +226,8 @@ def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget)
 
 
 def test_conserve_has_no_standby(repo, capsys):
-    out, run = run_mock_main(repo, capsys, "-b", "150k", "--mode", "conserve")
+    out, run = run_mock_main(repo, capsys, "-b", "30k", "--mode", "conserve", "--models", "haiku")
+    assert "left out: " in out  # because the money does not reach that far
     assert "standby, only" not in out and all(j["title"][:45] in out.split("plan:")[0] for j in run["jobs"])
 
 

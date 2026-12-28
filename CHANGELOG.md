@@ -18,6 +18,10 @@ settled.
   have printed. Work that passes is called verified only if the tests also notice it when the code that has changed is
   broken. Beware: they run what a model has just written, with your rights. That is
   [not a sandbox](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+- **A run ends with a review of its own commits.** The last job reads all of them, and says which ones to keep, to look
+  at or to drop. It cannot change anything itself.
+- `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
+  of the budget goes to better models and to reports.
 - **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
   each in a copy of its own. In conserve mode it is still one after the other. A budget of five cents that took four
   minutes on the demo project now takes two.

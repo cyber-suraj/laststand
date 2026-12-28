@@ -124,6 +124,7 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
 | `--test` | The command that runs your tests, such as `'npm test'`. Default: laststand looks for it, and the plan says what it has found. It runs in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
 | `--no-test` | Go without tests. Nothing checks what the jobs change then. |
+| `--max-commits` | How many commits a run may make, because somebody has to review them. Default: 15. With `0` there are only reports. The rest of the budget goes to better models and to reports. Jobs from `--write-task` always run, but they count. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
@@ -151,7 +152,8 @@ stopped it, `2` it did not start, for example because your tests fail already, `
 6. **Test.** Your tests run on the work of each editing job, together with all that has landed
    before. What passes lands on the branch, and the report says whether your tests look at the code that has
    changed at all. The rest is parked as a patch.
-7. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
+7. **Review.** The last job reads all commits of the run, and says which ones to keep, to look at or to drop.
+8. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
 
 [How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
 and formulas, and [Decisions](https://github.com/d3vn0mi/laststand/blob/main/docs/decisions.md)
