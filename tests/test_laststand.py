@@ -720,7 +720,7 @@ def test_editing_job_without_changes_says_so(repo, calib, monkeypatch):
                         lambda *a, **k: Result(True, tokens=1000, usd=0.01, text="nothing to do"))
     s = scan(repo)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (no changes)" and r["branch"] == ""
+    assert r["jobs"][0]["status"] == "ok (nothing to commit)" and r["branch"] == ""
     assert sh(repo, "branch", "--list", "laststand*") == ""
 
 
@@ -977,7 +977,7 @@ def test_the_prompt_names_the_payer(repo, monkeypatch):
 def test_run_refuses_before_spending_when_no_job_could_start(repo, monkeypatch, capsys, auth, version, message):
     answer_auth(monkeypatch, auth, version)
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 2
-    assert message in capsys.readouterr().err and not (repo / ".laststand").exists()
+    assert message in capsys.readouterr().err and records(repo) == []
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0  # planning still works, and says so
     assert message in capsys.readouterr().out
 
@@ -1125,7 +1125,7 @@ def test_ctrl_d_at_the_question_means_no(repo, capsys, monkeypatch):
         raise EOFError
     monkeypatch.setattr("builtins.input", closed)
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock"]) == 1
-    assert not list((repo / ".laststand").glob("run-*.json"))
+    assert records(repo) == []
 
 
 # ------------------------------------------------------------ jobs the user asked for
@@ -1239,3 +1239,16 @@ def test_a_state_folder_that_cannot_be_written_is_an_error_with_its_path(repo, m
     assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 2
     err = capsys.readouterr().err
     assert err.startswith("error: ") and "taken" in err
+
+
+def test_a_relative_state_folder_does_not_move_with_the_repository(tmp_path):
+    env = dict(laststand.os.environ, LASTSTAND_HOME="state", PYTHONPATH=str(Path(laststand.__file__).parent))
+    home = subprocess.run([sys.executable, "-c", "import laststand; print(laststand.HOME)"], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, check=True).stdout.strip()
+    assert Path(home) == tmp_path / "state"
+
+
+def test_a_planning_model_that_nobody_can_price_is_refused_before_it_is_paid(repo, capsys):
+    with pytest.raises(SystemExit) as e:
+        laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"])
+    assert e.value.code == 2 and "invalid choice" in capsys.readouterr().err

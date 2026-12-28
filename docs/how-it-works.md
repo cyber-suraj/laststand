@@ -83,7 +83,7 @@ change its model. It can never add a job that you did not see.
 | The job ends, well or badly | What Claude Code reports |
 | laststand stops it: its cap, `--task-timeout`, the deadline, or you | What it really used |
 | It ends without saying what it has used | Its cap, the most it can have cost |
-| Paid usage beyond your plan begins | What it really used, and the run stops |
+| Paid usage beyond your plan begins | What it really used, and the run stops. A job that was done anyway still counts |
 | An outage, a usage limit, a rejected login | What it really used, mostly nothing, and the run stops |
 
 The cap of a job is four times its estimate, or what is left above the reserve if that is less. laststand reads the events of the
@@ -103,7 +103,8 @@ per repository; a second one is refused.
 - What an editing job has changed is committed in there. The branch `laststand/<timestamp>` is created with the
   first commit and moves along with each new one.
 - What a failed or interrupted job has changed is saved as a patch. `git apply` puts it into your checkout.
-- Files that the repository ignores are in neither of them. If a job writes one, its status names it.
+- What git does not take is copied to a folder next to the report: files that the repository ignores, files in the
+  folder of a submodule, and files that git refuses. The status of the job names them.
 - The review job starts from your commit instead of the run's. If you have uncommitted changes, their diff is part
   of its prompt, including new files.
 - A sparse checkout is sparse in the copy as well. In a partial clone git is not allowed to fetch what is missing, so
@@ -111,8 +112,8 @@ per repository; a second one is refused.
 
 At the end the worktree is removed. If laststand itself is killed, or on Windows the window is closed, it cannot
 clean up any more. The session it had started goes on until it is done, or until Claude Code stops it at its cap
-in dollars. Your checkout is still untouched, finished jobs are on the branch, and a later run removes what was
-left behind.
+in dollars. Your checkout is still untouched, and finished jobs are on the branch. A later run removes what was left
+behind, and with it the changes of the job that was cut off.
 
 ## Sessions
 
@@ -152,6 +153,7 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `run-<timestamp>.json` | The same as data. Written after every job, so a killed run leaves it too |
 | `out/<timestamp>-<job>.md` | What a job answered |
 | `out/<timestamp>-<job>.patch` | What a failed or interrupted job had changed |
+| `out/<timestamp>-<job>/` | Files that a job wrote and git does not take |
 | `work/` | The copy that jobs work in, during a run |
 
 Reports can quote your code. They stay there until you delete them.

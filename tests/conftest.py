@@ -133,6 +133,12 @@ def patch_of(run, job):
     return next(laststand.state_dir(run["repo"]).glob(f"out/{run['stamp']}-{job['id']}.patch")).read_text("utf-8")
 
 
+def kept_files(run, job):
+    """What a job wrote and git did not take: name -> content."""
+    folder = laststand.state_dir(run["repo"]) / "out" / f"{run['stamp']}-{job['id']}"
+    return {f.relative_to(folder).as_posix(): f.read_text("utf-8") for f in folder.rglob("*") if f.is_file()}
+
+
 def make_messy(root):
     """Leave every kind of unfinished work in a checkout."""
     for name, text in ((".gitignore", "private/\n*.local\n"), ("config.py", "HOST = 'prod'\n"),

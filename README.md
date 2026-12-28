@@ -152,7 +152,8 @@ Your own work is out of reach:
 - **All edits are commits on `laststand/<timestamp>`.** They skip your git hooks and commit signing, so run
   your own checks before you merge.
 - **Failed work is set aside, not lost.** What a failed or interrupted job changed is saved as a patch next
-  to the report. Ctrl-C ends a run just as cleanly, and so does closing the terminal on Linux and macOS.
+  to the report, and files that git does not take are copied there. Ctrl-C ends a run just as cleanly, and so
+  does closing the terminal on Linux and macOS.
 - **Without git, nothing is edited.** Outside a repository, or before its first commit, only jobs that write
   reports run.
 

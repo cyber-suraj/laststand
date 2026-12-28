@@ -8,6 +8,8 @@ import laststand
 from conftest import (
     QUIET,
     clean,
+    kept_files,
+    make_files,
     make_messy,
     only_checkout,
     patch_of,
@@ -122,9 +124,8 @@ def test_the_next_job_sees_finished_work_but_not_failed_work(repo, calib, monkey
         (folder / "trash" / f"left{n}").write_text("x\n")
         return Result(n != 1, 1000, 0.01, "t", error="boom")
     use(monkeypatch, job)
-    r = run(repo, calib, lambda s: [t for t in build_tasks(s) if t.write][:3])
+    run(repo, calib, lambda s: [t for t in build_tasks(s) if t.write][:3])
     assert seen == [set(), {"step0"}, {"step0"}]
-    assert r["jobs"][0]["status"] == "ok (committed) (not kept, because git ignores them: trash/left0)"
 
 
 def test_a_review_sees_the_files_without_the_work_of_other_jobs(repo, calib, monkeypatch):
@@ -152,6 +153,125 @@ def test_a_job_that_stops_ignoring_private_files_cannot_deliver_them(repo, calib
     r = run(repo, calib)
     delivered = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
     assert r["jobs"][0]["status"] == "ok (committed)" and not {"key.local", "private/data.txt"} & set(delivered)
+
+
+# ------------------------------------------------------------ what git does not take
+
+@pytest.fixture
+def with_submodule(repo, tmp_path):
+    """The sample repository with another one in its folder `lib`."""
+    library = make_files(tmp_path / "library")
+    sh(library, "init", "-q", "-b", "main")
+    sh(library, "add", "-A")
+    sh(library, "commit", "-q", "-m", "init")
+    sh(repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library.as_uri(), "lib")
+    sh(repo, "commit", "-q", "-m", "with a library")
+    return repo
+
+
+def write(folder, name, text="work that was paid for\n"):
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(text.encode())  # with line feeds, on every system
+
+
+def two_edits(s):
+    return [t for t in build_tasks(s) if t.write][:2]
+
+
+def test_ignored_files_that_a_job_wrote_are_kept_beside_the_commit(repo, calib, monkeypatch):
+    def job(folder, prompt):
+        write(folder, ".gitignore", "local/\n")
+        write(folder, "local/a/settings.ini")
+        write(folder, "made.py")
+    use(monkeypatch, job)
+    r = run(repo, calib)
+    [j] = r["jobs"]
+    assert kept_files(r, j) == {"local/a/settings.ini": "work that was paid for\n"}
+    assert j["status"] == (f"ok (committed) (kept in out/{r['stamp']}-{j['id']}, because git does not take it: "
+                           "local/a/settings.ini)")
+    assert "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert not list(laststand.state_dir(repo).glob("out/*.patch"))  # what is in the commit needs no patch
+
+
+def test_changes_that_cannot_be_saved_are_reported_and_do_not_end_the_run(repo, calib, monkeypatch):
+    def full(*_, **__):
+        raise OSError(28, "No space left on device")
+
+    def job(folder, prompt):
+        write(folder, ".gitignore", "local/\n")
+        write(folder, "local/settings.ini")
+    monkeypatch.setattr(laststand.shutil, "copyfile", full)
+    use(monkeypatch, job)
+    r = run(repo, calib, two_edits)
+    assert len(r["jobs"]) == 2 and all("No space left on device" in j["status"] for j in r["jobs"])
+
+
+def test_work_in_the_folder_of_a_submodule_is_kept_and_hidden_from_the_next_job(with_submodule, calib, monkeypatch):
+    """git neither commits it nor cleans it up."""
+    seen = []
+
+    def job(folder, prompt):
+        seen.append([f.name for f in (folder / "lib").iterdir()])
+        write(folder, "lib/docs/guide.md")
+    use(monkeypatch, job)
+    r = run(with_submodule, calib, two_edits)
+    assert seen == [[], []] and r["branch"] == ""
+    for j in r["jobs"]:
+        assert j["status"].startswith("ok (nothing to commit) (kept in out/") and "lib/docs/guide.md" in j["status"]
+        assert kept_files(r, j) == {"lib/docs/guide.md": "work that was paid for\n"}
+
+
+def test_work_that_git_refuses_is_kept(repo, calib, monkeypatch):
+    """For example a file that is not in the encoding that the repository asks for."""
+    write(repo, ".gitattributes", "*.ps1 text working-tree-encoding=UTF-16\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "attributes")
+
+    def job(folder, prompt):
+        write(folder, "setup.ps1")
+        write(folder, "src/alpha.py")
+        (folder / "notes.txt").unlink()
+    use(monkeypatch, job)
+    r = run(repo, calib, two_edits)
+    [j] = r["jobs"]  # the next one would fail in the same way
+    assert j["status"].startswith("failed: git add failed: ") and "setup.ps1" in j["status"]
+    assert set(kept_files(r, j)) == {"setup.ps1", "src/alpha.py"} and only_checkout(repo)
+
+
+@pytest.mark.parametrize("settings", [{"core.autocrlf": "true", "core.safecrlf": "true"},
+                                      {"submodule.recurse": "true"}])
+def test_settings_of_the_users_do_not_keep_work_from_being_committed(with_submodule, calib, monkeypatch, settings):
+    for name, value in settings.items():
+        sh(with_submodule, "config", name, value)
+    use(monkeypatch, lambda folder, prompt: write(folder, "made.py", "x = 1\ny = 2\n"))
+    r = run(with_submodule, calib)
+    assert [j["status"] for j in r["jobs"]] == ["ok (committed)"]
+
+
+def test_in_a_sparse_checkout_work_is_committed_wherever_it_is(repo, calib, monkeypatch):
+    sh(repo, "sparse-checkout", "set", "src")
+
+    def job(folder, prompt):
+        assert (folder / "src" / "alpha.py").exists() and not (folder / "tests").exists()
+        write(folder, "tests/test_alpha.py")
+        write(folder, "src/new.py")
+    use(monkeypatch, job)
+    before = picture(repo)
+    r = run(repo, calib)
+    assert r["jobs"][0]["status"] == "ok (committed)" and picture(repo) == before
+    delivered = sh(repo, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
+    assert {"tests/test_alpha.py", "tests/test_beta.py", "src/new.py"} <= set(delivered)
+
+
+def test_what_a_sparse_checkout_leaves_out_still_exists(repo):
+    write(repo, ".github/workflows/ci.yml", "on: push\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "ci")
+    before = titles(repo)
+    assert "Write tests for src/alpha.py" in before
+    assert not {"Write tests for src/beta.py", "Add CI workflow"} & set(before)
+    sh(repo, "sparse-checkout", "set", "src")
+    assert not (repo / "tests").exists() and titles(repo) == before
 
 
 # ------------------------------------------------------------ what jobs are made for
@@ -246,12 +366,34 @@ def test_the_branch_can_be_checked_out_while_the_run_goes_on(repo, calib, monkey
     assert {"step0", "step1", "step2"} <= set(sh(repo, "ls-tree", "--name-only", r["branch"]).splitlines())
 
 
-def test_a_working_copy_that_was_deleted_by_hand_is_no_obstacle(repo, calib, monkeypatch):
+def test_a_commit_of_the_users_on_the_branch_is_not_dropped(repo, calib, monkeypatch):
+    """They look at the first result while the run goes on, correct it there, and go back to their own branch."""
+    def job(folder, prompt):
+        n = len(list(folder.glob("step*")))
+        if n == 1:
+            sh(repo, "checkout", "-q", sh(repo, "branch", "--list", "laststand/*", "--format=%(refname:short)"))
+            write(repo, "correction.py")
+            sh(repo, "add", "-A")
+            sh(repo, "commit", "-q", "-m", "mine")
+            sh(repo, "checkout", "-q", "main")
+        write(folder, f"step{n}")
+    use(monkeypatch, job)
+    r = run(repo, calib, lambda s: [t for t in build_tasks(s) if t.write][:3])
+    assert [j["status"] for j in r["jobs"]] == ["ok (committed)"] * 3
+    assert "correction.py" in sh(repo, "ls-tree", "--name-only", f"laststand/{r['stamp']}")
+    assert {"step0", "step1", "step2"} <= set(sh(repo, "ls-tree", "--name-only", r["branch"]).splitlines())
+
+
+@pytest.mark.parametrize("folder_is_left", [True, False])
+@pytest.mark.parametrize("locked", [True, False])  # as it stays if a run ends while git still makes the copy
+def test_what_is_left_of_an_earlier_run_is_no_obstacle(repo, calib, monkeypatch, locked, folder_is_left):
     left = laststand.state_dir(repo) / "work" / "1"
-    sh(repo, "worktree", "add", "-q", "--detach", str(left))
-    laststand.shutil.rmtree(left)
+    sh(repo, "worktree", "add", "-q", "--detach", *(["--lock"] if locked else []), str(left))
+    if not folder_is_left:
+        laststand.shutil.rmtree(left)
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
-    assert run(repo, calib)["jobs"][0]["status"] == "ok (committed)" and only_checkout(repo)
+    for _ in range(2):
+        assert run(repo, calib)["jobs"][0]["status"] == "ok (committed)" and only_checkout(repo)
 
 
 def test_a_run_can_start_in_a_worktree_of_the_users(repo, tmp_path, calib, monkeypatch):
@@ -301,4 +443,6 @@ def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, cap
     [r] = records(repo)
     assert "| stopped: git reset failed: " in out and r["stop"].startswith("stopped: git reset failed: ")
     assert f"changes on branch {r['branch']}" in out and "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert [j["title"] for j in r["jobs"]] == ["make it", "read it"]  # the next one never got to start
+    assert set(titles(repo)) == set(r["skipped"])
     assert "\nreport: " in out and clean(repo)

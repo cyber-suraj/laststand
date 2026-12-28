@@ -40,7 +40,7 @@ except ImportError:  # Windows
 
 WINDOWS = os.name == "nt"
 VERSION = "0.1.1"
-HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
+HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand").expanduser().absolute()
 MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
 PROGRESS = 60  # seconds between two lines about a running job
 GRACE = 10  # seconds a session gets to end by itself once it is interrupted
@@ -156,6 +156,7 @@ MAX_FILES = 20_000  # source files that a scan reads
 CONVENTIONS = ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"]  # isolated sessions do not load these
 MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
              "Gemfile", "pom.xml", "build.gradle", "composer.json"]
+CI = [".github/workflows", ".gitlab-ci.yml", ".circleci", "Jenkinsfile"]
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "testing"}
 TEST_FILE_RE = re.compile(
@@ -413,6 +414,7 @@ class RepoScan:
     has_ci: bool = False
     manifests: list = field(default_factory=list)
     conventions: str = ""  # the repo's own instructions for contributors or agents
+    absent_tests: list = field(default_factory=list)  # in the last commit, but outside of a sparse checkout
     truncated: bool = False
 
     @property
@@ -465,7 +467,7 @@ def scan(root) -> RepoScan:
     if _git_can_protect(root):
         s.is_git = bool(git(root, "rev-parse", "-q", "--verify", "HEAD:./"))  # this folder has been committed
         # Jobs work on a copy of the last commit, so what is not in there does not exist for them.
-        # Before the first commit there are only jobs that read, right here. They see no ignored files.
+        # Before the first commit there are only jobs that read, right here: none is made for an ignored file.
         listed = git(root, *(("ls-tree", "-r", "--name-only", "-z", "HEAD") if s.is_git else
                              ("ls-files", "-co", "--exclude-standard", "-z")), check=True).split("\0")
 
@@ -475,15 +477,17 @@ def scan(root) -> RepoScan:
     for p in _candidate_files(root, listed):
         if p.suffix.lower() not in CODE_EXT or p.is_symlink():
             continue
+        rel = p.relative_to(root).as_posix()
+        if not rel.isprintable() or rel != printable(rel):  # it would end up in prompts and on the terminal
+            continue
         try:
             size = p.stat().st_size
             if size == 0 or size > 400_000:
                 continue
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
-            continue
-        rel = p.relative_to(root).as_posix()
-        if not rel.isprintable() or rel != printable(rel):  # it would end up in prompts and on the terminal
+            if is_test_path(rel):
+                s.absent_tests.append(rel)
             continue
         s.files.append(FileInfo(rel, size, text.count("\n") + 1,
                                 len(TODO_RE.findall(text)), is_test_path(rel)))
@@ -494,8 +498,8 @@ def scan(root) -> RepoScan:
         if (root / name).is_file():
             s.readme_bytes = (root / name).stat().st_size
             break
-    s.has_ci = any((root / p).exists() for p in
-                   (".github/workflows", ".gitlab-ci.yml", ".circleci", "Jenkinsfile"))
+    s.has_ci = (any((root / p).exists() for p in CI)
+                or any(f"{f}/".startswith(tuple(f"{p}/" for p in CI)) for f in listed or []))
     s.manifests = [m for m in MANIFESTS if visible(m)]
     s.conventions = next((c for c in CONVENTIONS if visible(c)), "")
     if s.is_git:
@@ -560,12 +564,12 @@ def _words(stem: str) -> list:
     return re.split(r"[_.\-]+", stem.lower())
 
 
-def tested_names(tests: list) -> set:
+def tested_names(paths: list) -> set:
     """What test files are about, going by their names: any run of words in `test_api_client.py`, and
     `OrderServiceTest.java` without its ending."""
     names = set()
-    for t in tests:
-        words = _words(re.sub(r"(?<=[a-z0-9])(Tests?|Spec)$", "", Path(t.path).stem))[:12]
+    for path in paths:
+        words = _words(re.sub(r"(?<=[a-z0-9])(Tests?|Spec)$", "", Path(path).stem))[:12]
         names.update("_".join(words[a:b]) for a in range(len(words)) for b in range(a + 1, len(words) + 1))
     return names
 
@@ -599,7 +603,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
         return 0.6 + heat(f) / top  # 0.6 .. 1.6
 
     hot = sorted(code, key=heat, reverse=True)
-    tested = tested_names(s.tests)
+    tested = tested_names([f.path for f in s.tests] + s.absent_tests)
     for f in [f for f in hot if f.loc >= 20 and "_".join(_words(Path(f.path).stem)) not in tested][:per_kind]:
         add("tests", f.path, f"Write tests for {f.path}", f.size / 4, sig(f))
     for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos)[:per_kind]:
@@ -1159,13 +1163,17 @@ def attend(session, live: Live, say) -> tuple[Result, bool]:
                 interrupted = True
 
 
+# Whatever git remembers about a worktree of ours. Twice: it stays locked if a run ends while git still makes it.
+FORCE = ("--force", "--force")
+
+
 def drop_worktrees(root, folder: Path) -> None:
     """Remove our working copies, whatever state they are in, also those of a run that was killed. Never
     `git worktree prune`: it would forget worktrees of the user's on a disk that is not connected right now."""
     for path in folder.glob("*"):
-        if _git(root, "worktree", "remove", "--force", str(path)).returncode:
+        if _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
             shutil.rmtree(path, ignore_errors=True)
-            _git(root, "worktree", "remove", "--force", str(path))
+            _git(root, "worktree", "remove", *FORCE, str(path))
 
 
 class Worktree:
@@ -1174,13 +1182,17 @@ class Worktree:
 
     def __init__(self, root, folder: Path, commit: str):
         path = next(p for n in itertools.count(1) if not (p := folder / str(n)).exists())
-        # --force: git may remember a worktree at this path that somebody has deleted by hand
-        git(root, "worktree", "add", "-q", "--force", "--detach", str(path), commit, check=True)
-        self.root, self.path, self.start = root, path, commit
+        git(root, "worktree", "add", "-q", *FORCE, "--detach", str(path), commit, check=True)
+        self.path, self.start = path, commit
         self.gitdir = git(path, "rev-parse", "--absolute-git-dir", check=True)
         self.folder = path / git(root, "rev-parse", "--show-prefix")  # laststand can be given a subfolder
         known = git(root, "config", "user.email") and git(root, "config", "user.name")
         self.ident = [] if known else ["-c", "user.name=laststand", "-c", "user.email=laststand@localhost"]
+        sparse = git(path, "config", "core.sparseCheckout") == "true"
+        self.add_all = ["add", "-A", *(["--sparse"] if sparse else [])]  # or it refuses what a job adds elsewhere
+        # They are empty here, and git looks into none of them, neither to commit what is new nor to clean it up.
+        self.submodules = [path / entry.partition("\t")[2] for entry in self.git("ls-files", "-s", "-z").split("\0")
+                           if entry.startswith("160000 ")]
 
     def git(self, *args: str, check: bool = True) -> str:
         """Names the git folder, instead of following the pointer to it that lies among the job's files."""
@@ -1188,31 +1200,45 @@ class Worktree:
 
     def reset(self, commit: str) -> None:
         """A clean copy of a commit, without a trace of the job before."""
+        for folder in self.submodules:
+            shutil.rmtree(folder, ignore_errors=True)
         self.git("reset", "-q", "--hard", commit)
         self.git("clean", "-ffdxq")
         self.folder.mkdir(parents=True, exist_ok=True)
         self.start = commit
 
     def commit(self, message: str) -> str:
-        """Commit all that a job changed. Returns the new commit, or "" if nothing changed."""
-        self.git("add", "-A")
+        """Commit all that a job changed. Returns the new commit, or "" if there is nothing to commit."""
+        self.git(*self.add_all)
         if self.git("diff", "--cached", "--name-only", "-z"):
             self.git("commit", "-q", "-m", message)
         head = self.git("rev-parse", "HEAD")
         return head if head != self.start else ""
 
-    def ignored(self) -> list:
-        """What a job wrote although the repository ignores it: no commit and no patch will have it."""
-        return [f for f in self.git("ls-files", "-oi", "--exclude-standard", "-z", check=False).split("\0") if f]
-
-    def save_patch(self, file: Path) -> bool:
-        """Keep what a job changed as a patch for `git apply`. False if there is nothing to keep."""
-        self.git("add", "-A", check=False)
-        self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={file}", self.start, check=False)
-        kept = file.is_file() and file.stat().st_size > 0
-        if not kept:
-            file.unlink(missing_ok=True)
-        return kept
+    def keep(self, delivered: str, place: Path) -> str:
+        """Save what a job changed and the commit `delivered` does not have: as a patch for `git apply`, and as
+        files where git does not take them. Returns what to say about it."""
+        said, patch = "", Path(f"{place}.patch")
+        try:
+            self.git(*self.add_all, check=False)
+            self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", delivered)
+            if patch.stat().st_size:
+                said = f" (its changes: out/{patch.name})"
+            else:
+                patch.unlink()
+            names = self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
+            names += [str(f.relative_to(self.path)) for folder in self.submodules for f in folder.rglob("*")]
+            files = [Path(name) for name in names if (self.path / name).is_file()]
+            for file in files:
+                (place / file).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
+            if files:
+                said += (f" (kept in out/{place.name}, because git does not take it: "
+                         + printable(", ".join(f.as_posix() for f in files[:3]))
+                         + (f" and {len(files) - 3} more)" if len(files) > 3 else ")"))
+        except (RuntimeError, OSError) as e:
+            said += f" (not all of its changes could be saved: {e})"
+        return said
 
 
 def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
@@ -1234,10 +1260,11 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
     tip, branch = s.base, ""  # the newest commit of this run, and the branch that leads to it
 
     def publish(commit: str) -> None:
-        """Point the run's branch at its newest commit. git refuses if somebody has that branch checked
-        out, or if a branch called `laststand` is in the way: then it gets another name."""
+        """Point the run's branch at its newest commit. It gets another name if the user has committed to it,
+        or if git refuses: because it is checked out, or because a branch called `laststand` is in the way."""
         nonlocal tip, branch
-        moved = branch and _git(root, "branch", "-f", branch, commit).returncode == 0
+        moved = (branch and git(root, "rev-parse", f"refs/heads/{branch}") == tip
+                 and _git(root, "branch", "-f", branch, commit).returncode == 0)
         if not moved:
             for name in (f"laststand/{stamp}", *(f"laststand-{stamp}{end}" for end in ("", "-2", "-3", "-4"))):
                 if _git(root, "branch", name, commit).returncode == 0:
@@ -1247,25 +1274,22 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 raise RuntimeError("git cannot create a branch for the results")
         tip = commit
 
-    def leftovers(task_id: str) -> str:
-        """Keep what a job changed but could not deliver. Returns what to say about it."""
-        file = state / "out" / f"{stamp}-{task_id}.patch"
-        return f" (its changes: out/{file.name})" if copy and copy.save_patch(file) else ""
+    def leftovers(task: Task) -> str:
+        """Save what an editing job changed but did not deliver. Returns what to say about it."""
+        return copy.keep(tip, state / "out" / f"{stamp}-{task.id}") if copy and task.write else ""
 
-    def land(task: Task, res: Result, status: str) -> str:
+    def land(task: Task) -> str:
         """Commit what an editing job did to the run's branch. Returns the job's status."""
-        if res.ok:
-            try:
-                commit = copy.commit(f"laststand: {task.title}")
-                if commit:
-                    publish(commit)
-                return status + (" (committed)" if commit else " (no changes)")
-            except RuntimeError as e:  # it would refuse the next one just the same
-                status = f"failed: {e}"
-                for t in [t for t in pending.values() if t.write]:
-                    held_back.append(pending.pop(t.id).title)
-                notes.append("the remaining editing jobs were dropped: their work could not be committed either")
-        return status + leftovers(task.id)
+        try:
+            commit = copy.commit(f"laststand: {task.title}")
+            if commit:
+                publish(commit)
+            return "ok (committed)" if commit else "ok (nothing to commit)"
+        except RuntimeError as e:  # it would refuse the next one just the same
+            for t in [t for t in pending.values() if t.write]:
+                held_back.append(pending.pop(t.id).title)
+            notes.append("the remaining editing jobs were dropped: their work could not be committed either")
+            return f"failed: {e}"
 
     def save(stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
@@ -1305,6 +1329,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 stop = "nothing left that fits the remaining budget"
                 break
             task, opt = picks[0]
+            if copy:
+                copy.reset(s.base if task.kind == "review" else tip)  # a review is about the user's own changes
             del pending[task.id]
             say(f"> [{len(log) + 1}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
                 f"{budget.fmt(budget.left)} left)")
@@ -1312,8 +1338,6 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                          est_tokens=opt.tokens, tokens=0, usd=0.0, value=round(opt.value, 1),
                          status="running", output="", seconds=0.0)
             log.append(entry)
-            if copy:
-                copy.reset(s.base if task.kind == "review" else tip)  # a review is about the user's own changes
             share = min(4.0, (budget.left - reserve) / opt.cost)  # of its estimate: that is its cap
             unpaid = share * opt.cost  # booked if nobody gets to know what it has spent
             live = Live()
@@ -1350,14 +1374,11 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 out = state / "out" / f"{stamp}-{task.id}.md"
                 out.write_text(f"# {task.title}\n\n{printable(res.text)}\n", encoding="utf-8")
                 entry["output"] = f"out/{out.name}"
-            if copy and task.write:
-                status = land(task, res, status)
-                if unseen := copy.ignored():
-                    status += f" (not kept, because git ignores them: {printable(', '.join(unseen[:3]))}" + (
-                        f" and {len(unseen) - 3} more)" if len(unseen) > 3 else ")")
-            entry["status"] = status
+            if copy and task.write and res.ok:
+                status = land(task)
+            entry["status"] = status + leftovers(task)
             done_per_kind[task.kind] = done_per_kind.get(task.kind, 0) + 1
-            say(f"  {status}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
+            say(f"  {entry['status']}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
             save("still running", 1)
             if code:  # interrupted
                 break
@@ -1376,7 +1397,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         for j in log:
             if j["status"] == "running":
                 j["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if unpaid else "")
-                               + leftovers(j["id"]))
+                               + leftovers(task))
         drop_worktrees(root, state / "work")  # this run's, and those of runs that were killed
     if not code and not any(j["status"].startswith("ok") for j in log):
         code = 1  # nothing was delivered
@@ -1465,7 +1486,8 @@ def main(argv=None) -> int:
                        help="one more job that may edit the repository (repeatable)")
         p.add_argument("--smart", action="store_true",
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
-        p.add_argument("--smart-model", default="haiku", help="the model for --smart (default: haiku)")
+        p.add_argument("--smart-model", choices=list(MODELS), default="haiku",
+                       help="the model for --smart (default: haiku)")
         if name == "run":
             p.add_argument("--deadline", help="be done after this long (45m, 2h): no job starts that would need "
                                               "longer, and one that still runs is stopped")
