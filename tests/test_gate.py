@@ -718,8 +718,9 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     Team(monkeypatch)
     r = run(tested, calib, edits("a"), test=f'{PYTHON} tests/show.py "{seen}"')
     env, folder, typed = json.loads(seen.read_text("utf-8"))
-    assert r["exit"] == 0 and not set(secrets) & set(env) and typed == ""
-    assert not set(harmless) - set(env) and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
+    names = {name.upper() for name in env}  # Windows does not tell `a` from `A`
+    assert r["exit"] == 0 and not {name.upper() for name in secrets} & names and typed == ""
+    assert {name.upper() for name in harmless} <= names and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
     assert not [name for name in env if name.lower() == "nodefaultcurrentdirectoryinexepath"]
     assert env["DATABASE_URL"] == "postgres://localhost:5432/test" and env["DOCKER_HOST"] == "ssh://me@box"
     assert all(os.path.isabs(entry) for entry in env["PATH"].split(os.pathsep))
@@ -995,9 +996,10 @@ def test_a_new_copy_has_its_files_broken_as_well(tested, calib, monkeypatch):
 @pytest.mark.parametrize("patience, deadline", [(1, None), (60, 4)])
 def test_git_does_not_wait_for_ever_for_something_that_the_tests_have_left(tested, calib, monkeypatch, patience,
                                                                            deadline):
-    """It reads `.gitattributes`, and nobody ever writes into this one."""
+    """It reads `.gitattributes` to undo a change, and nobody ever writes into this one."""
     monkeypatch.setattr(laststand, "PATIENCE", patience)
-    command = suite(tested, CHECK + "import os\nif not os.path.exists('.gitattributes'): os.mkfifo('.gitattributes')\n")
+    command = suite(tested, CHECK + "import os\nif not os.path.exists('.gitattributes'):\n"
+                                    "    os.mkfifo('.gitattributes')\n    open('notes.txt', 'a').write('x')\n")
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
     began = time.monotonic()
     r = run(tested, calib, edits("a"), test=command, deadline=deadline and time.time() + deadline)
