@@ -669,6 +669,7 @@ class Pattern(NamedTuple):
 
 def rooted(pattern: str, folder: str) -> str:
     """A pattern in the .gitignore of a folder, such as "api/", as one at the top of the repository."""
+    pattern = re.sub(r"(?<!\\) +$", "", pattern)  # git does not count spaces at the end either
     anchored = "/" in pattern[:-1]
     pattern = pattern.removeprefix("." if pattern.startswith("./") else "").lstrip("/")
     folder = re.sub(r"([\\*?\[\]])", r"\\\1", folder)
@@ -683,7 +684,7 @@ def excluded(rules: list, paths: list) -> dict:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         git(folder, "init", "-q", "--template=", check=True)
         (Path(folder) / ".git" / "info").mkdir(exist_ok=True)
-        (Path(folder) / ".git" / "info" / "exclude").write_text("\n".join(rules) + "\n", encoding="utf-8")
+        (Path(folder) / ".git" / "info" / "exclude").write_text("\n".join(rules) + "\n", encoding="utf-8", newline="\n")
         # Without the `./`, a name that begins with a colon would be a pattern itself.
         p = _git(folder, "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin", "-z", "-v", patience=60,
                  given="".join(f"./{path}\0" for path in paths))

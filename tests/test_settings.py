@@ -7,7 +7,7 @@ from pathlib import Path
 import laststand
 import pytest
 from conftest import QUIET, clean, patch_of, records, report, sh, write
-from laststand import Result, build_tasks, execute, parse_budget, scan
+from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, scan
 
 
 def ours(text):
@@ -212,6 +212,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ('[settings]\nsmart = "yes"', "smart takes true or false"),
     ("[settings]\nreserve = 1", "reserve takes"), ("[settings]\nreserve = -0.1", "reserve takes"),
     ("[settings]\nreserve = nan", "reserve takes"), ("[settings]\nreserve = true", "reserve takes"),
+    ("[settings]\nreserve = false", "reserve takes"),
     ('[settings]\nexclude = [1]', "exclude takes a list of patterns"),
     ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "exclude takes"),
     ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would allow something again'),
@@ -396,6 +397,14 @@ def test_tests_that_must_not_be_touched_are_still_tests(shop):
     assert not any(t.file.startswith("tests/") for t in jobs)
 
 
+def test_a_data_file_beside_them_does_not_make_new_tests_welcome(shop):
+    write(shop, "tests/data.json", "{}\n")
+    sh(shop, "add", "-A")
+    sh(shop, "commit", "-q", "-m", "data")
+    assert "tests" in {t.kind for t in build_tasks(scan(shop))}
+    assert "tests" not in {t.kind for t in build_tasks(excluding(shop, "tests/*.py"))}
+
+
 @pytest.mark.parametrize("pattern, kind", [("README.md", "docs"), ("*.md", "docs"), (".github/", "ci"),
                                            ("requirements.txt", "deps"), ("tests/", "tests")])
 def test_a_job_that_would_have_to_touch_it_is_not_offered(shop, pattern, kind):
@@ -417,8 +426,12 @@ def writes(files):
 
 
 @pytest.mark.parametrize("files", [{"gen/schema.py": "x = 1\n"}, {"gen/schema.py": None}, {"gen/new.py": "x = 1\n"},
-                                   {"stock.py": "x = 1\n", "api/gen/deep/new.txt": "x\n"}])
+                                   {"stock.py": "x = 1\n", "api/gen/deep/new.txt": "x\n"},
+                                   {"api/orders.py": "x = 1\n", "gen/schema.py": "x = 1\n"},
+                                   {"gen/schema.py": None, "moved.py": "the same"}])
 def test_work_that_touches_it_does_not_land(shop, calib, monkeypatch, files):
+    if "moved.py" in files:
+        files = {**files, "moved.py": (shop / "gen/schema.py").read_text()}
     monkeypatch.setattr(laststand, "run_claude", writes(files))
     s = excluding(shop, "gen/")
     s.test = "exit 1"  # nobody gets to run it
@@ -471,8 +484,8 @@ def test_a_folder_outside_of_git_can_have_limits_too(plain):
 
 
 def test_a_pattern_that_matches_nothing_is_pointed_out(shop, capsys):
-    ours('[settings]\nexclude = ["nowhere-here/"]\n')  # for all repositories: this one need not have it
-    theirs(shop, '[settings]\nexclude = ["migratons/", "gen/", "api/gen", "./stock.py", "*.txt"]\n')
+    ours('[settings]\nexclude = ["nowhere-here/", "migratons/"]\n')  # for all repositories: this one need not have it
+    theirs(shop, '[settings]\nexclude = ["migratons/", "gen/", "api/gen", "./stock.py", "*.txt", "/stock.*"]\n')
     assert laststand.main(["scan", str(shop), "--exclude", "*.lok"]) == 0
     notes = [line for line in capsys.readouterr().out.splitlines() if line.startswith("note:")]
     assert notes == ['note: no file here matches "migratons/" (exclude in laststand.toml)',
@@ -491,6 +504,18 @@ def test_without_git_nothing_can_be_promised(repo, monkeypatch, capsys):
     assert "git" in capsys.readouterr().err
 
 
+def test_what_you_ignore_everywhere_has_no_say_in_it(shop, tmp_path, monkeypatch):
+    write(tmp_path, "ignored", "stock.py\n")
+    write(tmp_path, "gitconfig", f"[core]\n\texcludesFile = {(tmp_path / 'ignored').as_posix()}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    assert excluding(shop, "gen/").off == {"api/gen/client.py", "gen/schema.py"}
+
+
+def test_no_answer_from_git_is_not_the_answer_no():
+    with pytest.raises(RuntimeError, match="git check-ignore failed: .*outside"):
+        laststand.excluded(["**/gen/"], ["../gen/schema.py"])
+
+
 def test_if_git_cannot_tell_the_work_does_not_land(shop, calib, monkeypatch):
     monkeypatch.setattr(laststand, "run_claude", writes({"stock.py": "x = 1\n"}))
     s = excluding(shop, "gen/")
@@ -503,9 +528,21 @@ def test_if_git_cannot_tell_the_work_does_not_land(shop, calib, monkeypatch):
     assert {j["verdict"] for j in r["jobs"]} == {"parked"} and r["branch"] == ""
 
 
-NAMES = ["a", "b", "docs", "gen", "a.py", "b.lock", "x y", "[a]", "#a", "!b", ":a", "é.py", ".hidden", "a*", "A"]
+NAMES = ["a", "b", "docs", "gen", "a.py", "b.lock", "x y", "[a]", "#a", "!b", "é.py", ".hidden", "A",
+         *([] if WINDOWS else [":a", "a*"])]
 PIECES = ["a", "b", "docs", "gen", "*.py", "*.lock", "x y", "[ab]", "\\[a\\]", "#a", "?", "**", "a*", ".hidden", "é.py",
           "\\!b", ":a", "./a", "[!a]"]
+
+
+@pytest.mark.parametrize("pattern, named", [
+    ("gen/ ", ["gen/a.py", "b/gen/a.py"]), ("gen/  ", ["gen/a.py", "b/gen/a.py"]), ("gen ", ["gen/a.py", "b/gen/a.py"]),
+    ("/gen ", ["gen/a.py"]), (" gen/", []), ("gen\\ ", ["gen /a.py"]), ("gen\\  ", ["gen /a.py"]),
+])
+def test_spaces_at_the_end_do_not_count(pattern, named):
+    """As in a .gitignore, unless there is a backslash before one."""
+    [p] = laststand.settings({"cmd": "scan", "exclude": [pattern]}, Path.cwd()).exclude
+    paths = ["gen/a.py", "b/gen/a.py", "gen /a.py", "a.py"]
+    assert [path for path in paths if path in laststand.excluded([p.rule], paths)] == named
 
 
 def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
@@ -515,7 +552,7 @@ def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
     sh(root, "init", "-q")
     some_paths = sorted({"/".join(dice.choices(NAMES, k=dice.randint(1, 4))) for _ in range(400)})
     checked = 0
-    for folder in ("", "docs/", "[a]/x y/", "a*/") * 12:
+    for folder in ("", "docs/", "[a]/x y/", *(["a*/"] if "a*" in NAMES else [])) * 12:
         patterns = ["/" * dice.randint(0, 1) + "/".join(dice.choices(PIECES, k=dice.randint(1, 3)))
                     + "/" * dice.randint(0, 1) for _ in range(3)]
         for old in root.rglob(".gitignore"):
@@ -531,6 +568,14 @@ def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
         assert set(laststand.excluded(rules, files)) == real, (folder, patterns, rules)
         checked += len(real)
     assert checked > 500
+
+
+def test_a_prompt_does_not_grow_with_the_patterns(shop):
+    """Whether they are all in there or not: what touches such a file does not land."""
+    [prompt] = [t.prompt for t in build_tasks(excluding(shop, *(f"folder-{n:03}/" for n in range(500))))
+                if t.kind == "security"]
+    shown = prompt.count("folder-")
+    assert 50 < shown < 150 and "`**/folder-000/`" in prompt and f"and {500 - shown} more. " in prompt
 
 
 # ----------------------------------------------------------------- which jobs
@@ -559,6 +604,21 @@ def test_a_single_job_can_be_left_out_by_its_id(repo, capsys):
     assert wanted.title in out and " Resolve 2" not in out
 
 
+def test_naming_a_single_job_leaves_out_others_of_its_kind(shop, monkeypatch, capsys):
+    monkeypatch.setattr(laststand, "find_tests", lambda s: ("make test", "going by", "test:"))
+    one, other, *_ = [t for t in build_tasks(scan(shop)) if t.kind == "tests"]
+    assert laststand.main(["plan", str(shop), "-b", "2M", "--only", one.id]) == 0
+    out = capsys.readouterr().out
+    assert one.title in out and other.title not in out and "\ntests: make test" in out  # as for any other edit
+
+
+def test_a_repository_can_name_the_review_of_a_run(shop):
+    """Its id is not known before there is something to review."""
+    s = scan(shop)
+    s.only = ["commits-1a2b3c"]
+    assert s.wants("commits") and not s.wants("tests") and not s.wants("commits", "commits-ffffff")
+
+
 def test_nothing_left_is_not_the_same_as_no_source_files(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "2M", "--only", "refactor"]) == 1
     out = capsys.readouterr().out
@@ -575,8 +635,9 @@ def test_a_model_proposes_jobs_only_if_they_are_wanted(repo, monkeypatch, capsys
         return Result(True, tokens=1000, usd=0.001, text='{"scores": {}, "extra": [{"title": "Add a login", '
                                                          '"prompt": "p", "write": true, "score": 100}]}')
     monkeypatch.setattr(laststand, "run_claude", oracle)
-    assert laststand.main(["plan", str(repo), "-b", "9M", "--smart", *options]) == 0
+    assert laststand.main(["plan", str(repo), "-b", "9M", "--smart", *options, "--exclude", "src/beta.py"]) == 0
     assert ("Add a login" in capsys.readouterr().out) == asked == ("extra jobs" in prompts[0])
+    assert "OFF LIMITS, as in a .gitignore: `/src/beta.py`\n" in prompts[0]
 
 
 # ----------------------------------------------------------------- more kinds of source files
