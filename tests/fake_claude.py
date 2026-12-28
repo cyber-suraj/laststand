@@ -53,6 +53,7 @@ def wait():
 if how == "refuse":
     sys.exit("error: unknown option '--restricted'")
 signal.signal(signal.SIGINT, interrupted)
+sys.stdin.reconfigure(encoding="utf-8")  # as the real one does, whatever the system's own encoding
 prompt = sys.stdin.read()
 if "acceptEdits" in sys.argv:
     Path("half.py").write_text("x = 1\n", encoding="utf-8")
