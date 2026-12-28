@@ -20,6 +20,11 @@ settled.
   [not a sandbox](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
 - **A run ends with a review of its own commits.** The last job reads all of them, and says which ones to keep, to look
   at or to drop. It cannot change anything itself.
+- **Nothing is bought twice.** A job is not offered again while its work waits for your review, nor before the code that
+  it was about has changed. `scan` lists such jobs with the reason, and `--again` offers them all.
+- **laststand learns what is worth it here.** Kinds of jobs whose work passes your tests, or that you merge, are worth
+  more in the next plan. Those whose work gets parked, or that you throw away, are worth less.
+- `laststand plan --why` says what the value and the size of each job come from.
 - `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
   of the budget goes to better models and to reports.
 - **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
@@ -38,7 +43,10 @@ settled.
 - Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
   example because another job has changed the same lines, is `parked` instead of `failed`.
 - Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs.
-- If there is no way to save what a job has changed, its working copy is not deleted before the next run.
+- If there is no way to save what a job has changed, its working copy stays, and the next run tries again.
+- If laststand is killed, the next run saves what the jobs had changed by then. Before, that was deleted.
+- Estimates are corrected for each model by itself, as soon as there are jobs with it.
+- A full disk can no longer leave half a report or half a run record.
 
 ## [0.1.2] - 2026-12-28
 

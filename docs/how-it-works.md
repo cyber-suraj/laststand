@@ -32,7 +32,7 @@ targets. Each finding turns into a job:
 | `ci` | yes | repository without CI | 35 | 6,000 | 0.15 |
 | `security` | no | repository | 65 | 6,000 | 1.1 |
 | `deps` | no | repository with a dependency manifest | 30 | 6,000 | 1.0 |
-| `review` | no | uncommitted changes, or else the last 10 commits | 55 | 8,000 | 2.2 |
+| `review` | no | uncommitted changes, or else up to 10 commits: those since the last review | 55 | 8,000 | 2.2 |
 | `commits` | no | run that makes commits: [a review of them](#reviewed) | 80 | 12,000 | 2.2 |
 | `arch` | no | repository with 5 source files or more | 35 | 6,000 | 0.7 |
 | `custom` | your choice | `--task` or `--write-task` | 80 | 10,000 | 1.0 |
@@ -43,10 +43,33 @@ The costs were fitted to real jobs with Haiku 5.5 on 2026-12-28, 20 in all. They
 There are at most five jobs of a kind at first, fewer for `bughunt` and `refactor`. In burn mode the scan
 goes further down the list until there is enough work for the whole budget.
 
+## Done before
+
+A run does not buy what an earlier one has already done. A job is not offered again
+
+- **while its work waits for you**: the branch of that run is still there, and none of yours has the work. No other
+  built-in job edits the files that it has changed either, or you could end up with two branches that do not fit
+  together.
+- **as long as little has changed**: at most a tenth of the lines that the job looks at. For a bug hunt these are the
+  lines of one file, and for a security audit those of all source files. A dependency audit comes back as soon as one
+  line of a manifest has changed. What the run itself has changed does not count.
+
+The second rule also goes for work that you have thrown away, since it would probably come out the same. Jobs that have
+failed or were parked are offered again, and so is everything that you ask for with `--task` or `--write-task`. The
+review of recent commits only covers those that are new.
+
+`laststand scan` lists what is not offered, with the reason. `plan` and `run` say how much that is. `--again` offers
+everything.
+
+laststand knows all this from the records of the last 20 runs, and from git. So it remembers nothing outside of a git
+repository. If git cannot tell what has changed, for example because you have rewritten the history, the job is offered.
+Each folder of a repository that you name has a memory of its own. Mock runs do not count, and neither do runs of 0.1.
+To make it forget, delete the `run-*.json` [files](#files).
+
 ## What a job is worth
 
 ```text
-worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty
+worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty x results
 ```
 
 - **Signal** comes from the scan, from about 0.6 to 1.6. A file that is long and changes often scores high,
@@ -57,9 +80,20 @@ worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty
   than the first. Your own jobs are exempt.
 - **Quality** is 1 for Opus, 0.85 for Sonnet and 0.6 for Haiku. **Difficulty** says how much a weaker model
   hurts, from 0.5 for a README to 2 for a bug hunt.
+- **Results** say how such jobs have gone in this repository: `(good + 1.5) / (good + bad + 2) / 0.75`, for the last 20
+  of the same kind and model, or of the same kind if there is none with this model. That makes 1 as long as nothing is
+  known, 1.2 after four good ones and 0.3 after four bad ones.
 
-The result ranks jobs against each other. It is not money, and it is not measured yet: from 0.2 on, it will
-take into account which work passed your tests and which you kept.
+A job was **good** if its work is *verified*, and **bad** if it is parked. Once you have decided, only that counts: it
+was good if you have taken the work over, and bad if you have deleted the branch without that. Everything else says
+nothing about other jobs: work that nobody has judged yet, jobs that have found nothing to change, and reports.
+
+You have taken work over if a branch of yours, or one of a remote, has its commit, or one that leaves a file of it
+exactly as the job or the whole run has left it. That covers merging, rebasing, squashing and cherry-picking. It does
+not cover the case that you go on changing all of its files before you commit them: this looks as if you had thrown the
+work away.
+
+The result ranks jobs against each other. It is not money. `laststand plan --why` shows all these numbers for each job.
 
 ## Choosing
 
@@ -124,7 +158,7 @@ before. There is one run at a time per repository; a second one is refused.
 - What a failed or interrupted job has changed is saved as a patch. `git apply` puts it into your checkout.
 - What git does not take is copied to a folder next to the report: files that the repository ignores, files in the
   folder of a submodule, and files that git refuses. The status of the job names them. If even that fails, for example
-  because the disk is full, the copy itself stays until the next run, and the status says where it is.
+  because the disk is full, the copy itself stays, the status says where it is, and the next run tries again.
 - The review job starts from your commit instead of the run's. If you have uncommitted changes, their diff is part
   of its prompt, including new files.
 - A sparse checkout is sparse in the copy as well. In a partial clone git is not allowed to fetch what is missing, so
@@ -132,8 +166,9 @@ before. There is one run at a time per repository; a second one is refused.
 
 At the end the worktrees are removed. If laststand itself is killed, or on Windows the window is closed, it cannot
 clean up any more. The sessions it had started go on until they are done, or until Claude Code stops them at their
-caps in dollars. Your checkout is still untouched, and finished jobs are on the branch. A later run removes what was
-left behind, and with it the changes of the jobs that were cut off.
+caps in dollars. Your checkout is still untouched, and finished jobs are on the branch. What the others had changed is
+saved by the next run when it starts, as patches, and it says so. At its end it removes the copies that were left. If a
+session is still at work in one of them by then, the rest of what that one does is lost.
 
 ### Side by side
 
@@ -296,15 +331,16 @@ isolation, so choose them with care.
 Each real job adds a line to `~/.laststand/history.jsonl` (`LASTSTAND_HOME` moves it): its kind, its model, the
 estimate, the real tokens, dollars and seconds. No names, paths or prompts are kept. The next plan uses it for:
 
-- **Size.** The median of real tokens over estimated tokens, for jobs of the same kind, or of all kinds if
-  there is none yet. It stays between a quarter and four times the starting point. A failed job counts only if it
-  had already used more than its estimate.
+- **Size.** The median of real tokens over estimated tokens, for jobs of the same kind and model. If there is none yet,
+  it is that of the same kind, or of all jobs. It stays between a quarter and four times the starting point. A failed
+  job counts only if it had already used more than its estimate.
 - **Price.** The median dollars per token for each model. Before the first job it comes from list prices of
   2026-12-27.
 - **Time.** The median tokens per second for each model, or for all if there is no job with that one yet. Before the
   first job it is 500, which is cautious: Haiku mostly does two to five times that.
 
-Delete the file to start over.
+Delete the file to start over. What has become of the work is not in there, but in the records of each repository: see
+[Done before](#done-before).
 
 ## Files
 
@@ -316,9 +352,10 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `history.jsonl` | Costs, for the next plan |
 | `repos/<name>-<hash>/` | One folder for each repository, with these files: |
 | `report-<timestamp>.md` | The report to read |
-| `run-<timestamp>.json` | The same as data. Written after every job, so a killed run leaves it too |
+| `run-<timestamp>.json` | The same as data, and which files the run has changed: this is what [Done before](#done-before) goes by. Written after every job, so a killed run leaves it too |
 | `out/<timestamp>-<job>.md` | What a job answered |
 | `out/<timestamp>-<job>.patch` | What a job had changed that did not land |
+| `out/<timestamp>-left-<n>.patch` | What a job had changed in an earlier run that was killed |
 | `out/<timestamp>-<job>-tests.txt` | What the tests have printed about it: the last 200,000 characters |
 | `out/<timestamp>-<job>/` | Files that a job wrote and git does not take |
 | `work/` | The copies that jobs work in, during a run |

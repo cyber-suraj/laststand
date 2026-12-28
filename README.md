@@ -118,6 +118,10 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
 | Try everything without spending | `laststand run -b 2M --executor mock -y` |
 
+You can run it again whenever there is something left to use up. It does not buy the same twice: what it has done is not
+offered again before the code has changed, nor while its work waits for your review. And it learns from you. Kinds of
+jobs whose work you merge are worth more next time, and those whose work you throw away are worth less.
+
 ## Options
 
 | Option | Meaning |
@@ -131,6 +135,8 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | `--test` | The command that runs your tests, such as `'npm test'`. Default: laststand looks for it, and the plan says what it has found. It runs in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
 | `--no-test` | Go without tests. Nothing checks what the jobs change then. |
 | `--max-commits` | How many commits a run may make, because somebody has to review them. Default: 15. With `0` there are only reports. The rest of the budget goes to better models and to reports. Jobs from `--write-task` always run, but they count. |
+| `--again` | Offer all jobs, also those that were done before, or whose work waits for your review. |
+| `--why` | With `plan`: say what the value and the size of each job come from. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
@@ -148,8 +154,10 @@ stopped it, `2` it did not start, for example because your tests fail already, `
    change, TODO markers, source files without tests, a missing README or CI, dependency manifests.
 2. **Build jobs.** Write tests, resolve TODOs, hunt bugs, simplify, write the README or a CI workflow,
    audit security and dependencies, review recent changes, map the architecture, and your own jobs.
+   What earlier runs have done is left out.
 3. **Price them.** The cost of a job comes from the size of what it works on. What it is worth comes from
-   its kind, from what the scan found, and from your goal. A weaker model is cheaper and worth less.
+   its kind, from what the scan found, from your goal, and from what has become of such jobs here so far.
+   A weaker model is cheaper and worth less.
 4. **Optimise.** It solves a knapsack problem: at most one model per job, the highest total worth, a
    total cost that fits the budget.
 5. **Run and plan again.** The best value for its cost goes first, and jobs that cannot get in each other's
@@ -159,7 +167,7 @@ stopped it, `2` it did not start, for example because your tests fail already, `
    before. What passes lands on the branch, and the report says whether your tests look at the code that has
    changed at all. The rest is parked as a patch.
 7. **Review.** The last job reads all commits of the run, and says which ones to keep, to look at or to drop.
-8. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
+8. **Learn.** The next plan is corrected by the real costs, and by whether you have kept the work.
 
 [How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
 and formulas, and [Decisions](https://github.com/d3vn0mi/laststand/blob/main/docs/decisions.md)
@@ -235,7 +243,8 @@ half as much as Opus, Haiku a fortieth.
 - It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
 - It knows how the tests of common tools are run, in the folder that you name or in one above it. In a repository with
   several projects side by side, name the command yourself with `--test`.
-- What a job is worth is a rough score to rank jobs, not a measurement.
+- What a job is worth is a rough score to rank jobs. Only what has become of earlier jobs is measured, so the first
+  plans in a repository are the roughest.
 - The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
   [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).
 

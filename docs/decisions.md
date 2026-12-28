@@ -122,3 +122,19 @@ time, and could not see what does not fit together.
 
 It has no power. If it could take commits back, a model would decide what you get to see, for reasons that you
 would have to check anyway.
+
+## 12. git says what has become of the work (2026-12-28)
+
+To buy more of what is of use, laststand has to know what was. It could ask, but nobody grades fifteen commits. So it
+looks for them in your branches. That costs nobody any time, and it goes by what you have done and not by what you say.
+
+It looks for the commits themselves, and for files that are exactly as the run has left them, because a squash or a
+rebase makes new commits. A mark in the commit message would be more reliable. But it would put the name of a tool into
+your history, and most people edit the message of a squash anyway.
+
+Work that nobody has judged counts neither for nor against its kind. It is tempting to count at least the jobs that have
+found nothing to change as bad ones. But in a repository without tests, all other results wait for you. There would only
+be bad news, and laststand would stop editing one kind after the other.
+
+A job comes back once a tenth of the lines it looks at has changed. Time would be simpler, but an audit of code that
+nobody has touched does not get any better by waiting a month.
