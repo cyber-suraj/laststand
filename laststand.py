@@ -1340,6 +1340,7 @@ class Worktree:
                 patch.unlink(missing_ok=True)
                 names = self.git("diff-index", "--cached", "--name-only", "-z", self.start).split("\0")
         names += self.git(*plain, "ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
+        # On a full disk git writes half a patch and says nothing. submodules() then fails, as it has to print a list.
         names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
         files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
         for file in files:
@@ -1597,6 +1598,7 @@ class Run:
                 if job.entry["status"] == "running":
                     job.entry["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if job.cap else "")
                                            + self.leftovers(job))
+                    self.say(f"  [{job.number}] {job.entry['status']}")  # a full disk takes no report either
                 self.budget.spent += job.cap
         self.pool.shutdown()
         drop_worktrees(self.root, self.state / "work", self.spared)  # also those of runs that were killed

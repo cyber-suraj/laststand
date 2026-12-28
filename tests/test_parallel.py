@@ -614,6 +614,22 @@ def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo,
     assert sh(repo, "branch", "--list", "laststand*").split() == [r["branch"]] and only_checkout(repo)
 
 
+def test_the_user_is_told_where_the_work_is_even_if_no_report_can_be_written(repo, calib, monkeypatch):
+    """The disk is full: no file can be written any more."""
+    git, said = laststand.Worktree.git, []
+
+    def full(*_, **__):
+        raise OSError(28, "No space left on device")
+    Team(monkeypatch, 1, lambda folder, prompt, live: write(folder, "w.py"))
+    with monkeypatch.context() as during, pytest.raises(OSError, match="No space left"):
+        during.setattr(laststand.Worktree, "git", lambda self, *args, **options: full() if args[0] == "diff-index"
+                       else git(self, *args, **options))
+        during.setattr(Path, "write_text", full)
+        run(repo, calib, edits("a", "b"), 1, say=said.append)
+    [copy] = laststand.state_dir(repo).glob("work/*")
+    assert (copy / "w.py").exists() and any(str(copy) in line for line in said)
+
+
 def test_a_copy_that_cannot_be_made_does_not_end_the_jobs_at_work(repo, calib, monkeypatch):
     make = laststand.Worktree.__init__
 
