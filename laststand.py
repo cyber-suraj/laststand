@@ -3258,7 +3258,7 @@ def less(option: str, had, wanted):
     if option != "only" or not (had and wanted):
         return wanted or had
     both = [name for name in had if name in wanted or kind_of(name) in wanted]
-    return both + [name for name in wanted if name not in had and kind_of(name) in had] or ["nothing"]
+    return both + [name for name in wanted if name not in had and kind_of(name) in had] or ["-"]  # a kind cannot be "-"
 
 
 def settings(typed: dict, root: Path) -> argparse.Namespace:
