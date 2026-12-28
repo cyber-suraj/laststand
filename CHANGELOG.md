@@ -36,6 +36,9 @@ settled.
 - Commits no longer go through the repository's hooks or commit signing. One rejecting hook used to drop
   every editing job. Your hooks and CI run when you merge the work branch.
 
+- Runs on Windows: every file, pipe and prompt is UTF-8, and a console that cannot show a character prints
+  `?` instead of crashing.
+
 ### Security
 
 - A job could edit a tracked hook, such as one in `.husky/`, that laststand's own commit then executed.

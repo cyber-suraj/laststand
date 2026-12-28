@@ -1366,3 +1366,64 @@ def test_signal_handlers_are_put_back(repo):
     before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock", "-y"]) == 0
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+# ------------------------------------------------------------ text encodings and Windows
+
+def cli(repo, *args, options=(), **env):
+    """laststand in its own interpreter, so that interpreter options and stream encodings are real."""
+    return subprocess.run([sys.executable, *options, laststand.__file__, *args, str(repo)], capture_output=True,
+                          env=dict(laststand.os.environ, **env), timeout=60)
+
+
+def test_no_text_depends_on_the_systems_default_encoding(repo):
+    p = cli(repo, "run", "-b", "1M", "--executor", "mock", "-y",
+            options=["-X", "warn_default_encoding", "-W", "error::EncodingWarning"])
+    assert p.returncode == 0, p.stderr.decode()
+
+
+def test_names_outside_the_consoles_encoding_do_not_crash_the_plan(repo):
+    (repo / "src" / "\u767d\u6ca2.py").write_text("def f(x):\n    return x\n" * 30, encoding="utf-8")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "unicode")
+    for encoding in ("cp1252", "ascii"):
+        p = cli(repo, "run", "-b", "1M", "--executor", "mock", "-y", PYTHONIOENCODING=encoding)
+        assert p.returncode == 0 and b"Write tests for src/??.py" in p.stdout, p.stderr.decode()
+    report = next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
+    assert "src/\u767d\u6ca2.py" in report
+
+
+def test_prompts_and_answers_travel_as_utf8(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(laststand, "find_tool", lambda name: name)
+    monkeypatch.setattr(laststand.subprocess, "run", lambda cmd, **kw: seen.update(kw))
+    REAL_CLAUDE_CLI(["-p"], "p")
+    assert seen["encoding"] == "utf-8" and seen["errors"] == "replace"
+
+
+@pytest.mark.parametrize("name", ["nt", "posix"])
+def test_extra_cli_arguments_keep_windows_paths(monkeypatch, tmp_path, name):
+    calls = fake_cli(monkeypatch)
+    extra = r'--settings "C:\my files\s.json"' if name == "nt" else "--settings '/a b'"
+    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", extra)
+    monkeypatch.setattr(laststand, "WINDOWS", name == "nt")
+    REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
+    assert calls[0][0][-1] == (r"C:\my files\s.json" if name == "nt" else "/a b")
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_file_renamed_to_a_secret_name_does_not_leave_its_old_content_in_the_diff(repo, committed):
+    (repo / "settings.txt").write_text("TOKEN=zebra\n" * 5)
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "settings")
+    if committed:  # only the rename may be inside the reviewed range
+        for i in range(10):
+            (repo / "filler.txt").write_text(str(i))
+            sh(repo, "add", "-A")
+            sh(repo, "commit", "-q", "-m", f"filler {i}")
+    sh(repo, "mv", "settings.txt", ".env")
+    (repo / "src" / "beta.py").write_text("visible = 1\n")
+    if committed:
+        sh(repo, "commit", "-q", "-am", "hide the settings")
+    [review] = [t for t in build_tasks(scan(repo)) if t.kind == "review"]
+    assert "visible = 1" in review.prompt and "settings.txt" in review.prompt and "zebra" not in review.prompt

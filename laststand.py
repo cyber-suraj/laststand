@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import functools
 import hashlib
+import io
 import json
 import math
 import os
@@ -32,6 +33,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
+WINDOWS = os.name == "nt"
 VERSION = "0.1.0"
 STATE_DIR = ".laststand"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
@@ -93,7 +95,8 @@ DECAY = 0.85  # diminishing returns for the n-th job of the same kind
 READ_TOOLS = "Read,Glob,Grep"
 EDIT_TOOLS = READ_TOOLS + ",Edit,Write"
 # Names that never reach a model: denied to the tools (a Read rule also covers Glob, Grep
-# and everything below a matching folder) and left out of the diffs put into prompts.
+# and everything below a matching folder) and left out of the diffs put into prompts. Those
+# use -D, which names a deleted file but omits its content: it may live on under such a name.
 SECRETS = ("**/.env*", "**/*.pem", "**/*.key")
 SECRET_RULES = ",".join(f"Read({glob})" for glob in SECRETS)
 NO_SECRETS = ("--", ".", *(f":(exclude,glob,icase){glob}{below}" for glob in SECRETS for below in ("", "/**")))
@@ -205,7 +208,7 @@ def run_lock(root):
     common = git(root, "rev-parse", "--git-common-dir") if _git_can_protect(root) else ""
     folder = Path(root) / (common or STATE_DIR)
     folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / "laststand.lock", "a") as fh:
+    with open(folder / "laststand.lock", "a", encoding="utf-8") as fh:
         try:
             if fcntl:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -259,7 +262,7 @@ def parse_duration(text: str) -> float:
 def find_tool(name: str) -> str | None:
     """Full path of a program on PATH. Relative PATH entries and the current directory, which
     Windows searches first, do not count: a hostile repository could ship its own `git`."""
-    endings = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if os.name == "nt" else [""]
+    endings = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if WINDOWS else [""]
     for folder in filter(os.path.isabs, os.get_exec_path()):
         for ending in endings:
             path = os.path.join(folder, name + ending)
@@ -276,7 +279,7 @@ def _git(root, *args: str):
     quiet = ("-c", f"core.hooksPath={HOME / 'no-hooks'}", "-c", "commit.gpgsign=false")
     try:
         return exe and subprocess.run([exe, "-C", str(root), *quiet, *args], capture_output=True,
-                                      text=True, errors="replace")
+                                      encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -397,7 +400,7 @@ def scan(root, max_files: int = 4000) -> RepoScan:
             size = p.stat().st_size
             if size == 0 or size > 400_000:
                 continue
-            text = p.read_text(errors="ignore")
+            text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
         rel = p.relative_to(root).as_posix()
@@ -525,10 +528,10 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
         # Report jobs cannot run git, so the diff travels inside the prompt.
         if s.dirty:
             what, key, signal = "uncommitted changes", "dirty", 1.5
-            diff = git(s.root, "diff", "--no-color", "HEAD", *NO_SECRETS)
+            diff = git(s.root, "diff", "-D", "--no-color", "HEAD", *NO_SECRETS)
         else:
             what, key, signal = "last 10 commits", "recent", 0.9
-            diff = git(s.root, "log", "-p", "-10", "--no-color", *NO_SECRETS)
+            diff = git(s.root, "log", "-p", "-10", "-D", "--no-color", *NO_SECRETS)
         diff = diff[:200_000]
         if diff.strip():
             add("review", key, f"Review {what}", len(diff) / 4, signal,
@@ -557,7 +560,7 @@ class Calibration:
         self.path = Path(path) if path else HOME / "history.jsonl"
         self.rows: list = []
         try:
-            lines = self.path.read_text(errors="ignore").splitlines() if self.path.is_file() else []
+            lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines() if self.path.is_file() else []
         except OSError:
             lines = []
         for line in lines:
@@ -588,7 +591,7 @@ class Calibration:
         self.rows.append(row)
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a") as fh:
+            with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row) + "\n")
         except OSError:
             pass
@@ -734,7 +737,7 @@ def claude_cli(args: list, prompt: str = "", cwd=None, timeout: float = 30) -> s
     exe = find_tool("claude")
     if not exe:
         raise FileNotFoundError("claude CLI not found on PATH")
-    return subprocess.run([exe, *args], cwd=cwd, input=prompt, capture_output=True, text=True,
+    return subprocess.run([exe, *args], cwd=cwd, input=prompt, capture_output=True, encoding="utf-8",
                           errors="replace", timeout=timeout)
 
 
@@ -770,13 +773,16 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
                tools: str | None = None) -> Result:
     if tools is None:
         tools = EDIT_TOOLS if write else READ_TOOLS
+    extra = os.environ.get("LASTSTAND_CLAUDE_ARGS", "")
+    if WINDOWS:
+        extra = extra.replace("\\", "\\\\")  # shlex would eat the backslashes of a path
     # The prompt goes in on stdin: no argv length limit, and text that looks like
     # a flag ("--foo") can never be parsed as a CLI option.
     args = ["-p", "--output-format", "json", "--model", model,
             "--max-budget-usd", f"{max(0.01, max_usd):.4f}", "--restricted", "--strict-mcp-config",
             "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
-            *shlex.split(os.environ.get("LASTSTAND_CLAUDE_ARGS", ""))]
+            *shlex.split(extra)]
     t0 = time.time()
     try:
         p = claude_cli(args, prompt, str(cwd), max(5.0, timeout))
@@ -883,9 +889,10 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         rel = git(root, "rev-parse", "--git-path", "info/exclude")
         try:  # keep our state dir out of `git status` and out of stashes
             exclude = root / rel
-            if rel and f"{STATE_DIR}/" not in (exclude.read_text() if exclude.is_file() else ""):
+            known = exclude.read_text(encoding="utf-8", errors="replace") if exclude.is_file() else ""
+            if rel and f"{STATE_DIR}/" not in known:
                 exclude.parent.mkdir(parents=True, exist_ok=True)
-                with exclude.open("a") as fh:
+                with exclude.open("a", encoding="utf-8") as fh:
                     fh.write(f"\n{STATE_DIR}/\n")
         except OSError:
             pass
@@ -913,8 +920,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                  budget=budget.total, spent=round(budget.spent, 4), stop=stop, exit=code, branch=work,
                  value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
                  jobs=log, skipped=[t.title for t in pending.values()] + held_back)
-        (state / f"run-{stamp}.json").write_text(json.dumps(r, indent=2))
-        (state / f"report-{stamp}.md").write_text(render_report(r, budget))
+        (state / f"run-{stamp}.json").write_text(json.dumps(r, indent=2), encoding="utf-8")
+        (state / f"report-{stamp}.md").write_text(render_report(r, budget), encoding="utf-8")
         return dict(r, report=f"{STATE_DIR}/report-{stamp}.md")
 
     price(tasks, goal, budget, models, calib)
@@ -981,7 +988,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 status += " (spend unknown, nothing booked)"
             if res.text:
                 out = state / "out" / f"{stamp}-{task.id}.md"
-                out.write_text(f"# {task.title}\n\n{res.text}\n")
+                out.write_text(f"# {task.title}\n\n{res.text}\n", encoding="utf-8")
                 entry["output"] = out.relative_to(root).as_posix()
             if watch:
                 changed = bool(dirty_paths(root))
@@ -1132,6 +1139,9 @@ def main(argv=None) -> int:
             p.add_argument("--executor", choices=["claude", "mock"], default="claude")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
     args = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="replace")
 
     root = Path(args.repo).resolve()
     if not root.is_dir():
