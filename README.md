@@ -96,7 +96,7 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
 - No job gets a shell. An editing job can read, search and edit files, nothing
   else, so it cannot run your tests either: review its commits before you merge.
 - File tools are confined to the repository, and `.env*`, `*.pem` and `*.key`
-  files are denied even there. The repository's own hooks and MCP servers are
+  files are denied even there and left out of the diff a review job gets. The repository's own hooks and MCP servers are
   never started.
 - Jobs that `--smart` proposes are written by a model: their full prompt is shown
   in the plan before you approve it, and the model that writes them has no tools.

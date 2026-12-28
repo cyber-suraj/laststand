@@ -1175,3 +1175,19 @@ def test_planning_and_mock_runs_work_without_the_cli(repo, monkeypatch, capsys):
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 2
     assert "claude CLI not found" in capsys.readouterr().err
     assert laststand.main(["run", str(repo), "-b", "2M", "-y", "--executor", "mock"]) == 0
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_secret_files_never_travel_inside_the_review_diff(repo, committed):
+    (repo / "deploy").mkdir()
+    for name in (".env", "deploy/.env.production", "deploy/server.pem", "id.key"):
+        (repo / name).write_text("OLD=1\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "tracked secrets")
+    for name in (".env", "deploy/.env.production", "deploy/server.pem", "id.key"):
+        (repo / name).write_text("CANARY=zebra\n")
+    (repo / "src" / "beta.py").write_text("visible = 1\n")
+    if committed:
+        sh(repo, "commit", "-q", "-am", "change")
+    [review] = [t for t in build_tasks(scan(repo)) if t.kind == "review"]
+    assert "visible = 1" in review.prompt and "zebra" not in review.prompt and "OLD=1" not in review.prompt

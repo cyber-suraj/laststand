@@ -30,7 +30,8 @@ settled.
 
 ### Security
 
-- Jobs cannot read `.env*`, `*.pem` or `*.key` files.
+- `.env*`, `*.pem` and `*.key` files never reach a model: jobs cannot read them, and they are left out of
+  the diff a review job gets.
 - Jobs that `--smart` proposes are shown with their full prompt before you approve them, and the model
   that writes them has no tools.
 - Control characters in file names and in model output never reach a prompt or the terminal.

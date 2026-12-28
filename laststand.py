@@ -81,11 +81,14 @@ RESERVE = {"burn": 0.05, "conserve": 0.20}  # fraction of the budget never plann
 DECAY = 0.85  # diminishing returns for the n-th job of the same kind
 
 # Every session is isolated: no hooks, plugins or MCP servers (the user's or the repo's),
-# file tools confined to the repo, and no tool that runs commands. A deny rule for Read
-# also covers Glob and Grep.
+# file tools confined to the repo, and no tool that runs commands.
 READ_TOOLS = "Read,Glob,Grep"
 EDIT_TOOLS = READ_TOOLS + ",Edit,Write"
-SECRET_FILES = "Read(**/.env*),Read(**/*.pem),Read(**/*.key)"
+# Files that never reach a model: denied to the tools (a Read rule also covers Glob and
+# Grep) and left out of the diffs laststand puts into prompts.
+SECRETS = ("**/.env*", "**/*.pem", "**/*.key")
+SECRET_RULES = ",".join(f"Read({glob})" for glob in SECRETS)
+NO_SECRETS = ("--", ".", *(f":(exclude,glob){glob}" for glob in SECRETS))
 
 RULES_WRITE = (
     "\n\nRules: stay strictly within this task. Be economical: read only what you need. "
@@ -448,10 +451,10 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> l
         # Report jobs cannot run git, so the diff travels inside the prompt.
         if s.dirty:
             what, key, signal = "uncommitted changes", "dirty", 1.5
-            diff = git(s.root, "diff", "--no-color", "HEAD")
+            diff = git(s.root, "diff", "--no-color", "HEAD", *NO_SECRETS)
         else:
             what, key, signal = "last 10 commits", "recent", 0.9
-            diff = git(s.root, "log", "-p", "-10", "--no-color")
+            diff = git(s.root, "log", "-p", "-10", "--no-color", *NO_SECRETS)
         diff = diff[:200_000]
         if diff.strip():
             add("review", key, f"Review {what}", len(diff) / 4, signal,
@@ -692,7 +695,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     # a flag ("--foo") can never be parsed as a CLI option.
     args = ["-p", "--output-format", "json", "--model", model,
             "--max-budget-usd", f"{max(0.01, max_usd):.4f}", "--restricted", "--strict-mcp-config",
-            "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_FILES,
+            "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
             *shlex.split(os.environ.get("LASTSTAND_CLAUDE_ARGS", ""))]
     t0 = time.time()
