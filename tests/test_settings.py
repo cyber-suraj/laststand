@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 import laststand
@@ -282,11 +283,77 @@ def test_what_a_repository_writes_cannot_drive_the_terminal(repo, capsys):
 @pytest.mark.parametrize("make", [
     lambda f: f.write_bytes(b"\xff\xfe[\0"), lambda f: f.write_text("#" * 2_000_000),
     lambda f: f.write_text("[settings]\nexclude = [" + "'a'," * 5_000 + "]"),
+    lambda f: f.write_text("[settings]\nexclude" + ".a" * 45_000 + " = 1\n"),  # as a table, it would take gigabytes
+    lambda f: f.write_text("".join(f"[{'a.' * 990}b{n}]\nx = 1\n" for n in range(45))),
+    lambda f: f.write_text("[" + "x" * 90_000 + "]\n"),
+    lambda f: f.write_text("[settings]\n" + "x" * 90_000 + " = 1\n"),
+    lambda f: f.write_text("[settings]\nexclude = ['!" + "x" * 90_000 + "']"),
+    lambda f: f.write_text("[settings]\nskip = ['" + "x" * 90_000 + "']"),
 ])
 def test_a_file_that_makes_no_sense_stops_everything(repo, capsys, make):
     make(repo / "laststand.toml")
-    assert laststand.main(["scan", str(repo)]) == 2
-    assert "error: laststand.toml" in capsys.readouterr().err
+    tracemalloc.start()
+    try:
+        assert laststand.main(["scan", str(repo)]) == 2
+        assert tracemalloc.get_traced_memory()[1] < 200_000_000
+    finally:
+        tracemalloc.stop()
+    err = capsys.readouterr().err
+    assert err.startswith("error: laststand.toml") and err.count("\n") == 1 and len(err) < 600
+
+
+ODD = ["0x" + "F" * 5_000, "1" + "0" * 400, "-1", "0", "1e200", "5e-324", "inf", "-inf", "nan", "true", '""', '" "',
+       "'.'", "'a\"b'", "'99999999999h'", f"'{'9' * 400}h'", f"'{'9' * 400}'", "'0x10'", "'\u0663'", "2026-12-28",
+       "2026-12-28T10:00:00Z", "10:00:00", "[]", "[[]]", "[1, 'a']", "['']", "{}", "{a = {b = 1}}", "[" * 90 + "]" * 90]
+
+
+@pytest.mark.parametrize("name", laststand.SETTINGS)
+def test_no_value_ends_in_a_crash(repo, capsys, monkeypatch, name):
+    """Either it is refused, in one line that names it, or a plan can be made with it."""
+    monkeypatch.setattr(laststand, "smart_score", lambda *_, **__: "scored")
+    for value in ODD:
+        ours(f"[settings]\n{name} = {value}\n")
+        code = laststand.main(["plan", str(repo), *(["-b", "1M"] if name != "budget" else [])])
+        said, err = capsys.readouterr()
+        if code == 2:
+            assert err.startswith("error: ") and f"config.toml: {name}" in err and err.count("\n") == 1, (value, err)
+            assert len(err) < 600
+        else:
+            assert err == "" and "budget " in said, (value, err)
+
+
+@pytest.mark.parametrize("name", laststand.MODEL)
+def test_no_number_for_a_model_ends_in_a_crash(repo, capsys, name):
+    for value in [*ODD, "0.001", "1_000_000", "0.0009", "1_000_001"]:
+        ours(f"[model.opus]\n{name} = {value}\n")
+        code, (said, err) = laststand.main(["plan", str(repo), "-b", "1M"]), capsys.readouterr()
+        assert (code == 0) == (value in ("0.001", "1_000_000")), value
+        assert "budget " in said if code == 0 else f"[model.opus] {name} takes" in err and err.count("\n") == 1, value
+
+
+@pytest.mark.parametrize("option", [
+    ["-b", "9" * 400], ["-b", "$" + "9" * 400], ["-b", "1M", "--deadline", "9" * 400],
+    ["-b", "1M", "--task-timeout", "9999999h"], ["-b", "1M", "--max-commits", "9" * 400],
+])
+def test_what_is_typed_can_be_too_much_as_well(repo, capsys, option):
+    assert laststand.main(["run", str(repo), *option]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: --") and err.count("\n") == 1 and len(err) < 600
+
+
+def test_no_command_at_all_is_not_the_same_as_none(repo, capsys):
+    """An empty variable in a script, perhaps. Whoever wants no tests has to say so."""
+    assert laststand.main(["plan", str(repo), "-b", "1M", "--test", ""]) == 2
+    assert "error: --test takes a command" in (err := capsys.readouterr().err) and "--no-test" in err
+
+
+def test_a_long_list_of_typing_errors_is_not_a_long_plan(shop, capsys):
+    many = [f"{n}-{'x' * 100}/" for n in range(100)]
+    theirs(shop, f"[settings]\nexclude = {many}\n")
+    assert laststand.main(["scan", str(shop)]) == 0
+    notes = [line for line in capsys.readouterr().out.splitlines() if line.startswith("note:")]
+    assert len(notes) == 6 and max(map(len, notes)) < 130
+    assert notes[-1] == "note: 95 other patterns match nothing here either"
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")

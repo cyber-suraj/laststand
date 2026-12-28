@@ -519,6 +519,8 @@ def parse_budget(text: str) -> Budget:
     n = float(m[2].replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
     if n <= 0:
         raise ValueError("budget must be positive")
+    if n > 1e15:
+        raise ValueError("nobody has that much")
     return Budget("usd" if (m[1] or m[4] == "usd") else "tokens", n)
 
 
@@ -530,6 +532,8 @@ def parse_duration(text: str) -> float:
     seconds = float(m[1]) * {"s": 1, "m": 60, "h": 3600, None: 60}[m[2]]
     if seconds <= 0:
         raise ValueError("duration must be positive")
+    if seconds > 1e8:
+        raise ValueError("that is more than three years")
     return seconds
 
 
@@ -3040,6 +3044,12 @@ def show_why(picks: list) -> None:
 
 # ----------------------------------------------------------------- settings
 
+def short(text) -> str:
+    """What a file or an option says, for a message."""
+    text = one_line(text)
+    return text if len(text) <= 60 else f"{text[:60]}..."
+
+
 def closest(name: str, names) -> str:
     """What to say about a name that does not exist."""
     near = difflib.get_close_matches(name, names, 1)
@@ -3051,7 +3061,7 @@ def closest(name: str, names) -> str:
 
 def known(name: str, names, also: str = "") -> str:
     if name not in names and also not in names:
-        raise ValueError(f'there is no "{one_line(name)[:60]}". {closest(name, names)}')
+        raise ValueError(f'there is no "{short(name)}". {closest(name, names)}')
     return name
 
 
@@ -3116,8 +3126,8 @@ def some_patterns(value) -> list:
         if not a_text(pattern).strip("/ ") or not pattern.isprintable():
             raise TypeError
         if pattern.startswith("!"):
-            raise ValueError(f'"{pattern}" would allow something again, and that is not possible. Name only what is '
-                             "off limits")
+            raise ValueError(f'"{short(pattern)}" would allow something again, and that is not possible. Name only '
+                             "what is off limits")
     if len(patterns) > 1000:
         raise ValueError(f"{len(patterns):,} patterns are too many. Name whole folders")
     return patterns
@@ -3138,7 +3148,7 @@ SETTINGS = {
     "models": ("a list of models", some_models),
     "jobs": ("a whole number from 1 on", lambda value: a_number(value, 1)),
     "max-commits": ("a whole number from 0 on", lambda value: a_number(value, 0)),
-    "test": ("a command, or false", a_command),
+    "test": ("a command (for none: false in a file, or --no-test if you type it)", a_command),
     "smart": ("true or false", a_switch),
     "smart-model": ("the name of a model", lambda value: known(a_text(value), MODELS)),
     "deadline": ("a duration", lambda value: parse_duration(str(value))),
@@ -3154,7 +3164,8 @@ ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace wha
 # All others decide what you spend, and that is not for a repository to say. So does the price of a model.
 FOR_REPOSITORIES = ("max-commits", "only", "skip", "exclude", "code")
 TYPED_ONLY = ("yes", "again", "why", "executor", "task", "write-task")
-MODEL = {"price": "dollars for a million input tokens", "quality": "a number, such as 0.6 for haiku and 1 for opus"}
+MODEL = {"price": "dollars for a million input tokens, from 0.001 to 1,000,000",
+         "quality": "a number from 0.001 to 1,000,000, such as 0.6 for haiku and 1 for opus"}
 MODEL_NAME = re.compile(r"[a-z0-9][\w.:/@-]{0,199}(\[1m\])?", re.I | re.A)  # it goes to a command line
 
 
@@ -3176,16 +3187,17 @@ def read_file(path: Path, name: str, own: bool) -> dict:
         if not path.is_file():  # reading a pipe would never end
             raise ValueError("it is not a file")
         with path.open("rb") as fh:
-            raw = fh.read(1_000_001)
-        if len(raw) > 1_000_000:
-            raise ValueError("it is too big")
+            raw = fh.read(100_001)
+        # For a key with thousands of parts, tomllib takes gigabytes.
+        if len(raw) > 100_000 or any(line.count(b".") > 1000 for line in raw.splitlines()):
+            raise ValueError("it has more than 100 kB, or more than 1,000 dots in one line")
         tables = tomllib.loads(raw.decode("utf-8-sig"))
         for table, content in tables.items():
             form = "[settings]" if table == "settings" else f"[{table}.NAME]"
             if table in (*SETTINGS, *TYPED_ONLY) and not isinstance(content, dict):
                 raise ValueError(f"{table} has to stand below a line with [settings]")
             if table not in ("settings", "mode", "model"):
-                raise ValueError(f"[{table}]: {closest(table, ('settings', 'mode', 'model'))}")
+                raise ValueError(f"[{short(table)}]: {closest(table, ('settings', 'mode', 'model'))}")
             if table != "settings" and not own:
                 raise ValueError(not_here(form))
             if not isinstance(content, dict) or table != "settings" and not all(
@@ -3203,15 +3215,17 @@ def read_settings(label: str, table: dict, own: bool = True) -> dict:
         if name in TYPED_ONLY:
             raise RuntimeError(f"{label}{name} can only be typed")
         if name not in SETTINGS:
-            raise RuntimeError(f"{label}{one_line(name)[:60]}: there is no such setting. {closest(name, SETTINGS)}")
+            raise RuntimeError(f"{label}{short(name)}: there is no such setting. {closest(name, SETTINGS)}")
         if not own and name not in FOR_REPOSITORIES:
             raise RuntimeError(label + not_here(name))
         takes, read = SETTINGS[name]
         try:
             found[name] = read(value)
         except TypeError:
-            said = one_line(json.dumps(value, default=str, ensure_ascii=False))
-            raise RuntimeError(f"{label}{name} takes {takes}, not {said[:80]}") from None
+            said = "that"
+            with contextlib.suppress(ValueError, RecursionError):  # nobody can print a number with 5,000 digits
+                said = short(json.dumps(value, default=str, ensure_ascii=False))
+            raise RuntimeError(f"{label}{name} takes {takes}, not {said}") from None
         except ValueError as e:
             raise RuntimeError(f"{label}{name}: {one_line(str(e))}") from None
     return found
@@ -3223,8 +3237,8 @@ def read_model(label: str, name: str, table: dict) -> dict:
         raise RuntimeError(f"{label}: no model can have that name")
     for key, value in table.items():
         if key not in MODEL:
-            raise RuntimeError(f"{label} {one_line(key)[:60]}: there is no such key. {closest(key, MODEL)}")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < math.inf:
+            raise RuntimeError(f"{label} {short(key)}: there is no such key. {closest(key, MODEL)}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.001 <= value <= 1_000_000:
             raise RuntimeError(f"{label} {key} takes {MODEL[key]}")
     model = MODELS.get(name, {}) | table
     for key, takes in MODEL.items():
@@ -3244,9 +3258,9 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
         their_file = os.path.relpath(folder / "laststand.toml", root)
         theirs = nothing | read_file(folder / "laststand.toml", their_file, own=False)
     for model, table in own["model"].items():
-        MODELS[model] = read_model(f"{own_file()}: [model.{one_line(model)[:60]}]", model, table)
+        MODELS[model] = read_model(f"{own_file()}: [model.{short(model)}]", model, table)
     for mode, table in own["mode"].items():
-        label = f"{own_file()}: [mode.{one_line(mode)[:60]}]"
+        label = f"{own_file()}: [mode.{short(mode)}]"
         if not re.fullmatch(r"[\w-]{1,40}", mode):
             raise RuntimeError(f"{label}: the name can only have letters, digits, - and _")
         if "mode" in table:
@@ -3391,8 +3405,10 @@ def command(args, root: Path) -> int:
     by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
-    for pattern in s.unused:
-        print(f'note: no file here matches "{one_line(pattern.text)}" ({pattern.source})')
+    for pattern in s.unused[:5]:
+        print(f'note: no file here matches "{short(pattern.text)}" ({pattern.source})')
+    if len(s.unused) > 5:
+        print(f"note: {len(s.unused) - 5} other patterns match nothing here either")
     past = Past(s, again=args.again)
     if args.cmd == "scan":
         tasks = build_tasks(s, past=past)
