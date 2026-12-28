@@ -56,16 +56,17 @@ A run does not buy what an earlier one has already done. A job is not offered ag
 
 The second rule also goes for work that you have thrown away, since it would probably come out the same. Jobs that have
 failed or were parked are offered again, and so is everything that you ask for with `--task` or `--write-task`. What
-`--smart` proposes is not compared with earlier runs either. The review of recent commits only covers those that are
-new.
+`--smart` proposes is not compared with earlier runs either. The review of recent commits only covers those that have
+arrived since the last one, up to ten, and not those of the run itself, which has reviewed them. A file with a new name
+is a new file.
 
 `laststand scan` lists what is not offered, with the reason. `plan` and `run` say how much that is. `--again` offers
 everything.
 
 laststand knows all this from the records of the last 20 runs, and from git. So it remembers nothing outside of a git
 repository. If git cannot tell what has changed, for example because you have rewritten the history, the job is offered.
-Each folder of a repository that you name has a memory of its own. Mock runs do not count, and neither do runs of 0.1.
-To make it forget, delete the `run-*.json` [files](#files).
+Each folder of a repository that you name has a memory of its own. Mock runs do not count, and neither do runs of 0.1 or
+those that have not started a single job. To make it forget, delete the `run-*.json` [files](#files).
 
 ## What a job is worth
 
@@ -85,14 +86,15 @@ worth = worth of its kind x signal x goal x 0.85^n x quality^difficulty x result
   of the same kind and model, or of the same kind if there is none with this model. That makes 1 as long as nothing is
   known, 1.2 after four good ones and 0.3 after four bad ones.
 
-A job was **good** if its work is *verified*, and **bad** if it is parked. Once you have decided, only that counts: it
-was good if you have taken the work over, and bad if you have deleted the branch without that. Everything else says
-nothing about other jobs: work that nobody has judged yet, jobs that have found nothing to change, and reports.
+A job was **good** if its work is *verified*, and **bad** if your tests fail with it. Once you have decided, only that
+counts: it was good if you have taken the work over, and bad if you have deleted the branch without that. Everything
+else says nothing about other jobs: work that nobody has judged yet, or that was parked for another reason, jobs that
+have found nothing to change, and reports.
 
 You have taken work over if a branch of yours, or one of a remote, has its commit, or one that leaves a file of it
-exactly as the job or the whole run has left it. That covers merging, rebasing, squashing and cherry-picking. It does
-not cover the case that you go on changing all of its files before you commit them: this looks as if you had thrown the
-work away.
+exactly as the job or the whole run has left it. After a merge that is always so, and mostly after a rebase, a squash or
+a cherry-pick. But if you have changed the same files as well, these can leave all of them in a state that the run has
+never seen. Then nobody can tell whether the work is in there, and it counts neither way.
 
 The result ranks jobs against each other. It is not money. `laststand plan --why` shows all these numbers for each job.
 
@@ -145,8 +147,8 @@ interrupted: it is paid for, and gets those ten seconds to hand over its result.
 
 Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. So do `kill` and a
 closed terminal. It can take some seconds. If git hangs meanwhile, for example because a filter in your git settings
-never answers, it gets ten seconds as well, and less each time you press Ctrl-C again. The work that it should have
-committed is then kept as files.
+never answers, it gets ten seconds as well, and less each time you press Ctrl-C again. With a deadline it gets until
+then, but at least half a minute. The work that it should have committed is then kept as files.
 
 ### In a copy
 
@@ -169,7 +171,8 @@ At the end the worktrees are removed. If laststand itself is killed, or on Windo
 clean up any more. The sessions it had started go on until they are done, or until Claude Code stops them at their
 caps in dollars. Your checkout is still untouched, and finished jobs are on the branch. What the others had changed is
 saved by the next run when it starts, as patches, and it says so. At its end it removes the copies that were left. If a
-session is still at work in one of them by then, the rest of what that one does is lost.
+session is still at work in one of them by then, the rest of what that one does is lost. If you have cloned the
+repository again meanwhile, git does not know the old copies any more. Then they stay, and the run says where they are.
 
 ### Side by side
 
@@ -357,6 +360,7 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `out/<timestamp>-<job>.md` | What a job answered |
 | `out/<timestamp>-<job>.patch` | What a job had changed that did not land |
 | `out/<timestamp>-left-<n>.patch` | What a job had changed in an earlier run that was killed |
+| `out/<timestamp>-left-<n>/` | Files of it that git does not take |
 | `out/<timestamp>-<job>-tests.txt` | What the tests have printed about it: the last 200,000 characters |
 | `out/<timestamp>-<job>/` | Files that a job wrote and git does not take |
 | `work/` | The copies that jobs work in, during a run |

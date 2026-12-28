@@ -169,10 +169,12 @@ SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build", "target", "
 CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".php", ".c",
             ".cc", ".cpp", ".h", ".hpp", ".cs", ".kt", ".swift", ".scala", ".sh", ".lua"}
 MAX_FILES = 20_000  # source files that a scan reads
+BIG = 400_000  # bytes. It reads no file that has more
 CONVENTIONS = ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md"]  # isolated sessions do not load these
 MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
              "Gemfile", "pom.xml", "build.gradle", "composer.json"]
 CI = [".github/workflows", ".gitlab-ci.yml", ".circleci", "Jenkinsfile"]
+CI_FILE = ".github/workflows/ci.yml"  # the one that a job of ours makes
 TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "testing"}
 TEST_FILE_RE = re.compile(
@@ -286,12 +288,15 @@ def write_whole(path: Path, text: str) -> None:
     new = path.with_name(f"{path.name}.new")
     try:
         new.write_text(text, encoding="utf-8")
-        try:
-            os.replace(new, path)
-        except PermissionError:  # Windows, while another program has it open
-            path.write_text(text, encoding="utf-8")
-    finally:
-        new.unlink(missing_ok=True)
+        return os.replace(new, path)
+    except PermissionError:  # Windows, while another program has one of them open
+        path.write_text(text, encoding="utf-8")
+    except OSError:
+        with contextlib.suppress(OSError):
+            new.unlink()
+        raise
+    with contextlib.suppress(OSError):
+        new.unlink()
 
 
 def state_dir(root) -> Path:
@@ -530,6 +535,7 @@ class RepoScan:
     is_git: bool = False
     base: str = ""  # the commit that jobs start from
     dirty: set = field(default_factory=set)  # files with uncommitted changes
+    readme: str = ""  # its name
     readme_bytes: int = 0
     has_ci: bool = False
     manifests: list = field(default_factory=list)
@@ -604,7 +610,7 @@ def scan(root) -> RepoScan:
             continue
         try:
             size = p.stat().st_size
-            if size == 0 or size > 400_000:
+            if size == 0 or size > BIG:
                 continue
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
@@ -618,7 +624,7 @@ def scan(root) -> RepoScan:
             break
     for name in ("README.md", "README.rst", "README.txt", "README", "readme.md"):
         if (root / name).is_file():
-            s.readme_bytes = (root / name).stat().st_size
+            s.readme, s.readme_bytes = name, (root / name).stat().st_size
             break
     s.has_ci = (any((root / p).exists() for p in CI)
                 or any(f"{f}/".startswith(tuple(f"{p}/" for p in CI)) for f in listed or []))
@@ -871,9 +877,10 @@ def review_of(s: RepoScan, tip: str, made: list) -> str:
 DONE = ("verified", "unverified", "unchanged", "report")  # verdicts on jobs that have done what they could
 # What has become of a job, and whether that speaks for others of its kind. Work that nobody has judged yet, neither the
 # tests nor the user, says nothing. Nor may the rest count: without tests there would only ever be bad news.
-WORTH = {"kept": True, "verified": True, "dropped": False, "parked": False}
+WORTH = {"kept": True, "verified": True, "dropped": False, "rejected": False}
 LITTLE = 0.1  # of the lines that a job was about. Once more than this has changed, it is worth doing again
-RUNS = 20  # so many are looked at
+RUNS = 20  # so many are looked at, for each folder of a repository
+OURS = ("laststand/[0-9]*", "laststand-[0-9]*")  # the branches that runs make, here or on another computer
 ONE_FILE = re.compile(r":\d+ \d+ [0-9a-f]+ ([0-9a-f]+) \w\0([^\0]+)")  # in what git prints with --raw -z
 
 
@@ -896,44 +903,55 @@ class Past:
         self.seen: dict = {}  # commit -> what has changed since
         if not (s and s.is_git):  # without git, nobody knows what has changed
             return
-        self.here, runs = git(s.root, "rev-parse", "--show-prefix"), []
+        self.here, runs, count = git(s.root, "rev-parse", "--show-prefix"), [], {}
         # By their time. A second run within a second has "-2" behind that.
         for file in sorted(state_dir(s.root).glob("run-*.json"), key=lambda f: f.stem.split("-"), reverse=True):
-            with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError):  # not a whole one
+            with contextlib.suppress(Exception):  # it is not a whole one, or not one of ours. The others still count
                 r = json.loads(file.read_text(encoding="utf-8"))
-                r.update(began=int(r["began"]), left=dict(r["left"]))
-                if not r["mock"] and all(re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip")):
+                r.update(began=int(r["began"]), day=time.strftime("%Y-%m-%d", time.localtime(r["began"])))
+                count[r["folder"]] = count.get(r["folder"], 0) + bool(r["jobs"] and not r["mock"])
+                if (r["jobs"] and not r["mock"] and count[r["folder"]] <= RUNS
+                        and re.fullmatch(r"(laststand[/-][\d-]+)?", r["branch"])
+                        and all(re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip"))):
                     runs.append(r)
-            if len(runs) == RUNS:
-                break
         if not runs:
             return
-        ours = [r["branch"] for r in runs if r["branch"]]
         refs = git(s.root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines()
         # A commit that was squashed or cherry-picked has another name. But it leaves the same files.
-        arrived = {(path, blob) for blob, path in ONE_FILE.findall(git(
-            s.root, "-c", "diff.relative=false", "log", "--raw", "-z", "--no-abbrev", "--no-renames", "--format=",
-            f"--since={min(r['began'] for r in runs)}", "HEAD",
-            *(f"--exclude={name}" for name in ours), "--branches",
-            *(f"--exclude=*/{name}" for name in ours), "--remotes"))}
+        since = f"--since=@{max(0, min(r['began'] for r in runs) - 86_400)} +0000"  # not every clock is right
+        log = _git(s.root, "-c", "diff.relative=false", "log", "--raw", "-z", "--no-abbrev", "--no-renames",
+                   "--format=%x01%H", since, "HEAD", *(f"--exclude={name}" for name in OURS), "--branches",
+                   *(f"--exclude=*/{name}" for name in OURS), "--remotes", "--")
+        commits = {name: ONE_FILE.findall(files) for name, files in re.findall(r"\x01(\w+)\0([^\x01]*)", log.stdout)}
         for r in reversed(runs):  # the newest one has the last word
-            with contextlib.suppress(LookupError, TypeError, AttributeError):
+            with contextlib.suppress(Exception):
+                before = _git(s.root, "rev-list", since, r["base"], "--")  # what was there before is not its work
+                arrived: dict | None = None if log.returncode or before.returncode else {}
+                for commit in commits.keys() - before.stdout.split() if arrived is not None else ():
+                    for blob, path in commits[commit]:
+                        arrived.setdefault(path, set()).add(blob)
                 self.learn(r, arrived, any(ref.endswith(f"/{r['branch']}") for ref in refs))
         if again:
             self.done, self.waiting = {}, {}
 
-    def learn(self, r: dict, arrived: set, there: bool) -> None:
-        """From the record of a run. `arrived` has the files, (path, blob), that commits in all branches but those of
-        laststand have left since. `there` says whether the branch of this run still is."""
+    def learn(self, r: dict, arrived: dict | None, there: bool) -> None:
+        """From the record of a run. `arrived` has all versions of files that commits have left since, in all branches
+        but those of laststand: path -> blobs. None: git cannot tell. `there`: the branch of this run still is."""
+        r["versions"] = {path: {blob} for path, blob in r["left"].items()}  # those that the run has left itself
         for j in r["jobs"]:
-            fate = j["verdict"]
+            for path, blob in j["files"].items():
+                r["versions"].setdefault(path, set()).add(blob)
+        for j in r["jobs"]:
+            fate = "rejected" if j["rejected"] else j["verdict"]
             if j["commit"]:
                 self.landed.update(j["files"].items())
-                versions = [*j["files"].items(), *((path, r["left"].get(path)) for path in j["files"])]
-                if not arrived.isdisjoint(versions):
+                if arrived and any({blob, r["left"].get(path)} & arrived.get(path, set())
+                                   for path, blob in j["files"].items()):
                     fate = "kept"
                 elif there:
                     self.waiting.update(dict.fromkeys(j["files"], r["branch"]))
+                elif arrived is None or arrived.keys() & j["files"]:
+                    fate = "unknown"  # the user has changed these files as well. The work can be in there, or not
                 else:
                     fate = "dropped"
             if j["verdict"] in DONE and r["folder"] == self.here:
@@ -962,35 +980,38 @@ class Past:
             reasons[why] = reasons.get(why, 0) + 1
         return [f"{n} job{'s' * (n > 1)}: {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])]
 
-    def why_not(self, tid: str, key: str, about: dict) -> str:
-        """Why a job is not offered again, or "". `about` says how many lines each file has that it would look at."""
+    def why_not(self, tid: str, file: str, about: dict) -> str:
+        """Why a job is not offered again, or "". `file` is what it edits, and `about` says how many lines each file has
+        that it would look at."""
         if tid in self.done:
             run, fate = self.done[tid]
             if fate in ("verified", "unverified"):  # nobody has decided yet
                 return f"waits for your review on {run['branch']}"
-            if sum(self.changed(run, self.here + path) for path in about) <= LITTLE * sum(about.values()):
-                day = time.strftime("%Y-%m-%d", time.localtime(run["began"]))
-                return f"done on {day}, and little has changed since"
-        branch = self.waiting.get(self.here + key)
+            if self.little(run, about):
+                return f"done on {run['day']}, and little has changed since"
+        branch = self.waiting.get(self.here + file) if file else ""
         return f"{branch} has changed the same file, and waits for your review" if branch else ""
 
-    def changed(self, run: dict, path: str) -> float:
-        """How many lines of a file have changed since a run. What the run itself has changed does not count, whether
-        the user has taken that over or not."""
-        before, after = self.since(run["base"]), self.since(run["tip"])
-        if before is None:
-            return math.inf  # the history was rewritten: nobody knows
-        lines, blob = before.get(path, (0, ""))
-        if blob == run["left"].get(path):
-            return 0
-        # git may have forgotten the last commit of the run, if its branch is gone.
-        return lines if after is None else min(lines, after.get(path, (0, ""))[0])
+    def little(self, run: dict, about: dict) -> bool:
+        """Whether little has changed in these files since a run. What the run itself has changed does not count,
+        whether the user has taken that over or not."""
+        limit, since, lines = LITTLE * sum(about.values()), self.since(run["base"]), {}
+        if since is None:  # the history was rewritten: nobody knows
+            return False
+        for path in (self.here + name for name in about):
+            if path in since and since[path][1] not in run["versions"].get(path, ()):
+                lines[path] = since[path][0]
+        # That was since its beginning. git may have forgotten how it has ended, if its branch is gone.
+        if sum(lines.values()) > limit and (since := self.since(run["tip"])) is not None:
+            lines = {path: min(n, since[path][0] if path in since else 0) for path, n in lines.items()}
+        return sum(lines.values()) <= limit
 
     def since(self, commit: str) -> dict | None:
-        """What has changed between a commit and the user's last one: file -> how many lines, and the blob it is now."""
+        """What has changed between a commit and the user's last one: file -> how many lines, and the blob it is now.
+        Files that are too big for any job are not compared line by line, since that can take minutes."""
         if commit not in self.seen:
-            p = _git(self.s.root, "diff-tree", "-r", "--raw", "--numstat", "-z", "--no-abbrev", "--no-renames", commit,
-                     self.s.base, "--", ".")
+            p = _git(self.s.root, "-c", f"core.bigFileThreshold={BIG}", "diff-tree", "-r", "--raw", "--numstat", "-z",
+                     "--no-abbrev", "--no-renames", commit, self.s.base, "--", ".")
             blobs = {path: blob for blob, path in ONE_FILE.findall(p.stdout)}
             counts = re.findall(r"(?:^|\0)(\d+|-)\t(\d+|-)\t([^\0]+)(?=\0)", p.stdout)
             self.seen[commit] = None if p.returncode else {
@@ -998,10 +1019,14 @@ class Past:
                 for new, gone, path in counts}
         return self.seen[commit]
 
-    def new_commits(self, tid: str, most: int) -> int:
-        """How many commits there are since a job was done, but no more than `most`."""
-        n = git(self.s.root, "rev-list", "--count", f"{self.done[tid][0]['base']}..HEAD") if tid in self.done else ""
-        return min(int(n), most) if n else most
+    def new_commits(self, tid: str) -> tuple[int, list]:
+        """How many commits there are since a job was done, and how to tell git which. Those that the run itself has
+        made do not count: it has reviewed them. If it was never done, nobody knows how many: -1."""
+        if tid not in self.done:
+            return -1, ["HEAD"]
+        run = self.done[tid][0]
+        new = ["--ignore-missing", "HEAD", f"^{run['base']}", f"^{run['tip']}"]
+        return int(git(self.s.root, "rev-list", "--count", *new, "--", check=True)), new
 
 
 def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, commits: int = MAX_COMMITS,
@@ -1013,13 +1038,13 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     def add(kind, key, title, target_tokens, signal=1.0, prompt=None, write=None, path="", pinned=False, about=None,
             most=1):
         """`about` says which files a job looks at, and how many lines they have. None: it is always offered."""
-        if count.get(kind, 0) >= most and not pinned:
-            return
         k = KINDS[kind]
         is_write = k.write if write is None else write
         tid = job_id(kind, key)
-        if about is not None and (why := past.why_not(tid, key, about)):
+        if about is not None and (why := past.why_not(tid, key if is_write else "", about)):
             past.skipped[tid] = title, why
+            return
+        if count.get(kind, 0) >= most and not pinned:
             return
         body = prompt if prompt is not None else PROMPTS[kind].format(path=path or key)
         count[kind] = count.get(kind, 0) + 1
@@ -1053,10 +1078,10 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     if code:
         thin, everything = s.readme_bytes < 600, {f.path: f.loc for f in s.files}
         if not any(f.lower().startswith("readme") for f in s.dirty):
-            add("docs", "readme", "Write README" if thin else "Refresh README",
+            add("docs", s.readme or "README.md", "Write README" if thin else "Refresh README",
                 min(s.tokens, 60_000), 1.6 if thin else 0.6, about=everything)
         if not s.has_ci:
-            add("ci", "ci", "Add CI workflow", min(s.tokens, 20_000), 1.2, about=everything)
+            add("ci", CI_FILE, "Add CI workflow", min(s.tokens, 20_000), 1.2, about=everything)
         add("security", "audit", "Security audit report", min(s.tokens, 150_000),
             1.3 if s.manifests else 1.0, about=everything)
         if len(code) >= 5:
@@ -1071,11 +1096,11 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             what, signal, state, about = "uncommitted changes", 1.5, "before", {}
             key = f"dirty {hashlib.sha1(diff.encode()).hexdigest()}"  # so each state of them is reviewed once
         else:
-            new = past.new_commits(job_id("review", "recent"), 10)
-            what, signal, state = f"last {new or 10} commit{'s' * (new != 1)}", 0.9, "after"
-            key, about = "recent", None if new else {}
-            diff = git_top(s.root, DIFF_LIMIT, "log", *PLAIN_DIFF, "-p", f"-{new or 10}", "-D", *NO_SECRETS)
-        if diff.strip():
+            new, which = past.new_commits(job_id("review", "recent"))
+            what = "last 10 commits" if new < 0 else f"{min(new, 10)} new commit{'s' * (new != 1)}"
+            key, signal, state, about = "recent", 0.9, "after", None if new else {}
+            diff = git_top(s.root, DIFF_LIMIT, "log", *PLAIN_DIFF, "-p", "-10", "-D", *which, *NO_SECRETS)
+        if diff.strip() or about == {}:
             add("review", key, f"Review {what}", len(diff) / 4, signal,
                 prompt=PROMPTS["review"].format(path=f"the {what} of this repo, shown below")
                 + f" The files you can read are in the state {state} these changes."
@@ -1234,7 +1259,7 @@ def best_plan(tasks: list, capacity: float, allowed: dict, commits: int, made: i
     if not (made or any(t.write for t, _ in more)) and any(t.kind == "commits" for t, _ in more):
         rest = [t for t in rest if t.kind != "commits"]
         more = knapsack(rest, capacity)
-    edits = sorted((t for t, _ in more if t.write), key=lambda t: -t.value)
+    edits = sorted((t for t, _ in more if t.write), key=lambda t: -max(o.value for o in t.options))
     if len(edits) > room:  # plan again with the best of them: what the others would have cost can buy better models
         kept = {t.id for t in edits[:room]}
         more = knapsack([t for t in rest if not t.write or t.id in kept], capacity)
@@ -1631,6 +1656,12 @@ def drop_worktree(root, path: Path) -> None:
     of the user's on a disk that is not connected right now."""
     # A container that has outlived the tests can still put a link in the place of a folder. git would go through that
     # and delete what is behind it. Python does not. But on Windows, there is much that only git can delete.
+    if is_elsewhere(path):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    with contextlib.suppress(OSError, RuntimeError):
+        if gitdir := gitdir_of(root, path):
+            (gitdir / "index").unlink(missing_ok=True)  # see left_behind()
     if WINDOWS and not _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
         return
     with contextlib.suppress(RecursionError):  # tests can leave folders in folders in folders
@@ -1639,17 +1670,35 @@ def drop_worktree(root, path: Path) -> None:
         _git(root, "worktree", "remove", *FORCE, str(path))
 
 
-def left_behind(root, path: Path) -> Worktree | None:
-    """The working copy of a run that was killed. None if there is nothing in it that anybody could miss."""
-    # The pointer in the copy could lead anywhere by now, and git would add all that it finds there.
+def is_elsewhere(path: Path) -> bool:
+    """Whether there is a link in this place."""
+    return path.resolve() != path.parent.resolve() / path.name
+
+
+def gitdir_of(root, path: Path) -> Path | None:
+    """The folder in which git keeps what it knows of a working copy. The copy itself has a pointer to that, which could
+    lead anywhere by now."""
     for note in Path(root, git(root, "rev-parse", "--git-common-dir", check=True)).glob("worktrees/*/gitdir"):
-        if (note.parent / note.read_text(encoding="utf-8").strip()).parent.resolve() == path.resolve():
-            if (note.parent / "locked").exists():  # git was still making it: no job has seen it
-                return None
-            (note.parent / "index.lock").unlink(missing_ok=True)  # git was killed as well
-            gitdir = str(note.parent.resolve())
-            return Worktree(root, path, git(root, f"--git-dir={gitdir}", "rev-parse", "HEAD", check=True), gitdir)
-    return None  # git has let go of it, and only does that once a run is through with it
+        place = Path(note.parent, note.read_text(encoding="utf-8").strip()).parent
+        if place.parent.resolve() / place.name == path.parent.resolve() / path.name:
+            return note.parent.resolve()
+    return None
+
+
+def left_behind(root, path: Path, patience) -> Worktree | None:
+    """The working copy of a run that was killed. None if there is nothing in it that anybody could miss."""
+    if is_elsewhere(path):
+        return None
+    gitdir = gitdir_of(root, path)
+    if not gitdir and (path / ".git").exists():  # that would be gone if we had tried to delete the copy
+        raise RuntimeError("git does not know this copy any more, so nobody can tell what is new in it. Delete it once "
+                           "you do not need it")
+    # Without an index, git was still making the copy, or we were already deleting it.
+    if not (gitdir and (gitdir / "index").exists()):
+        return None
+    (gitdir / "index.lock").unlink(missing_ok=True)  # git was killed as well
+    commit = git(root, f"--git-dir={gitdir}", "rev-parse", "HEAD", check=True)
+    return Worktree(root, path, commit, patience, str(gitdir))
 
 
 class Misfit(RuntimeError):
@@ -1660,14 +1709,14 @@ class Worktree:
     """A working copy for jobs, beside the user's checkout. Jobs edit, fail and get undone in here. The user's
     files, index, stash and branches are never at risk, and uncommitted work is never in the way."""
 
-    patience = math.inf  # seconds that git may take in here
-
-    def __init__(self, root, folder: Path, commit: str, gitdir: str = ""):
-        """A new one in this folder. Or the one that is this folder, if it says where git keeps what it knows of it."""
-        path = folder
+    def __init__(self, root, folder: Path, commit: str, patience=lambda: math.inf, gitdir: str = ""):
+        """A new one in this folder. Or the one that is this folder, if it says where git keeps what it knows of it.
+        patience() says how many seconds git may take in here: it runs the filters of the user's, and those can wait
+        for an answer."""
+        path, self.patience = folder, patience
         if not gitdir:
             path = next(p for n in itertools.count(1) if not (p := folder / str(n)).exists())
-            git(root, "worktree", "add", "-q", *FORCE, "--detach", str(path), commit, check=True)
+            git(root, "worktree", "add", "-q", *FORCE, "--detach", str(path), commit, check=True, patience=patience())
         self.path, self.start = path, commit
         self.gitdir = gitdir or git(path, "rev-parse", "--absolute-git-dir", check=True)
         self.folder = path / git(root, "rev-parse", "--show-prefix")  # laststand can be given a subfolder
@@ -1680,7 +1729,7 @@ class Worktree:
         """Names the git folder, instead of following the pointer to it that lies among the job's files."""
         at = at or self.path
         return git(at, f"--git-dir={self.gitdir}", f"--work-tree={at}", *self.ident, *args, check=check,
-                   patience=self.patience, **env)
+                   patience=self.patience(), **env)
 
     def inside(self, path: Path) -> bool:
         """Whether it is where its name says. A disk that ignores case has one place for a link called `lib` and a
@@ -1791,6 +1840,7 @@ PRIVATE = re.compile(r"^(anthropic|claude|laststand|git_config_(count|key|value|
 HAS_PASSWORD = re.compile(r"https?://[^/\s@]+@|://[^/\s@]*:(?!\d+/)[^\s@]+@|bearer "
                           r"|(password|pwd|key|token|secret|\bsig)=", re.I)
 PATIENCE = 120  # seconds that git gets to clean up after the tests: they can leave something that it waits for
+LEAST_PATIENCE = 30  # seconds that it always gets to save what jobs have changed, even after the deadline
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",),
                 "Gemfile": ("vendor/bundle", ".bundle")}
@@ -1901,7 +1951,7 @@ class Bench:
 
     def move(self, commit: str) -> None:
         """Into a new copy."""
-        old, self.copy = self.copy, Worktree(self.root, self.place, commit)
+        old, self.copy = self.copy, Worktree(self.root, self.place, commit, self.limit)
         if old:
             drop_worktree(self.root, old.path)
         self.env, self.left_out, self.packages = test_env(self.root, self.copy)
@@ -1935,7 +1985,7 @@ class Bench:
 
     def prepare(self, commit: str, broken: tuple) -> None:
         """A clean copy of a commit, with the dependencies, and with these files broken: paths as git names them."""
-        self.copy.patience = min(PATIENCE, self.limit())
+        self.copy.patience = lambda: min(PATIENCE, self.limit())
         # What the tests have left behind must not help or harm other work, unless they have passed with it.
         self.copy.reset(commit, () if self.spoilt else KEPT)
         if self.spoilt:
@@ -2066,7 +2116,7 @@ class Run:
         self.queue: list = []  # jobs whose session is over, and whose work has yet to land
         self.bench: Bench | None = None  # where the tests run
         self.longest = self.latest = 0.0  # seconds that they have taken when they have passed
-        self.red = False  # the last job has not passed them, and nobody knows yet whether that is its fault
+        self.red: dict | None = None  # the entry of the last job, if it has not passed them, and may not be to blame
         self.crashed = False
         self.log: list = []
         self.notes: list = []
@@ -2078,13 +2128,20 @@ class Run:
         """The jobs whose session is going on. What the others at work have made waits for the tests."""
         return [job for job in self.running if not job.over]
 
+    def git_limit(self, most: float = math.inf) -> float:
+        """How many seconds git may take in a copy. Once a deadline has come, nobody may be there to press Ctrl-C."""
+        return most if self.deadline is None else max(LEAST_PATIENCE, min(most, self.deadline - time.time()))
+
     def rescue(self) -> None:
         """Save what the jobs of a run had changed that was killed. close() removes its copies."""
-        for path in sorted(self.state.glob("work/*")):
+        copies = sorted(self.state.glob("work/*"))
+        if copies:
+            self.say("looking at what an earlier run has left behind")
+        for path in copies:
             place = self.state / "out" / f"{self.stamp}-left-{path.name}"
             try:
                 said, landed = "", False
-                if copy := left_behind(self.root, path):
+                if copy := left_behind(self.root, path, functools.partial(self.git_limit, PATIENCE)):
                     with contextlib.suppress(RuntimeError):  # keep() knows other ways
                         landed = copy.changes() <= self.past.landed
                     said = copy.keep(place, landed)
@@ -2217,7 +2274,8 @@ class Run:
         copy, problem = None, ""
         if self.s.is_git and not self.mock:
             try:
-                copy = self.copies.pop() if self.copies else Worktree(self.root, self.state / "work", self.s.base)
+                copy = self.copies.pop() if self.copies else Worktree(
+                    self.root, self.state / "work", self.s.base, self.git_limit)
                 copy.reset(self.s.base if task.kind == "review" else self.tip)  # a review is about the user's changes
             except RuntimeError as e:
                 problem = f"stopped: {e}"
@@ -2229,8 +2287,8 @@ class Run:
         del self.pending[task.id]
         self.begun[task.kind] = self.begun.get(task.kind, 0) + 1
         entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model, est_tokens=opt.tokens, tokens=0,
-                     usd=0.0, value=round(opt.value, 1), status="running", verdict="", output="", commit="", files={},
-                     seconds=0.0)
+                     usd=0.0, value=round(opt.value, 1), status="running", verdict="", rejected=False, output="",
+                     commit="", files={}, seconds=0.0)
         self.log.append(entry)
         self.say(f"> [{len(self.log)}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
                  f"{self.budget.fmt(self.budget.left)} left)")
@@ -2443,33 +2501,37 @@ class Run:
                 return self.refused(job, e)
             job.landed = "unverified" if trial.doubt else "verified"
         if job.landed:
-            self.red, self.latest, self.longest = (False, trial.seconds + trial.more,
+            self.red, self.latest, self.longest = (None, trial.seconds + trial.more,
                                                    max(self.longest, trial.seconds))
             return self.settle(job, f"ok (committed, tests pass{trial.doubt})", job.landed)
+        rejected = False
         if trial.none:
             why = f"no test result ({trial.why})"
             if not self.ended():  # not even in a new copy
                 self.no_more_edits("their work could not be tested either")
         elif trial.alone:
             why = f"the tests have begun to fail without it as well: {trial.why}"
+            self.red["rejected"] = False
             self.no_more_edits("the tests have begun to fail without any new work as well")
         else:
-            why, self.red = f"the tests fail with it: {trial.why}", not self.red
+            why, rejected = f"the tests fail with it: {trial.why}", True
+            self.red = None if self.red else job.entry
             self.latest = max(self.latest, self.longest)  # the next ones have to start from scratch
         if trial.said:
             output = self.state / "out" / f"{self.stamp}-{job.task.id}-tests.txt"
             output.write_text(trial.said, encoding="utf-8")
             why += f" (what they print: out/{output.name})"
-        self.settle(job, f"parked: {why}", "parked")
+        self.settle(job, f"parked: {why}", "parked", rejected)
 
-    def settle(self, job: Job, status: str, verdict: str) -> None:
-        """The last word about a job. Its copy is free for another one."""
+    def settle(self, job: Job, status: str, verdict: str, rejected: bool = False) -> None:
+        """The last word about a job. Its copy is free for another one. `rejected` if its work was not good enough, and
+        not only out of luck."""
         entry = job.entry
-        entry.update(status=status + self.leftovers(job), verdict=verdict)
+        entry.update(status=status + self.leftovers(job), verdict=verdict, rejected=rejected)
         self.say(f"  [{job.number}] {entry['status']}: {human(entry['tokens'])} tok, ${entry['usd']:.3f}, "
                  f"{entry['seconds']:.0f}s")
         self.has_tests = self.has_tests or job.task.kind == "tests" and verdict in ("verified", "unverified")
-        self.past.note(job.task.kind, entry["model"], verdict)
+        self.past.note(job.task.kind, entry["model"], "rejected" if rejected else verdict)
         self.drop(job)
         if job.copy and job.copy.path not in self.spared:
             self.copies.append(job.copy)
@@ -2710,6 +2772,9 @@ def main(argv=None) -> int:
     where = dict(nargs="?", default=".", help="the repository (default: the current folder)")
     sp = sub.add_parser("scan", help="list every job that could be done here (free)")
     sp.add_argument("repo", **where)
+    again = dict(action="store_true",
+                 help="offer all jobs, also those that were done before, or whose work waits for your review")
+    sp.add_argument("--again", **again)
     for name, text in (("plan", "show what a budget would buy (free, unless --smart)"),
                        ("run", "show the plan, ask, then run it with Claude Code")):
         p = sub.add_parser(name, help=text, description=text)
@@ -2739,8 +2804,7 @@ def main(argv=None) -> int:
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
         p.add_argument("--smart-model", choices=list(MODELS), default="haiku",
                        help="the model for --smart (default: haiku)")
-        p.add_argument("--again", action="store_true",
-                       help="offer all jobs, also those that were done before, or whose work waits for your review")
+        p.add_argument("--again", **again)
         if name == "plan":
             p.add_argument("--why", action="store_true", help="say what the value and the size of each job come from")
         if name == "run":
@@ -2786,7 +2850,7 @@ def command(args, root: Path) -> int:
     by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
-    past = Past(s, again=getattr(args, "again", False))
+    past = Past(s, again=args.again)
     if args.cmd == "scan":
         tasks = build_tasks(s, past=past)
         calib = Calibration()
@@ -2890,7 +2954,7 @@ def command(args, root: Path) -> int:
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
     workers = args.jobs or WORKERS[args.mode]
     show_plan(picks, standby, tasks, budget, capacity, workers)
-    if getattr(args, "why", False):
+    if getattr(args, "why", False) and picks + standby:
         show_why(picks + standby)
         print()
     edits = any(t.write for t, _ in picks + standby)

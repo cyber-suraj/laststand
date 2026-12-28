@@ -23,7 +23,7 @@ settled.
 - **Nothing is bought twice.** A job is not offered again while its work waits for your review, nor before the code that
   it was about has changed. `scan` lists such jobs with the reason, and `--again` offers them all.
 - **laststand learns what is worth it here.** Kinds of jobs whose work passes your tests, or that you merge, are worth
-  more in the next plan. Those whose work gets parked, or that you throw away, are worth less.
+  more in the next plan. Those whose work fails them, or that you throw away, are worth less.
 - `laststand plan --why` says what the value and the size of each job come from.
 - `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
   of the budget goes to better models and to reports.
@@ -42,7 +42,8 @@ settled.
 - Every line about a job begins with its number.
 - Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
   example because another job has changed the same lines, is `parked` instead of `failed`.
-- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs.
+- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs. So does
+  `--deadline`.
 - If there is no way to save what a job has changed, its working copy stays, and the next run tries again.
 - If laststand is killed, the next run saves what the jobs had changed by then. Before, that was deleted.
 - Estimates are corrected for each model by itself, as soon as there are jobs with it.

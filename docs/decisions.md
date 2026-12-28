@@ -129,8 +129,9 @@ To buy more of what is of use, laststand has to know what was. It could ask, but
 looks for them in your branches. That costs nobody any time, and it goes by what you have done and not by what you say.
 
 It looks for the commits themselves, and for files that are exactly as the run has left them, because a squash or a
-rebase makes new commits. A mark in the commit message would be more reliable. But it would put the name of a tool into
-your history, and most people edit the message of a squash anyway.
+rebase makes new commits. If your own changes have gone into the same files, it cannot tell, and does not guess. A mark
+in the commit message would be more reliable. But it would put the name of a tool into your history, and most people
+edit the message of a squash anyway.
 
 Work that nobody has judged counts neither for nor against its kind. It is tempting to count at least the jobs that have
 found nothing to change as bad ones. But in a repository without tests, all other results wait for you. There would only

@@ -1074,6 +1074,7 @@ def test_tests_that_begin_to_fail_by_themselves_end_the_editing(tested, calib, m
     r = run(tested, calib, edits(*"abcdef") + reports(1), test=command, say=say)
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "parked", "edit 4": "parked",
                            "read 1": "report"}  # the fourth one had begun by then
+    assert not any(j["rejected"] for j in r["jobs"])  # so nobody can blame the second one either
     assert all(statuses(r)[f"edit {n}"].startswith("parked: the tests have begun to fail without it as well: ")
                for n in (3, 4)) and "AssertionError: no server" in statuses(r)["edit 2"]
     assert "the tests have begun to fail without any new work as well" in r["stop"] and len(r["skipped"]) == 2
