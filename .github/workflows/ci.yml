@@ -1,9 +1,9 @@
 name: ci
 
-# Every pull request, every push to main, and a call from the release workflow.
+# Every push, every pull request, and a call from the release workflow.
 on:
   push:
-    branches: [main]
+    branches: ["**", "!dependabot/**"]
   pull_request:
   workflow_call:
 

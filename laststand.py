@@ -4,8 +4,8 @@
 You have a token (or dollar) budget that is about to expire or run out.
 laststand scans a repo for free, builds candidate jobs, estimates what each one
 costs and how much it is worth for your goal, solves a knapsack to pick the
-best set, then drives `claude -p` to do the work on a throwaway git branch,
-re-planning after every job using the real spend.
+best set, then drives `claude -p` to do the work in a copy of the repo and on a
+branch of its own, re-planning after every job using the real spend.
 """
 from __future__ import annotations
 
