@@ -435,7 +435,7 @@ def test_who_presses_ctrl_c_again_gets_rid_of_a_git_that_hangs(repo, calib, monk
     r = run(repo, calib, edits("a", "b"), 1)
     assert time.monotonic() - began < 40 and r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
     [job] = r["jobs"]
-    assert job["status"].startswith("failed: git add failed: it was broken off (kept in out/")
+    assert job["status"].startswith("failed: git add failed: ") and "(kept in out/" in job["status"]
     assert kept_files(r, job) == {"w.py": "x = 1\n"} and r["spent"] == job["tokens"] > 0
 
 
@@ -709,6 +709,13 @@ def test_ctrl_c_while_nothing_is_being_run_ends_git_and_what_it_waits_for(repo, 
         getattr(laststand, ask)(repo, *more, "-c", f"alias.stuck=!echo $$ > '{child}'; exec sleep 60", "stuck")
     assert time.monotonic() - began < 20 and laststand.GIT_AT_WORK == []
     assert until(lambda: subprocess.run(["ps", "-p", child.read_text().strip()], capture_output=True).returncode)
+
+
+def test_what_git_has_started_can_outlive_it(repo):
+    """Such as a filter that hangs, on Windows: ending git does not always end that one, and it holds git's output."""
+    began = time.monotonic()
+    laststand.git(repo, "-c", "alias.leave=!sleep 15 &", "leave", check=True)
+    assert time.monotonic() - began < 10
 
 
 @pytest.mark.skipif(WINDOWS, reason="process groups are a POSIX idea")

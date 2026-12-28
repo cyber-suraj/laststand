@@ -389,20 +389,25 @@ def _git(root, *args: str, **env):
     """Raw git call. None when git itself cannot be run."""
     if not find_tool("git"):
         return None
+    # It prints into files. A pipe stays open until all that git has started is gone, and a filter that hangs
+    # can outlive the git that asked it.
+    text = dict(mode="w+", encoding="utf-8", errors="replace")
     try:
-        with subprocess.Popen(**_git_call(root, args, env), stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-            GIT_AT_WORK.append((p, time.monotonic()))
-            try:
-                while p.returncode is None:  # step by step: on Windows no signal gets in while Python waits
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        out, err = p.communicate(timeout=1)
-            finally:
-                GIT_AT_WORK.pop()
-                if p.returncode is None:  # Ctrl-C while nothing is being run
-                    signal_all(p, "SIGKILL")
+        with tempfile.TemporaryFile(**text) as out, tempfile.TemporaryFile(**text) as err:
+            with subprocess.Popen(**_git_call(root, args, env), stdout=out, stderr=err) as p:
+                GIT_AT_WORK.append((p, time.monotonic()))
+                try:
+                    while p.returncode is None:  # step by step: on Windows no signal gets in while Python waits
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            p.wait(1)
+                finally:
+                    GIT_AT_WORK.pop()
+                    if p.returncode is None:  # Ctrl-C while nothing is being run
+                        signal_all(p, "SIGKILL")
+            said = [stream.seek(0) or stream.read() for stream in (out, err)]
     except OSError:
         return None
-    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+    return subprocess.CompletedProcess(p.args, p.returncode, *said)
 
 
 def git_top(root, limit: int, *args: str, **env) -> str:
@@ -418,7 +423,7 @@ def git_top(root, limit: int, *args: str, **env) -> str:
 
 def git_failed(name: str, p) -> RuntimeError:
     """What git said about it, which can quote the settings and the file names of a repository."""
-    why = one_line(p.stderr)[:300] or "it was broken off" if p else "git not found"
+    why = one_line(p.stderr)[:300] or "it was broken off" if p else "it could not be started"
     return RuntimeError(f"git {name} failed: {why}")
 
 
