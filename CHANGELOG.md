@@ -10,16 +10,24 @@ settled.
 
 ### Added
 
+- **Your tests decide what lands.** `--test` names the command that runs them. Before anything is spent, they have to
+  pass on your last commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
+  job, together with all that has landed before. Work that fails is parked: you get it as a patch, with what the tests
+  have printed. Beware: they run what a model has just written, with your rights. That is
+  [not a sandbox](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
 - **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
   each in a copy of its own. In conserve mode it is still one after the other. A budget of five cents that took four
   minutes on the demo project now takes two.
 - The plan says how long the run will probably take.
+- The report and the last line of a run begin with what counts: how much of the work is verified, unverified or parked.
 
 ### Changed
 
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.
 - Every line about a job begins with its number.
+- Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
+  example because another job has changed the same lines, is `parked` instead of `failed`.
 - Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs.
 - If there is no way to save what a job has changed, its working copy is not deleted before the next run.
 

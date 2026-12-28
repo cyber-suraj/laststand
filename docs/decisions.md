@@ -72,3 +72,21 @@ So laststand asks git for the three versions of every file that two jobs have ch
 `git merge-file`, and writes the commit. Nothing that the repository names is started. The price is that it is simpler
 than a real merge: it does not follow renamed files, and any doubt is a conflict. That costs one job, whose changes
 are kept as a patch, and laststand avoids most of it by never giving two jobs the same file.
+
+## 9. laststand runs the tests, and they have to prove themselves first (2026-12-28)
+
+A job that says it is done can still have broken something. In a real run, 1 of 81 tests failed on the branch, although
+every job was reported as ok. Nothing judges such work better than the tests that a repository already has. But they run
+what a model has just written, and decision 1 keeps exactly that away from the jobs.
+
+So the tests are run by laststand and not by the job, once for each job, with a command that you have named and agreed
+to. The price: a job does not see that it has failed, and cannot repair it. That costs some jobs. An agent that can
+start the tests whenever it likes can also try things out until something gives way.
+
+Tests that never fail would be worse than none, because the report would call everything verified. This is easy to get
+without noticing, for example if they import an installed copy of the project. So before anything is spent, laststand
+breaks all source files in a copy, and does not start if the tests still pass. It takes one more run of the tests.
+
+They run on one job after the other, on top of all that has landed before. Testing several at once would be faster, but
+the result would be about a state that never lands. And there is no sandbox: one for Linux, macOS and Windows would be a
+project of its own, and a container that your command starts does it better.

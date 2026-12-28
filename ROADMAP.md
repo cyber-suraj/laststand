@@ -5,8 +5,9 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 ## 0.2: a run you can walk away from
 
-1. **Only tested work lands.** laststand runs your test command after each editing job, and drops work
-   that breaks it. At most 15 commits per run by default, because someone has to review them.
+1. **Only tested work lands, without being asked.** `--test` can do it already, if you name the command. laststand will
+   find that by itself, and show it in the plan. At most 15 commits per run by default, because someone has to review
+   them, and a last job that reviews them first.
 2. **Memory.** Jobs that were done, or wait for your review, are not bought again. Kinds of jobs whose work
    you keep count for more.
 3. **Your own kinds of jobs.** A `laststand.toml` describes them: a prompt, and a command that lists the
@@ -19,8 +20,8 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 - **`--allow-bash` and `--unsafe-writes`.** 0.1.0, which was never published, had both, and 0.1.1 dropped
   them without a deprecation period. They were for editing next to uncommitted work, which works since then,
-  and for running the tests, which is item 1 above. If a real need remains after 0.2, for example a job that must
-  run one specific command, it should come back as a list of allowed commands per kind of job, not as a
+  and for running the tests, which laststand itself does now. If a real need remains after 0.2, for example a job
+  that must run one specific command, it should come back as a list of allowed commands per kind of job, not as a
   switch that hands an unattended agent a shell.
 - **Other agents.** One function starts Claude Code. An adapter for another command line agent can sit next
   to it, once someone needs it and can test it.

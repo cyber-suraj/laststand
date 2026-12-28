@@ -21,11 +21,11 @@ commit per job, and a report.
   that would probably miss your deadline.
 - **Your files stay as they are.** Jobs work on a copy of your last commit, and their edits become commits
   on a branch of their own. They have no shell, and nothing is merged or pushed.
+- **Your tests decide what lands.** Name the command that runs them, and work that breaks them is set aside.
 
-**Status:** 0.1. It works on one repository at a time. Nothing checks the work yet, so read it before you
-merge. The next release brings a gate that lets only tested work through: see the
-[roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md). On GitHub, this page describes the
-`main` branch, which can be ahead of the last release: see the
+**Status:** 0.1. It works on one repository at a time, and work that passes your tests can still be wrong, so
+read it before you merge. The [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md) says what comes
+next. On GitHub, this page describes the `main` branch, which can be ahead of the last release: see the
 [changelog](https://github.com/d3vn0mi/laststand/blob/main/CHANGELOG.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
@@ -59,10 +59,12 @@ uv tool install laststand
 
 ```sh
 cd your-repository
-laststand scan                                                 # free: what could be done here
-laststand plan -b 2M -g "tests and bug fixes"                  # free: what 2M tokens would buy
-laststand run  -b 2M -g "tests and bug fixes" --deadline 45m   # shows the plan, asks, then spends
+laststand scan                                                    # free: what could be done here
+laststand plan -b 2M -g "tests and bug fixes"                     # free: what 2M tokens would buy
+laststand run  -b 2M -g "tests and bug fixes" --test "npm test"   # shows the plan, asks, then spends
 ```
+
+`--test` takes the command that runs your tests, whatever it is. Without it, nothing checks what the jobs change.
 
 This is a real run with a budget of five cents and two minutes, on a small demo project with a few bugs
 planted in it (shortened):
@@ -97,16 +99,16 @@ changes on branch laststand/20261228-042423  (git diff HEAD...laststand/20261228
 It took 104 seconds. The branch held eight commits: five bugs fixed, 84 tests that all pass, a README and a CI
 workflow. Three more jobs wrote a security audit, a code review and a dependency audit.
 
-Not every run ends that well. In a later one, a job fixed a bug that the new tests of another job had taken for
-granted, so 1 of 81 tests failed, although both jobs were reported as ok. Run your tests on the branch before you
-merge it. The next release does that for you.
+Without `--test`, not every run ends that well. In another one, a job fixed a bug that the new tests of a second job
+had taken for granted. Both were reported as ok, and 1 of 81 tests failed on the branch. With `--test`, the later of
+the two is parked: it stays off the branch, and you get its changes as a patch, with the name of the test that failed.
 
 | You want to | Run |
 |---|---|
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
 | Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
 | Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
-| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
+| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML" --test "make test"` |
 | Try everything without spending | `laststand run -b 2M --executor mock -y` |
 
 ## Options
@@ -119,6 +121,7 @@ merge it. The next release does that for you.
 | `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
 | `-t`, `--task` | One more job that writes a report. Repeatable. |
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
+| `--test` | The command that runs your tests, such as `'npm test'`. laststand runs it in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
@@ -128,7 +131,7 @@ merge it. The next release does that for you.
 | `-y`, `--yes` | Do not ask before spending. |
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
-stopped it, `2` it did not start, `130` you interrupted it.
+stopped it, `2` it did not start, for example because your tests fail already, `130` you interrupted it.
 
 ## How it decides
 
@@ -143,7 +146,9 @@ stopped it, `2` it did not start, `130` you interrupted it.
 5. **Run and plan again.** The best value for its cost goes first, and jobs that cannot get in each other's
    way run side by side. After each job it corrects its estimates with the real spend, and optimises again
    for what is left.
-6. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
+6. **Test.** With `--test`, your tests run on the work of each editing job, together with all that has landed
+   before. What passes lands on the branch. The rest is parked as a patch.
+7. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
 
 [How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
 and formulas, and [Decisions](https://github.com/d3vn0mi/laststand/blob/main/docs/decisions.md)
@@ -154,7 +159,7 @@ says why it is built this way.
 Jobs run unattended, so what they can reach is limited:
 
 - **No shell.** A job can read and search files, and an editing job can change them. It cannot run
-  commands, so it cannot run your tests either.
+  commands, not even your tests: laststand does that, if you say so.
 - **Nothing outside its copy of the repository.** Reads and writes elsewhere are refused, and so are
   changes to `.git` and `.claude`.
 - **No secret files.** `.env*`, `*.pem` and `*.key` are never read, nor included in the diff that a review
@@ -162,16 +167,23 @@ Jobs run unattended, so what they can reach is limited:
 - **Nothing of the repository's own runs.** Its Claude Code hooks, plugins and MCP servers are not
   started, and neither are its git hooks and the diff tools that its git settings name.
 
-Your own work is out of reach:
+**`--test` is the exception.** Your command runs the code of the repository and what a model has just written, with
+your rights and your network, as if you had run the tests of a stranger's pull request. So laststand only ever runs the
+command that you name, and only after you have said yes. It works in a copy, and variables that look like secrets are
+kept from it. That helps against accidents. It is no sandbox: code that means harm can read your files and send them
+away. If you would not run such a pull request on your machine, let your command
+[start a container](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+
+Your own work is out of reach of the jobs:
 
 - **Your checkout is never touched.** Jobs work in a git worktree in `~/.laststand`, made from your last
   commit. Your files, index, stash and branch stay exactly as they are, so you can go on working during a run.
 - **All edits are commits on `laststand/<timestamp>`.** They skip your git hooks and commit signing, so run
   your own checks before you merge.
 - **Failed work is set aside, not lost.** What a failed or interrupted job changed is saved as a patch next
-  to the report, and files that git does not take are copied there. The same goes for a job that has changed
-  lines which another one has changed meanwhile. Ctrl-C ends a run just as cleanly, and so does closing the
-  terminal on Linux and macOS.
+  to the report, and files that git does not take are copied there. The same goes for work that fails your tests,
+  or that has changed lines which another job has changed meanwhile. Ctrl-C ends a run just as cleanly, and so does
+  closing the terminal on Linux and macOS.
 - **Without git, nothing is edited.** Outside a repository, or before its first commit, only jobs that write
   reports run.
 
@@ -183,9 +195,9 @@ And your budget has a limit that holds:
 - **An outage, a usage limit or a rejected login stops the run**, and so does paid usage beyond your plan.
 - **What a model proposes, you read first.** Jobs that `--smart` adds are shown with their full prompt.
 
-What it does not do: it cannot tell you that a change is right. Read the branch before you merge it, and
-before you push it. A CI workflow that a job has changed may run as soon as it is on GitHub, with the
-rights of your repository.
+What it does not do: it cannot tell you that a change is right. Tests only notice what they check, and a job can
+change those too. Read the branch before you merge it, and before you push it. A CI workflow that a job has changed
+may run as soon as it is on GitHub, with the rights of your repository.
 
 [SECURITY.md](https://github.com/d3vn0mi/laststand/blob/main/SECURITY.md) lists what counts as a
 vulnerability, and how to report one.
@@ -210,7 +222,7 @@ half as much as Opus, Haiku a fortieth.
 - Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
   ignores, such as installed packages. Only the review job is shown what you have not committed yet.
 - It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
-- Nothing runs your tests on the result.
+- It does not find your test command by itself. Without `--test`, nothing checks what the jobs change.
 - What a job is worth is a rough score to rank jobs, not a measurement.
 - The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
   [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).
