@@ -346,11 +346,11 @@ def parse_duration(text: str) -> float:
 
 
 @functools.cache
-def find_tool(name: str) -> str | None:
+def find_tool(name: str, path: tuple = ()) -> str | None:
     """Full path of a program on PATH. Relative PATH entries and the current directory, which
     Windows searches first, do not count: a hostile repository could ship its own `git`."""
     endings = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";") if WINDOWS else [""]
-    for folder in filter(os.path.isabs, os.get_exec_path()):
+    for folder in filter(os.path.isabs, path or os.get_exec_path()):
         for ending in endings:
             path = os.path.join(folder, name + ending)
             if os.path.isfile(path) and os.access(path, os.X_OK):
@@ -538,13 +538,15 @@ def _git_can_protect(root) -> bool:
     return _git(root, "check-ignore", "-q", ".").returncode != 0
 
 
+def is_foreign(rel: str) -> bool:
+    """Whether a file lies among build output or other people's code, or in a hidden folder."""
+    return any(d in SKIP_DIRS or d.startswith(".") for d in rel.split("/")[:-1])
+
+
 def _candidate_files(root: Path, listed: list | None):
     """Files worth looking at: those that git listed, or else all below this folder."""
     if listed is not None:
-        for rel in sorted(set(listed)):
-            dirs = rel.split("/")[:-1]
-            if rel and not any(d in SKIP_DIRS or d.startswith(".") for d in dirs):
-                yield root / rel
+        yield from (root / rel for rel in sorted(set(listed)) if rel and not is_foreign(rel))
         return
     for dp, dns, fns in os.walk(root):
         dns[:] = sorted(d for d in dns if d not in SKIP_DIRS and not d.startswith("."))
@@ -1392,15 +1394,18 @@ class Worktree:
 # Environment variables that the tests do not get, going by their names or by a password in their value: they run
 # code that a model has just written.
 PRIVATE = re.compile(r"^(anthropic|claude|laststand|git_config_(count|key|value|param)|(bw|op)_session|bundle_\w+__)"
-                     r"|key|token|secret|(?<!com)pass(w|phrase|_|$)|_pwd|(^|_)pw$|credential|auth(?!or(_|ity|$))|dsn"
-                     r"|webhook|cookie|jwt|connection_?string|(^|_)pat(_|$)", re.I)
+                     r"|key|token|secret|(?<!com)pass(w|phrase|_|$)|_pwd|(^|_)pw$|creds|credential|auth(?!or(_|ity|$))"
+                     r"|dsn|webhook|cookie|jwt|connection_?string|(^|_)pat(_|$)", re.I)
 HAS_PASSWORD = re.compile(r"https?://[^/\s@]+@|://[^/\s@]*:(?!\d+/)[^\s@]+@|bearer "
                           r"|(password|pwd|key|token|secret|\bsig)=", re.I)
 PATIENCE = 120  # seconds that git gets to clean up after the tests: they can leave something that it waits for
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
-DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",), "Gemfile": ("vendor", ".bundle")}
+DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",),
+                "Gemfile": ("vendor/bundle", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
 KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
+# No job is about these, but tests can be.
+BREAKABLE = CODE_EXT | {".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".ex", ".exs", ".dart"}
 # What goes into a file to break it. PHP would only print it if it did not begin like that. And a shell goes on after an
 # error in a script that it loads: without the variables from there, `rm -r "$folder/"` can mean the whole disk.
 BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
@@ -1409,7 +1414,7 @@ BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
 TEST_SETUP_RE = re.compile(
     r"(^|/)(package\.json|composer\.json|(gnu)?makefile|justfile|rakefile|cmakelists\.txt|cargo\.toml|pom\.xml"
     r"|phpunit\.xml(\.dist)?|pyproject\.toml|\.?(tox|pytest)\.(ini|toml)|\.\w+rc(\.\w+)?|\.rspec"
-    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+"
+    r"|(conftest|noxfile|manage|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+"
     r"|([^/]+[._-])?setup\.(?!(?:md|rst|txt|adoc|html?)$)\w+"
     r"|[^/]+\.(mk|gradle|gradle\.kts|config\.\w+|conf\.\w+|bat|cmd|exe))$", re.I)
 
@@ -1417,7 +1422,7 @@ TEST_SETUP_RE = re.compile(
 def can_break(path: str) -> bool:
     """Whether tests that look at this file must fail once it is broken. Settings do not count: without those, tests
     fail that never look at the code."""
-    return Path(path).suffix.lower() in CODE_EXT and not TEST_SETUP_RE.search(path)
+    return Path(path).suffix.lower() in BREAKABLE and not TEST_SETUP_RE.search(path)
 
 
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
@@ -1427,8 +1432,35 @@ OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the 
 FLOOD = 100_000_000  # bytes that they may print
 
 
-def test_env(root: Path, folder: Path) -> tuple[dict, list]:
-    """The environment for tests in a copy of the repository, and the names of what was left out of it.
+def site_packages(path: tuple) -> list:
+    """Where the Python that is first on this PATH keeps installed packages. There are too many kinds of environments to
+    guess that, so it is asked. With -I it loads nothing from the current folder, nor from where variables lead."""
+    ask = "import site; print(*site.getsitepackages(), site.getusersitepackages(), sep='\\n')"
+    places: dict = {}
+    for tool in filter(None, (find_tool(name, path) for name in ("python", "python3"))):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            said = subprocess.run([tool, "-I", "-c", ask], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                  encoding="utf-8", errors="replace").stdout
+            places.update(dict.fromkeys(said.splitlines()))
+    return [Path(place) for place in places if os.path.isdir(place)]
+
+
+def led_to(packages: list, top: Path) -> list:
+    """The folders of a repository in which an environment finds packages. `pip install -e` and `uv sync` leave notes
+    there: a path on a line of its own, or a program with the paths in it."""
+    found: dict = {}
+    for note in (note for place in packages for kind in ("*.pth", "__editable__*.py") for note in place.glob(kind)):
+        text = note.read_text(encoding="utf-8", errors="replace").replace("\\\\", "\\") if note.is_file() else ""
+        for place in filter(os.path.isabs, re.split(r"[\r\n'\"]+", text)):
+            if os.path.isdir(place) and Path(place).resolve().is_relative_to(top):
+                # A program names the packages one by one, and not the folder that they are in.
+                found[Path(place).parent if os.path.isfile(os.path.join(place, "__init__.py")) else place] = None
+    return list(found)
+
+
+def test_env(root: Path, copy: Worktree) -> tuple[dict, list, list]:
+    """The environment for tests in a copy of the repository, the names of what was left out of it, and the folders with
+    the packages that are installed.
 
     A project that is installed with `pip install -e` is one that Python finds in the user's checkout, where all is
     well whatever a job has done. So the copy comes first."""
@@ -1442,23 +1474,28 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
             path.insert(0, str(venv / ("Scripts" if WINDOWS else "bin")))
             env["VIRTUAL_ENV"] = str(venv)
             break
+    top, packages = Path(git(root, "rev-parse", "--show-toplevel", check=True)).resolve(), site_packages(tuple(path))
+    places = [copy.folder / "src", copy.folder]
+    for place in (*led_to(packages, top), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))):
+        real = Path(place).resolve() if os.path.isabs(place) else None
+        places.append(copy.path / real.relative_to(top) if real and real.is_relative_to(top) else place)
     # Python does not even start if it finds the `types` of the project before its own.
-    python = [str(place) for place in (folder / "src", folder)
-              if not any((place / f"{name}.py").exists() or (place / name / "__init__.py").exists()
-                         for name in sys.stdlib_module_names)]
-    python += filter(None, [env.get("PYTHONPATH")])
+    python = [str(place) for place in dict.fromkeys(places)
+              if not any(os.path.exists(os.path.join(place, name))
+                         for module in sys.stdlib_module_names for name in (f"{module}.py", f"{module}/__init__.py"))]
     return {**env, "PATH": os.pathsep.join(path), "PYTHONPATH": os.pathsep.join(python),
             "PYTHONDONTWRITEBYTECODE": "1",  # the virtual environment is the user's, and stays as it is
-            "CI": "true"}, left_out  # some tools wait for further changes after the tests, unless they see this
+            "CI": "true"}, left_out, packages  # some tools wait for further changes unless they see that last one
 
 
 @dataclass
 class Trial:
     """What one run of the tests has brought."""
-    why: str  # they have not passed. "" if they have
-    said: str  # the end of what they have printed
-    seconds: float
-    cut: bool  # we have ended them
+    why: str = ""  # they have not passed. "" if they have
+    said: str = ""  # the end of what they have printed
+    seconds: float = 0.0
+    cut: bool = False  # we have ended them
+    none: bool = False  # nobody knows whether they would pass, for the reason given above
     alone: bool = False  # they do not pass without the work of that job either
     doubt: str = ""  # they do, but why that may say little about it
     more: float = 0.0  # seconds that it has taken to find that out
@@ -1467,20 +1504,29 @@ class Trial:
 class Bench:
     """A copy of the repository in which the tests of the user run, on one commit after the other."""
 
-    def __init__(self, command: str, root: Path, place: Path, commit: str):
-        self.command, self.root, self.place = command, root, place
+    def __init__(self, command: str, root: Path, place: Path, commit: str, limit, ended):
+        """limit() says how many seconds the tests may take now, and ended() why nobody waits for them any more."""
+        self.command, self.root, self.place, self.limit, self.ended = command, root, place, limit, ended
+        self.copy = None
         self.move(commit)
 
     def move(self, commit: str) -> None:
         """Into a new copy."""
-        self.copy = Worktree(self.root, self.place, commit)
-        self.env, self.left_out = test_env(self.root, self.copy.folder)
+        old, self.copy = self.copy, Worktree(self.root, self.place, commit)
+        if old:
+            drop_worktree(self.root, old.path)
+        self.env, self.left_out, self.packages = test_env(self.root, self.copy)
         self.spoilt = True  # the dependencies have to be copied, again if need be
         self.lost = False  # this copy cannot be used any more
 
     def furnish(self) -> None:
         """Copy the installed dependencies from the checkout. A link would be quicker, but the command may install or
         generate something, and through a link that would change the user's files."""
+        def copy(source, target):
+            if why := self.ended():
+                raise RuntimeError(why)  # an OSError would only be about this file, and there can be 100,000 of them
+            shutil.copy2(source, target)
+
         top = Path(git(self.root, "rev-parse", "--show-toplevel", check=True)).resolve()
         manifests = git(top, "ls-files", "-z", "--", *(f":(glob)**/{name}" for name in DEPENDENCIES), check=True)
         for manifest in map(Path, filter(None, manifests.split("\0"))):
@@ -1488,36 +1534,42 @@ class Bench:
                 source, target = top / manifest.parent / name, self.copy.path / manifest.parent / name
                 if (source.is_dir() and source.resolve().is_relative_to(top)
                         and not target.exists() and self.copy.inside(target.parent)):
-                    shutil.copytree(source, target, symlinks=True, ignore=junctions, copy_function=unless_interrupted)
+                    try:
+                        shutil.copytree(source, target, symlinks=True, ignore=junctions, copy_function=copy)
+                    except shutil.Error as e:
+                        raise RuntimeError(f"cannot copy {name}: {e.args[0][0][2]}") from None
 
-    def tidy(self, commit: str) -> None:
-        """What the tests have left behind must not help or harm other work, unless they have passed with it. Where
-        they had to be ended, something can still be at work: a container outlives the program that has started it.
-        And `git reset` cannot undo all that they can do."""
-        try:
-            if self.lost:
-                raise RuntimeError("the tests were ended in there")
-            self.copy.reset(commit, () if self.spoilt else KEPT)
-        except RuntimeError:
-            if HURRY:
-                raise
-            old = self.copy
-            self.move(commit)
-            drop_worktree(self.root, old.path)
-            self.copy.reset(commit)
+    def there(self, paths) -> tuple:
+        """Those of these files that the copy has and that are not empty: in the others, there is nothing to look at."""
+        return tuple(path for path in paths
+                     if self.copy.has(file := self.copy.path / path) and file.stat().st_size)
 
-    def run(self, commit: str, limit: float, live: Live, broken: tuple = (), tell=None) -> Trial:
-        """Run the tests on a commit, or on one with these files broken: paths as git names them. `tell` gets a line
-        about it once a minute."""
-        self.copy.patience = min(PATIENCE, limit)
-        self.tidy(commit)
+    def prepare(self, commit: str, broken: tuple) -> None:
+        """A clean copy of a commit, with the dependencies, and with these files broken: paths as git names them."""
+        self.copy.patience = min(PATIENCE, self.limit())
+        # What the tests have left behind must not help or harm other work, unless they have passed with it.
+        self.copy.reset(commit, () if self.spoilt else KEPT)
         if self.spoilt:
             self.furnish()
         self.spoilt = not broken
-        for path in map(self.copy.path.joinpath, broken):
-            if self.copy.has(path):
-                path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
-        began = time.monotonic()
+        for path in map(self.copy.path.joinpath, self.there(broken)):
+            path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
+
+    def run(self, commit: str, live: Live, broken: tuple = (), tell=None) -> Trial:
+        """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
+        for last in (False, True):
+            try:
+                if self.lost:
+                    self.move(commit)
+                self.prepare(commit, broken)
+                break
+            except (RuntimeError, OSError) as e:
+                # `git reset` cannot undo all that tests can do to a copy, and the user may change a dependency while
+                # it is copied. So this gets a second chance, in a new copy.
+                self.lost = True
+                if last or self.ended():
+                    return Trial(self.ended() or one_line(str(e))[:300], none=True)
+        began, limit = time.monotonic(), self.limit()
         with scratch_file() as out:  # not a pipe: a server that a test has left behind would keep that open
             with subprocess.Popen(self.command, shell=True, cwd=self.copy.folder, env=self.env,
                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **OWN_GROUP) as p:
@@ -1526,8 +1578,8 @@ class Bench:
                     while p.poll() is None:
                         with contextlib.suppress(subprocess.TimeoutExpired):
                             p.wait(1)
-                        if HURRY:
-                            live.stop("interrupted")
+                        if why := self.ended():
+                            live.stop(why)
                         elif time.monotonic() - began > limit:
                             live.stop(f"stopped after {limit:.0f}s")
                         elif os.fstat(out.fileno()).st_size > FLOOD:
@@ -1541,30 +1593,23 @@ class Bench:
             out.seek(max(0, out.seek(0, os.SEEK_END) - OUTPUT_LIMIT))
             said = printable(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.read().decode("utf-8", "replace")))
         why = live.stopped
-        self.lost = bool(why)
+        self.lost = bool(why)  # something can still be at work in there: a container outlives what has started it
         if p.returncode and not why:
             why = next((one_line(line[0])[:150] for r in FAILED_RES if (line := r.search(said))),
                        f"exit code {p.returncode}")
         if not why:
             self.spoilt = False
-        return Trial(why, said, seconds, bool(live.stopped))
+        end = self.ended() if live.stopped else ""
+        return Trial(end or why, said, seconds, bool(live.stopped), bool(end))
 
     def installed_in(self) -> str:
-        """The virtual environment of the user's into which the command has installed this copy, or ""."""
-        venv = self.env.get("VIRTUAL_ENV", "")
+        """Where the command has installed this copy for the user, or ""."""
         mark = f"{self.place.parent.name[-8:]}/{self.place.name}/"  # written the same everywhere, unlike the rest of it
-        for packages in ("lib/python*/site-packages", "Lib/site-packages"):
-            for origin in Path(venv).glob(f"{packages}/*.dist-info/direct_url.json") if venv else ():
+        for place in self.packages:
+            for origin in place.glob("*.dist-info/direct_url.json"):
                 if origin.is_file() and mark in origin.read_text(encoding="utf-8", errors="replace"):
-                    return venv
+                    return str(place)
         return ""
-
-
-def unless_interrupted(source, target) -> None:
-    """Copy a file. There can be 100,000 of them."""
-    if HURRY:
-        raise InterruptedError("interrupted")
-    shutil.copy2(source, target)
 
 
 def junctions(folder, names: list) -> list:
@@ -1797,13 +1842,13 @@ class Run:
         the work of all jobs together: two can pass them one by one, and fail them together."""
         while self.queue and not self.queue[0].future:
             job = self.queue[0]
-            if self.bench and (end := self.ended()):
-                self.settle(job, f"parked: no test result ({end})", "parked")
-                continue
             try:
                 if not job.landed:
                     job.commit = job.copy.commit(f"laststand: {job.task.title}", self.tip)
                     if job.commit and self.bench:
+                        if end := self.ended():
+                            self.settle(job, f"parked: no test result ({end})", "parked")
+                            continue
                         self.say(f"  [{job.number}] now the tests, with its work and all that has landed before")
                         job.live = Live(testing=True)
                         job.future = self.pool.submit(self.try_out, job)
@@ -1821,7 +1866,7 @@ class Run:
         """git would refuse the next one just the same, unless the user has broken it off."""
         self.look()
         self.no_more_edits("their work could not be committed either")
-        self.settle(job, f"parked: {why}", "parked")
+        self.settle(job, f"parked: {one_line(str(why))[:300]}", "parked")
 
     def no_more_edits(self, why: str) -> None:
         dropped = [] if self.stop else [t for t in self.pending.values() if t.write]
@@ -1839,41 +1884,57 @@ class Run:
         limit = 3 * self.longest + 60 if self.longest else self.task_timeout
         return limit if self.deadline is None else min(limit, self.deadline - time.time())
 
+    def decides(self, path: str) -> bool:
+        """Whether this file decides what the tests say, but is not one of them: a setting that commonly does, or
+        something that the command names."""
+        words = re.split(r"[\s'\"=;&|()<>]+", self.s.test.replace("\\", "/"))
+        return bool(TEST_SETUP_RE.search(path)) or not is_test_path(path) and any(
+            f"/{path}".endswith(f"/{word.removeprefix('./')}") for word in words if word.strip("./"))
+
+    def sources(self) -> tuple:
+        """The source files of the last commit, as git names them. Those that decide what the tests say only count if
+        there are no others: without what starts them, any tests fail, also some that never can."""
+        listed = git(self.root, "ls-tree", "-r", "--name-only", "-z", self.s.base, "./", check=True).split("\0")
+        code = [path for path in listed if can_break(path) and not (is_test_path(path) or is_foreign(path))]
+        here = git(self.root, "rev-parse", "--show-prefix")
+        return tuple(here + path for path in [path for path in code if not self.decides(path)] or code)
+
     def set_up_tests(self) -> None:
-        """Before anything is spent, the tests have to show that they can tell good work from bad: they pass on the
-        last commit, and fail once the code is broken."""
-        base, problem, advice = self.s.base, "", ""
+        """Before the first job, the tests have to show that they can tell good work from bad: they pass on the last
+        commit, and fail once the code is broken."""
         self.say(f"first the tests, on a copy of your last commit: {one_line(self.s.test)}")
-        code = [f.path for f in self.s.code if can_break(f.path)]
+        problem, advice, code, place, proof = "", "", (), "", Trial()
         try:
-            self.bench = Bench(self.s.test, self.root, self.state / "bench", base)
-            trial = self.bench.run(base, self.test_limit(), Live(testing=True), tell=self.say)
-            self.longest = self.latest = trial.seconds
-            if trial.why:
-                problem = f"the tests do not pass on your last commit ({trial.why})"
-                advice = ("What git ignores is not in the copy, except for the dependencies in "
-                          f"{', '.join(sorted({name for names in DEPENDENCIES.values() for name in names}))}. ")
-                if self.bench.left_out:
-                    advice += ("These variables were kept from the tests, because they look like secrets: "
-                               f"{', '.join(self.bench.left_out)}. ")
-            elif venv := self.bench.installed_in():
-                problem = f"the command installs the copy into {venv}"
-                advice = "Install your checkout there again. The command must run the tests, and install nothing. "
-            elif code:
-                place = self.bench.copy.folder.relative_to(self.bench.copy.path)
-                broken = tuple((place / path).as_posix() for path in code)
-                trial = self.bench.run(base, self.test_limit(), Live(testing=True), broken, tell=self.say)
-                self.latest += trial.seconds
-                if not trial.why:
-                    problem = "the tests pass even with broken code, so they cannot tell good work from bad"
-                    advice = (f"{len(code)} source files were broken on purpose, and nothing has failed. Do the tests "
-                              f"look at an installed copy of the project, or at nothing at all? ")
+            self.bench = Bench(self.s.test, self.root, self.state / "bench", self.s.base, self.test_limit, self.ended)
+            trial = self.bench.run(self.s.base, Live(testing=True), tell=self.say)
+            self.longest, code, place = trial.seconds, self.sources(), self.bench.installed_in()
+            if code and not (trial.why or place):
+                proof = self.bench.run(self.s.base, Live(testing=True), code, tell=self.say)
         except (RuntimeError, OSError) as e:
-            if not HURRY:
-                self.no_more(f"stopped: {one_line(str(e))[:300]}", 1)
+            trial = Trial(one_line(str(e))[:300], none=True)
         self.look()
+        for failed in (t for t in (trial, proof) if t.none):
+            self.no_more(f"stopped before the first job: {failed.why}", 1)
         if self.stop:
             return
+        self.latest = trial.seconds + proof.seconds
+        if place:
+            problem = f"the command installs the copy into {place}"
+            advice = "Install your checkout there again. The command must run the tests, and install nothing. "
+        elif trial.cut:
+            problem = f"the tests have not ended on your last commit ({trial.why})"
+            advice = "--task-timeout says how long they may take the first time. "
+        elif trial.why:
+            problem = f"the tests do not pass on your last commit ({trial.why})"
+            advice = ("What git ignores is not in the copy, except for the dependencies in "
+                      f"{', '.join(sorted({name for names in DEPENDENCIES.values() for name in names}))}. ")
+            if self.bench.left_out:
+                advice += ("These variables were kept from the tests, because they look like secrets: "
+                           f"{', '.join(self.bench.left_out)}. ")
+        elif code and not proof.why:
+            trial, problem = proof, "the tests pass even with broken code, so they cannot tell good work from bad"
+            advice = (f"{len(code)} source files were broken on purpose, and nothing has failed. Do the tests look at "
+                      "an installed copy of the project, or at nothing at all? ")
         if not problem:
             self.say(f"they pass, in {self.longest:.0f}s, and fail once the code is broken. So they can judge the jobs"
                      if code else "they pass. laststand knows no source file here, so nobody has checked whether they "
@@ -1887,61 +1948,67 @@ class Run:
     def try_out(self, job: Job) -> Trial:
         """In a thread: test what a job has made. If the one before has failed as well, also test what has landed
         without it: tests can begin to fail by themselves, and then every other job would be paid for in vain."""
-        trial = self.bench.run(job.commit, self.test_limit(), job.live)
-        if not trial.why:
-            trial.doubt = self.doubt(job, trial)
-        elif self.red:
-            job.live = Live(testing=True)
-            if not self.ended():
-                trial.alone = bool(self.bench.run(self.tip, self.test_limit(), job.live).why) and not self.ended()
-        return trial
+        try:
+            trial = self.bench.run(job.commit, job.live)
+            if not trial.why:
+                trial.doubt = self.doubt(job, trial)
+            elif self.red and not (trial.none or self.ended()):
+                job.live = Live(testing=True)
+                again = self.bench.run(self.tip, job.live)
+                trial.alone = bool(again.why) and not again.none
+            return trial
+        except (RuntimeError, OSError) as e:
+            return Trial(one_line(str(e))[:300], none=True)
 
     def doubt(self, job: Job, trial: Trial) -> str:
         """The tests pass with what a job has made. Why that may say little about it, or "". The job may have taken
         something out of the tests, or changed how they are run. Or they do not look at it at all: then they still pass
         once it is broken."""
-        copy = self.bench.copy
         changes = git(self.root, "diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, job.commit,
                       check=True).split("\0")
         changed = [(path, gone != "0") for _, gone, path in (change.split("\t", 2) for change in changes if change)]
-        if judges := [path for path, gone in changed if gone and is_test_path(path) or TEST_SETUP_RE.search(path)]:
+        if judges := [path for path, gone in changed if gone and is_test_path(path) or self.decides(path)]:
             return f", but look at its changes to {some(judges)}: they decide what the tests say"
         code = [path for path, _ in changed if can_break(path)]
         code = [path for path in code if not is_test_path(path)] or code
-        if broken := tuple(path for path in code if copy.has(copy.path / path)):
+        if (broken := self.bench.there(code)) and not self.ended():
             job.live = Live(testing=True)
-            if not self.ended():
-                again = self.bench.run(job.commit, self.test_limit(), job.live, broken)
-                trial.more = again.seconds
-                if not again.why:
-                    return f", but they do not look at {some(code)}"
-                if not self.ended():
-                    return ""
+            again = self.bench.run(job.commit, job.live, broken)
+            trial.more = again.seconds
+            if not again.why:
+                return f", but they do not look at {some(broken)}"
+            if not again.none:
+                return ""
         return f", but laststand cannot tell whether they look at {some(code or [path for path, _ in changed])}"
 
     def judge(self, job: Job) -> None:
         """The tests have looked at what a job has made, together with all that has landed before."""
-        try:
-            trial = job.future.result()
-            if not (trial.why or job.landed):
+        trial = job.future.result()
+        if not (trial.why or job.landed):
+            try:
                 self.publish(job.commit)
-                job.landed = "unverified" if trial.doubt else "verified"
-        except (RuntimeError, OSError) as e:
-            return self.refused(job, e)
+            except RuntimeError as e:
+                return self.refused(job, e)
+            job.landed = "unverified" if trial.doubt else "verified"
         if job.landed:
             self.red, self.latest, self.longest = (False, trial.seconds + trial.more,
                                                    max(self.longest, trial.seconds))
             return self.settle(job, f"ok (committed, tests pass{trial.doubt})", job.landed)
-        if trial.cut and (end := self.ended()):
-            why = f"no test result ({end})"
+        if trial.none:
+            why = f"no test result ({trial.why})"
+            if not self.ended():  # not even in a new copy
+                self.no_more_edits("their work could not be tested either")
         elif trial.alone:
             why = f"the tests have begun to fail without it as well: {trial.why}"
             self.no_more_edits("the tests have begun to fail without any new work as well")
         else:
             why, self.red = f"the tests fail with it: {trial.why}", not self.red
-        output = self.state / "out" / f"{self.stamp}-{job.task.id}-tests.txt"
-        output.write_text(trial.said, encoding="utf-8")
-        self.settle(job, f"parked: {why} (what they print: out/{output.name})", "parked")
+            self.latest = max(self.latest, self.longest)  # the next ones have to start from scratch
+        if trial.said:
+            output = self.state / "out" / f"{self.stamp}-{job.task.id}-tests.txt"
+            output.write_text(trial.said, encoding="utf-8")
+            why += f" (what they print: out/{output.name})"
+        self.settle(job, f"parked: {why}", "parked")
 
     def settle(self, job: Job, status: str, verdict: str) -> None:
         """The last word about a job. Its copy is free for another one."""

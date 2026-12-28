@@ -10,8 +10,8 @@ settled.
 
 ### Added
 
-- **Your tests decide what lands.** `--test` names the command that runs them. Before anything is spent, they have to
-  pass on your last commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
+- **Your tests decide what lands.** `--test` names the command that runs them. Before the first job, they have to pass
+  on your last commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
   job, together with all that has landed before. Work that fails is parked: you get it as a patch, with what the tests
   have printed. Work that passes is called verified only if the tests also notice it when the code that has changed is
   broken. Beware: they run what a model has just written, with your rights. That is

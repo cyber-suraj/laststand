@@ -150,12 +150,17 @@ the one before, which is why conserve mode does that.
 ### Tested
 
 `--test` names the command that runs your tests, such as `npm test`, `pytest -q` or `make check`. laststand gives it to
-your shell, in a copy of the repository that is only for this. It has to fit on one line.
+`sh`, or to `cmd` on Windows, in a copy of the repository that is only for this. It has to fit on one line.
 
-**First the tests have to prove themselves**, before anything is spent. They must pass on your last commit. Then
-laststand breaks every source file in that copy, and they must fail. If they pass all the same, they cannot tell good
-work from bad. Often they look at an installed version of the project, and not at the files next to them. In both cases
-no job starts: the run ends with exit code 2, the last lines that the tests have printed, and a hint.
+**First the tests have to prove themselves**, before any job starts. (With `--smart`, a model has been asked by then.)
+They must pass on your last commit, within the time that `--task-timeout` sets. Then laststand breaks the source files
+in that copy, and they must fail. If they pass all the same, they cannot tell good work from bad. Often they look at an
+installed version of the project, and not at the files next to them. In both cases no job starts: the run ends with exit
+code 2, the last lines that the tests have printed, and a hint.
+
+The tests themselves stay whole, and so does what commonly decides how they are run, or is named in your command:
+without that, any tests would fail. laststand does not know what a Makefile starts. If a script there hides that the
+tests have failed, nobody notices.
 
 For your tests this is as if somebody had made a typing error in every file. Most just fail. A careless script could go
 on, and delete `"$folder"/*` although nobody has set `$folder`. So laststand breaks shell scripts in a way that also
@@ -170,6 +175,7 @@ the tests always see everything together. Two jobs can each pass them alone, and
 | fail | is *parked*: kept as a patch next to the report. The status names the first thing that has failed, and says where to find what the tests have printed |
 | take more than three times as long as usual, plus a minute, or print more than 100 MB | is parked too |
 | are cut off by the deadline, by Ctrl-C or by a crash | is parked too, without a result |
+| cannot be run at all, not even in a new copy, for example because the disk is full | is parked without a result, and no other editing job starts |
 
 Other jobs go on meanwhile, but none on the same file. With a deadline, an editing job only starts if there is time left
 for its tests as well.
@@ -184,29 +190,30 @@ the job has changed several files. All other work that lands is *unverified*, an
 - The tests pass all the same. They never look at that code. Or the job has only written tests, and nothing runs them.
 - laststand cannot tell. The job has changed something else than code, such as a README or a CI workflow, or it has only
   removed code. Or there was no time left for the second run.
-- The job has changed what judges it: it has taken lines out of existing tests, or has changed a file that commonly
-  decides how they are run, such as `package.json` or `conftest.py`. There are more such files than any list has, so do
-  not rely on this one.
+- The job has changed what judges it: it has taken lines out of existing tests, or has changed a file that your command
+  names, or one that commonly decides how they are run, such as `package.json` or `conftest.py`. There are more such
+  files than any list has, so do not rely on this one.
 
 Even *verified* does not say that the work is right: no test checks everything. In a compiled language it says less
 than elsewhere, because broken code already fails to compile, whether a test looks at it or not.
 
 **What the copy contains.** Your last commit with the work of the jobs. Of the files that git ignores, only
-installed dependencies are copied there: `node_modules` next to a `package.json`, `vendor` next to a `composer.json`
-or a `Gemfile`, and `.bundle`. What the tests leave behind is removed before the next job, except for folders in
-which tools keep their results to save time, such as `target`, `build` or `node_modules`. Those stay as long as the
-tests pass. After tests that had to be stopped, the next ones get a new copy. If your tests need anything else that git
-ignores, let the command make it: `--test 'cp ~/shop/test.ini . && make test'`.
+installed dependencies are copied there: `node_modules` next to a `package.json`, `vendor` next to a `composer.json`,
+and `vendor/bundle` and `.bundle` next to a `Gemfile`. What the tests leave behind is removed before the next job,
+except for folders in which tools keep their results to save time, such as `target`, `build` or `node_modules`. Those
+stay as long as the tests pass. After tests that had to be stopped, the next ones get a new copy. If your tests need
+anything else that git ignores, let the command make it: `--test 'cp ~/shop/test.ini . && make test'`.
 
 **What it shares with your checkout.** The copy is a git worktree. So it has the same branches, tags, stashes, settings
 and remotes, and a test that changes those with git changes yours.
 
 **Python projects** use the virtual environment in `.venv` or `venv` of your checkout, if there is one and git does not
-track it. It is the same one and not a copy, so what a test installs there stays. Python finds the project in the copy
-first, even if it is installed with `pip install -e`. The command must not install the project itself: that would lead
-your own environment to the copy, which is deleted at the end. If it does so anyway, the run does not start. And if the
-project has a module at the top that is named like one of Python's own, such as `types.py`, Python looks there last, as
-it does without laststand.
+track it, or else the `python` that your terminal would use. It is the same one and not a copy, so what a test installs
+there stays. Python finds the project in the copy first, even if it is installed with `pip install -e`. The same goes
+for the other packages of a workspace, as `uv sync` installs them. The command must not install the project itself: that
+would lead your own environment to the copy, which is deleted at the end. If it does so anyway, no job starts, and you
+have to install your checkout there again. And if the project has a module at the top that is named like one of Python's
+own, such as `types.py`, Python looks there last, as it does without laststand.
 
 **Variables.** The command gets your environment, without variables that look like secrets: those with a name such as
 `..._TOKEN`, `..._KEY` or `..._PASSWORD`, those with a password in their value, as in
@@ -227,8 +234,8 @@ their container until they are done, but nothing uses that copy any more. git do
 history of your repository is not part of the copy. If the program that starts the container is written in Python, as
 `podman-compose` is, put `env -u PYTHONPATH` in front: it would load modules from the copy otherwise.
 
-On Windows the shell is `cmd`, links between packages in `node_modules` are not copied, and a program that the tests
-leave running is not ended.
+On Windows, links between packages in `node_modules` are not copied, and a program that the tests leave running is not
+ended.
 
 ## Sessions
 

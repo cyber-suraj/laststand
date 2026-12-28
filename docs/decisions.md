@@ -84,8 +84,8 @@ to. The price: a job does not see that it has failed, and cannot repair it. That
 start the tests whenever it likes can also try things out until something gives way.
 
 Tests that never fail would be worse than none, because the report would call everything verified. This is easy to get
-without noticing, for example if they import an installed copy of the project. So before anything is spent, laststand
-breaks all source files in a copy, and does not start if the tests still pass. It takes one more run of the tests.
+without noticing, for example if they import an installed copy of the project. So before the first job, laststand
+breaks the source files in a copy, and does not go on if the tests still pass. It takes one more run of the tests.
 
 The same goes for each job. Most repositories have code that no test looks at, and there the tests pass with any
 change. So once they have passed, laststand breaks the code that the job has changed, and runs them again. Only if they
