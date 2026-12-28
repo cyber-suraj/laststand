@@ -1427,3 +1427,40 @@ def test_a_file_renamed_to_a_secret_name_does_not_leave_its_old_content_in_the_d
         sh(repo, "commit", "-q", "-am", "hide the settings")
     [review] = [t for t in build_tasks(scan(repo)) if t.kind == "review"]
     assert "visible = 1" in review.prompt and "settings.txt" in review.prompt and "zebra" not in review.prompt
+
+
+# ------------------------------------------------------------ what the numbers mean, and when it is over
+
+def test_dollar_figures_are_labelled_as_estimates(repo, capsys, monkeypatch):
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 0
+    out = capsys.readouterr().out
+    assert "dollar figures are estimates at API list prices; a Claude plan is not billed per token" in out
+    answer_auth(monkeypatch, KEY_LOGIN)
+    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 0
+    out = capsys.readouterr().out
+    assert "dollar figures are estimates at API list prices" in out and "not billed per token" not in out
+
+
+def test_the_report_labels_dollar_figures_as_estimates(repo, capsys):
+    run_mock_main(repo, capsys, "-b", "1M")
+    report = next((repo / ".laststand").glob("report-*.md")).read_text(encoding="utf-8")
+    assert "| est $ |" in report and "estimates at API list prices" in report
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_the_terminal_bell_rings_once_at_the_end_of_a_run(repo, capsys, monkeypatch, terminal):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal, raising=False)
+    out, _ = run_mock_main(repo, capsys, "-b", "1M")
+    assert out.count("\a") == int(terminal)
+    if terminal:
+        assert out.rstrip("\n").endswith("\a")
+
+
+def test_ctrl_d_at_the_question_means_no(repo, capsys, monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+
+    def closed(question):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", closed)
+    assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock"]) == 1
+    assert not list((repo / ".laststand").glob("run-*.json"))

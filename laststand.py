@@ -38,6 +38,7 @@ VERSION = "0.1.0"
 STATE_DIR = ".laststand"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
 MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
+ESTIMATES = "dollar figures are estimates at API list prices"  # Claude Code computes them, nobody bills them
 
 # Priors only. usd_per_mtok is the blended $ per 1M *billable* tokens of an agent
 # session, taken as ~2.5x the list input price (sessions are mostly 1h cache
@@ -1073,13 +1074,14 @@ def render_report(r: dict, budget: Budget) -> str:
              f"- value delivered: {r['value']}", f"- stopped because: {r['stop']}"]
     if r["branch"]:
         lines.append(f"- changes: branch `{r['branch']}` (review: `git diff HEAD...{r['branch']}`)")
-    lines += ["", "| # | job | model | est tok | actual tok | $ | status | output |",
-              "|---|-----|-------|---------|------------|---|--------|--------|"]
+    lines += ["", "| # | job | model | est tok | actual tok | est $ | status | output |",
+              "|---|-----|-------|---------|------------|-------|--------|--------|"]
     for i, j in enumerate(r["jobs"], 1):
         lines.append(f"| {i} | {j['title']} | {j['model']} | {human(j['est_tokens'])} | "
                      f"{human(j['tokens'])} | {j['usd']:.3f} | {j['status']} | {j['output']} |")
     if r["skipped"]:
         lines += ["", "Not done: " + "; ".join(r["skipped"])]
+    lines += ["", ESTIMATES[0].upper() + ESTIMATES[1:] + "."]
     return "\n".join(lines) + "\n"
 
 
@@ -1228,7 +1230,8 @@ def command(args, root: Path) -> int:
         [t for t in tasks if t.id not in chosen], capacity, allowed)
     print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
           f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}")
-    print(f"paid by: {payer or 'nobody yet: ' + problem}\n")
+    print(f"paid by: {payer or 'nobody yet: ' + problem}")
+    print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
     show_plan(picks, standby, tasks, budget, capacity)
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
@@ -1242,7 +1245,11 @@ def command(args, root: Path) -> int:
             print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
             return 2
         question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}? [y/N] "
-        if input(question).strip().lower() not in ("y", "yes"):
+        try:
+            answer = input(question)
+        except EOFError:  # Ctrl-D
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
             return 1
     say()
     r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
@@ -1254,7 +1261,7 @@ def command(args, root: Path) -> int:
         f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
     if r["branch"]:
         say(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
-    say(f"report: {root / r['report']}")
+    say(f"report: {root / r['report']}" + ("\a" if sys.stdout.isatty() else ""))  # ring: it is over
     return r["exit"]
 
 

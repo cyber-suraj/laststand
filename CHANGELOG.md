@@ -13,6 +13,7 @@ settled.
 - The plan and the prompt say who pays: your Claude plan, an API account or a cloud account. An API key
   in the environment takes precedence over a plan, so the expiring plan would have stayed untouched.
 - `laststand run` checks that Claude Code is recent enough and logged in before it asks to spend.
+- Dollar figures are labelled as the estimates they are, and the terminal bell rings when a run ends.
 
 ### Changed
 
