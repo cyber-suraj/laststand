@@ -114,7 +114,8 @@ def editable(tmp_path):
     there leads every import to the checkout."""
     root = tmp_path / "project"
     write(root, "src/shop/__init__.py", "def total(x):\n    return x + 1\n")
-    write(root, "tests/check.py", "import shop\nassert shop.total(1) == 2\n")
+    write(root, "tests/check.py", "import os, sys\nimport helper, shop\nassert shop.total(1) == 2\n"
+                                  "assert os.environ['PATH'].startswith(sys.prefix)\n")
     write(root, ".gitignore", ".venv/\n")
     sh(root, "init", "-q", "-b", "main")
     sh(root, "add", "-A")
@@ -122,6 +123,7 @@ def editable(tmp_path):
     venv.create(root / ".venv", symlinks=not WINDOWS)
     [packages] = (root / ".venv").glob("Lib/site-packages" if WINDOWS else "lib/python*/site-packages")
     write(packages, "shop.pth", str(root / "src") + "\n")
+    write(packages, "helper.py", "x = 1\n")
     return root
 
 
@@ -130,10 +132,11 @@ def break_the_shop(folder, prompt, live):
 
 
 def test_an_installed_project_is_tested_as_it_is_in_the_copy(editable, calib, monkeypatch):
-    """And with the virtual environment of the checkout, which nobody has to activate."""
+    """And with the virtual environment of the checkout, which nobody has to activate, and which stays as it is."""
     Team(monkeypatch, work=break_the_shop)
     r = run(editable, calib, edits("a"), test="python tests/check.py")
     assert verdicts(r) == {"edit 1": "parked"} and not r["branch"]
+    assert not list((editable / ".venv").glob("**/site-packages/__pycache__/helper*"))
 
 
 def test_tests_that_look_at_the_checkout_instead_are_found_out(editable, calib, monkeypatch):
@@ -232,10 +235,11 @@ def test_work_that_passes_alone_but_not_with_the_others_is_parked(tested, calib,
 
 
 @pytest.mark.parametrize("name, text, told", [
-    ("src/new.py", "x = 1\n", False), ("src/beta.py", "x = 1\n", False),
+    ("src/new.py", "x = 1\n", False), ("src/beta.py", "x = 1\n", False), ("src/config.py", "x = 1\n", False),
     ("tests/more.py", "x = 1\n", False), ("tests/check.py", CHECK + "# more\n", False),
     ("tests/check.py", "print('all well')\n", True), ("tests/conftest.py", "x = 1\n", True),
-    ("package.json", "{}\n", True), ("web/jest.config.js", "x = 1\n", True),
+    ("package.json", "{}\n", True), ("web/jest.config.js", "x = 1\n", True), (".mocharc.yml", "a: 1\n", True),
+    ("app/build.gradle.kts", "x\n", True), ("npm.cmd", "exit 0\n", True), ("src/arc.py", "x = 1\n", False),
 ])
 def test_a_job_that_changes_what_judges_it_is_verified_with_a_note(tested, calib, monkeypatch, name, text, told):
     """The easiest way to pass a test is to delete it."""
@@ -243,6 +247,31 @@ def test_a_job_that_changes_what_judges_it_is_verified_with_a_note(tested, calib
     r = run(tested, calib, edits("a"))
     note = f" (look at its changes to {name}: they decide what the tests say)" if told else ""
     assert statuses(r) == {"edit 1": "ok (committed, tests pass)" + note} and verdicts(r) == {"edit 1": "verified"}
+
+
+def test_work_is_not_called_verified_if_nobody_can_say_what_it_has_changed(tested, calib, monkeypatch):
+    real = laststand.Worktree.git
+
+    def fails(self, *args, **options):
+        if args[0] == "diff-tree" and "--numstat" in args:
+            raise RuntimeError("git diff-tree failed: no idea")
+        return real(self, *args, **options)
+    monkeypatch.setattr(laststand.Worktree, "git", fails)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"))
+    assert verdicts(r) == {"edit 1": "parked"} and not r["branch"]
+    assert statuses(r)["edit 1"].startswith("parked: git diff-tree failed: no idea")
+
+
+def test_settings_are_not_broken_to_see_whether_the_tests_notice(tested, calib, monkeypatch):
+    """These tests need the settings to be in order, and never look at the code."""
+    write(tested, "web/jest.config.js", "fine\n")
+    write(tested, "setup.py", "fine\n")
+    command = suite(tested, "import pathlib\nfor name in ('web/jest.config.js', 'setup.py'):\n"
+                            "    assert pathlib.Path(name).read_text() == 'fine\\n'\n")
+    Team(monkeypatch, work=no_session)
+    r = run(tested, calib, edits("a"), test=command)
+    assert r["stop"].startswith("needs setup: the tests pass even with broken code")
 
 
 def test_a_job_that_has_changed_nothing_needs_no_test(tested, calib, monkeypatch):
@@ -267,7 +296,9 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     for name in [*secrets, "PATTERN"]:
         monkeypatch.setenv(name, "x")
     monkeypatch.setenv("DATABASE_URL", "postgres://localhost:5432/test")
+    monkeypatch.setenv("DOCKER_HOST", "ssh://me@box")
     for name, value in (("PROD_DB", "postgres://shop:hunter2@db.example.org/shop"),
+                        ("REDIS_URL", "redis://:hunter/2@cache"), ("PIP_INDEX_URL", "https://hunter2@pypi.example.org"),
                         ("JDBC", "jdbc:postgresql://db/shop?user=shop&password=hunter2")):
         monkeypatch.setenv(name, value)
         secrets.append(name)
@@ -281,7 +312,7 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     env, folder, typed = json.loads(seen.read_text("utf-8"))
     assert r["exit"] == 0 and not set(secrets) & set(env) and typed == ""
     assert env["PATTERN"] == "x" and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
-    assert env["DATABASE_URL"] == "postgres://localhost:5432/test"
+    assert env["DATABASE_URL"] == "postgres://localhost:5432/test" and env["DOCKER_HOST"] == "ssh://me@box"
     assert all(os.path.isabs(entry) for entry in env["PATH"].split(os.pathsep))
     assert Path(folder).is_relative_to(laststand.state_dir(tested))
 
@@ -428,12 +459,13 @@ def test_a_test_run_finds_what_was_built_before_and_nothing_else(tested, calib, 
     write(tested, "tests/leaves.py", LEAVES + CHECK)
     sh(tested, "add", "-A")
     sh(tested, "commit", "-q", "-m", "leaves")
-    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "def (\n"))
-    r = run(tested, calib, edits("a"), test=f"{PYTHON} tests/leaves.py")
+    Team(monkeypatch, work=lambda folder, prompt, live: write(
+        folder, f"src/{prompt[-1]}.py", "x = 1\n" if prompt == "edit 1" else "def (\n"))
+    r = run(tested, calib, edits("a", "b"), test=f"{PYTHON} tests/leaves.py")
     [output] = laststand.state_dir(tested).glob("out/*-tests.txt")
     assert output.read_text("utf-8").splitlines()[:4] == ["junk.db False", "ignored.log False", "obj False",
                                                           "target/built.o True"]
-    assert verdicts(r) == {"edit 1": "parked"}
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked"}
 
 
 def test_two_versions_of_one_size_within_a_second_are_not_mixed_up(tested, calib, monkeypatch):
@@ -550,6 +582,13 @@ def test_two_bad_jobs_in_a_row_do_not_end_the_editing(tested, calib, monkeypatch
     r = run(tested, calib, edits(*"abcdef"))
     assert list(verdicts(r).values()) == ["parked"] * 4 + ["verified"] * 2 and r["stop"] == "all jobs done"
     assert len(trials) == 2 + 6 + 2  # after the second and the fourth one, what has landed is tested without it
+
+
+def test_a_good_job_between_two_bad_ones_shows_that_the_tests_still_work(tested, calib, monkeypatch, trials):
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py",
+                                                              "x = 1\n" if prompt == "edit 2" else "def (\n"))
+    r = run(tested, calib, edits(*"abc"))
+    assert list(verdicts(r).values()) == ["parked", "verified", "parked"] and len(trials) == 2 + 3
 
 
 def test_an_interrupt_is_not_taken_for_tests_that_fail_by_themselves(tested, calib, monkeypatch, tmp_path, trials):
@@ -767,7 +806,7 @@ def test_the_question_names_the_command_and_nothing_starts_it_before(tested, mon
     assert laststand.main(["run", str(tested), "-b", "2M", "--test", command]) == 1
     assert f"and run `{command}` on what the jobs write? [y/N]" in asked[0]
     assert laststand.main(["run", str(tested), "-b", "2M", "--test", command, "-y", "--executor", "mock"]) == 0
-    assert not mark.exists()
+    assert not mark.exists() and "on the branch" not in report(tested)
 
 
 def test_without_a_command_the_plan_says_that_nothing_checks_the_jobs(repo, monkeypatch, capsys):

@@ -41,8 +41,9 @@ If your change needs a real run, use a throwaway repository, `--models haiku` an
 ## Where things are
 
 `laststand.py` is one module, read from top to bottom: git, scan, build jobs, learn from history, price and
-optimise, start Claude Code, work in a copy, run the plan, command line. [How it works](docs/how-it-works.md) explains the
-model behind it, and [Decisions](docs/decisions.md) the choices that are easy to question.
+optimise, start Claude Code, work in a copy, run the tests, run the plan, command line.
+[How it works](docs/how-it-works.md) explains the model behind it, and [Decisions](docs/decisions.md) the choices that
+are easy to question.
 
 **A new kind of job** needs an entry in `KINDS`, a prompt in `PROMPTS`, and the rule in `build_tasks` that finds
 its targets. From 0.2 on it will be a few lines of TOML, so an issue with the prompt and the targets is

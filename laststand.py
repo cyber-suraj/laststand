@@ -1364,16 +1364,18 @@ class Worktree:
 # code that a model has just written.
 PRIVATE = re.compile(r"^(anthropic|claude|laststand)|key|token|secret|passw|passphrase|_pwd|credential|auth(?!or_)"
                      r"|dsn|webhook|connection_?string|(^|_)pat$", re.I)
-HAS_PASSWORD = re.compile(r"://[^/\s@]*:[^/\s@]+@|\b(password|pwd|accountkey)=", re.I)
+HAS_PASSWORD = re.compile(r"(?<!ssh)://([^/\s@]+|[^/\s@]*:[^\s@]+)@|\b(password|pwd|accountkey)=", re.I)
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",), "Gemfile": ("vendor", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
 KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
-CONFIG_RE = re.compile(r"(^|[._-])(config|conf|rc|setup|noxfile|gulpfile|gruntfile)\.[a-z]+$", re.I)
 BROKEN = "laststand broke this file on purpose ((\n"  # no language takes that for a program
-# Files that say how the tests are run. Together with the tests they are what the work of a job is judged by.
-TEST_SETUP_RE = re.compile(r"(^|/)(package\.json|composer\.json|makefile|justfile|rakefile|conftest\.py|pyproject\.toml"
-                           r"|(setup|tox|pytest)\.(cfg|ini)|cargo\.toml|pom\.xml|build\.gradle(\.kts)?)$", re.I)
+# Files that commonly decide how the tests are run, or which program runs them.
+TEST_SETUP_RE = re.compile(
+    r"(^|/)(package\.json|composer\.json|(gnu)?makefile|justfile|rakefile|cmakelists\.txt|cargo\.toml|pom\.xml"
+    r"|phpunit\.xml(\.dist)?|pyproject\.toml|\.?(setup|tox|pytest)\.(py|cfg|ini|toml)|\.\w+rc(\.\w+)?|\.rspec"
+    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+"
+    r"|[^/]+\.(mk|gradle|gradle\.kts|config\.\w+|conf\.\w+|bat|cmd|exe))$", re.I)
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
 FAILED_RES = [re.compile(line, re.M) for line in (r"^(?!\s*=).*(?:\bFAIL|\bnot ok\b|[✖✕✗]).*$",
                                                   r"^.*(?:Error|\berror|\bERROR)\b.*$")]
@@ -1388,7 +1390,7 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
     well whatever a job has done. So the copy comes first."""
     left_out = sorted(name for name, value in os.environ.items() if PRIVATE.search(name) or HAS_PASSWORD.search(value))
     env = {name: value for name, value in os.environ.items() if name not in left_out}
-    env.pop("NoDefaultCurrentDirectoryInExePath", None)  # it is for us. The command is to work as the user knows it
+    env.pop("NoDefaultCurrentDirectoryInExePath", None)  # it is for us: `cmd` is to find `gradlew` as the user knows it
     path = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]  # never a program from the current folder
     for venv in (root / ".venv", root / "venv"):
         if (venv / "pyvenv.cfg").is_file():
@@ -1397,7 +1399,7 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
             break
     python = [str(folder / "src"), str(folder), *filter(None, [env.get("PYTHONPATH")])]
     return {**env, "PATH": os.pathsep.join(path), "PYTHONPATH": os.pathsep.join(python),
-            "PYTHONDONTWRITEBYTECODE": "1",  # it would not notice two versions of the same size within a second
+            "PYTHONDONTWRITEBYTECODE": "1",  # the virtual environment is the user's, and stays as it is
             "CI": "true"}, left_out  # some tools wait for further changes after the tests, unless they see this
 
 
@@ -1768,7 +1770,8 @@ class Run:
         last commit, and fail once the code is broken."""
         base, problem, advice = self.s.base, "", ""
         self.say(f"first the tests, on a copy of your last commit: {one_line(self.s.test)}")
-        code = tuple(f.path for f in self.s.code if not CONFIG_RE.search(f.path))
+        # Broken settings would make any tests fail, also some that never look at the code.
+        code = tuple(f.path for f in self.s.code if not TEST_SETUP_RE.search(f.path))
         try:
             self.bench = Bench(self.s.test, self.root, Worktree(self.root, self.state / "work", base))
             trial = self.bench.run(base, self.test_limit(), Live(testing=True), tell=self.say)
@@ -1818,13 +1821,14 @@ class Run:
     def own_judge(self, commit: str) -> str:
         """What to say if a job has taken something out of the tests, or changed how they are run: that can be why its
         work passes them."""
-        changes = self.bench.copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, commit,
-                                      check=False)
+        changes = self.bench.copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, commit)
         lines = [change.split("\t", 2) for change in changes.split("\0") if change]
         found = [one_line(path) for _, gone, path in lines
-                 if gone != "0" and is_test_path(path) or TEST_SETUP_RE.search(path) or CONFIG_RE.search(path)]
+                 if gone != "0" and is_test_path(path) or TEST_SETUP_RE.search(path)]
+        if not found:
+            return ""
         more = f" and {len(found) - 3} more" if len(found) > 3 else ""
-        return found and f" (look at its changes to {', '.join(found[:3])}{more}: they decide what the tests say)" or ""
+        return f" (look at its changes to {', '.join(found[:3])}{more}: they decide what the tests say)"
 
     def judge(self, job: Job) -> None:
         """The tests have looked at what a job has made, together with all that has landed before."""
@@ -1964,7 +1968,7 @@ def legend(r: dict) -> str:
     said = ""
     if "verified" in found:
         said += f" Verified: it is on the branch, and `{one_line(r['test'])}` passes with all of it together."
-    if "unverified" in found:
+    if "unverified" in found and r["branch"]:  # a mock run has none
         said += " Unverified: it is on the branch, but nothing has tested it."
     if "parked" in found:
         said += " Parked: it is done, but not on the branch. The status says why, and where the changes are."
