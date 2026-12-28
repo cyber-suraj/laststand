@@ -640,6 +640,16 @@ def test_oracle_applies_nothing_when_its_answer_is_invalid(plain, calib):
     assert "failed" in note and len(tasks) == n and all(t.score is None for t in tasks)
 
 
+def test_oracle_knows_that_jobs_cannot_run_commands(plain, calib):
+    s, asked = scan(plain), []
+
+    def runner(prompt, *_, **__):
+        asked.append(prompt)
+        return Result(True, 10, 0.001, "{}")
+    laststand.smart_score(s, build_tasks(s), "g", parse_budget("$5"), calib, "haiku", runner=runner)
+    assert "cannot run commands" in asked[0]  # it proposed "Run tests and fix what fails", which no job can do
+
+
 def test_oracle_spend_is_bounded_by_what_is_left(plain, calib):
     s = scan(plain)
     tasks = build_tasks(s)

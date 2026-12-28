@@ -1062,7 +1062,8 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
         f"CI {'yes' if s.has_ci else 'no'}, manifests {s.manifests}\n"
         f"LARGEST FILES:\n{files}\n\nCANDIDATE JOBS (id | kind | title):\n{jobs}\n\n"
         "Score each job 0-100 by how much it advances the USER GOAL (0 = irrelevant). "
-        "Optionally add up to 4 extra jobs the goal needs that are missing.\n"
+        "Optionally add up to 4 extra jobs the goal needs that are missing. A job can read, search and edit files. "
+        "It cannot run commands or tests, and jobs run in no fixed order.\n"
         'Reply with ONLY this JSON: {"scores": {"<job id>": <int>}, "extra": [{"title": "<short>", '
         '"prompt": "<full instructions>", "write": <true if it must edit files>, "score": <int>, '
         '"est_tokens": <int>}]}'
