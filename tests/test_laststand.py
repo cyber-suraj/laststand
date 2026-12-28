@@ -1149,6 +1149,14 @@ def test_the_plan_says_so_if_there_is_no_room_for_what_the_user_asks_for(busy, c
     assert note in capsys.readouterr().out
 
 
+def test_outside_git_a_proposed_job_that_edits_is_not_even_shown(plain, monkeypatch, capsys):
+    answer = {"scores": {}, "extra": [{"title": f"Proposal {w}", "prompt": "p", "write": w} for w in (True, False)]}
+    monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(True, 100, 0.0001, json.dumps(answer)))
+    assert laststand.main(["plan", str(plain), "-b", "2M", "--smart"]) == 0
+    out = capsys.readouterr().out
+    assert "Proposal False" in out and "Proposal True" not in out
+
+
 def test_smart_does_not_spend_before_a_run_that_nobody_can_confirm(repo, monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     assert laststand.main(["run", str(repo), "-b", "2M", "--smart"]) == 2  # run_claude would raise
@@ -1201,6 +1209,12 @@ def test_a_session_that_never_got_to_work_counts_as_an_outage(answer, why):
     """The answer at a used-up plan limit was never recorded. Whatever it is, the next job would get it too."""
     r = read_result({"type": "result", "is_error": True, "modelUsage": {}, "usage": {}, **answer})
     assert r.outage and not r.ok and r.error.startswith(why)
+
+
+def test_a_limit_reached_in_the_middle_of_a_job_is_an_outage_too():
+    r = read_result({"type": "result", "is_error": True, "subtype": "success", "terminal_reason": "something_new",
+                     "result": "You've hit your limit", "usage": {"input_tokens": 9000}, "total_cost_usd": 0.1})
+    assert r.outage and r.tokens == 9000 and r.error == "You've hit your limit"
 
 
 def test_jobs_that_were_stopped_for_using_too_much_still_correct_the_estimate(tmp_path):

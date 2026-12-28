@@ -279,6 +279,14 @@ def test_git_that_fails_is_not_taken_for_a_clean_checkout(repo, capsys):
     assert "error: git status failed" in capsys.readouterr().err
 
 
+def test_without_git_no_editing_job_ever_starts(plain, calib, monkeypatch):
+    """There is no copy to work in: it would edit the user's own files."""
+    use(monkeypatch, lambda folder, prompt: pytest.fail("an editing job was started"))
+    s = scan(plain)
+    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert todo_jobs(s) and r["jobs"] == []
+
+
 def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, capsys):
     """A lock that nobody will ever remove: git refuses to go on in this copy."""
     def job(prompt, cwd, model, write, *_, **__):

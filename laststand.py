@@ -1259,7 +1259,6 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
     reserve = budget.total * RESERVE[mode]
     try:
         if s.is_git and not mock:
-            drop_worktrees(root, state / "work")
             copy = Worktree(root, state / "work", s.base)
         while pending:
             if deadline is not None:
@@ -1345,7 +1344,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             if j["status"] == "running":
                 j["status"] = ("interrupted" + (" (spend unknown, its cap is booked)" if unpaid else "")
                                + leftovers(j["id"]))
-        drop_worktrees(root, state / "work")
+        drop_worktrees(root, state / "work")  # this run's, and those of runs that were killed
     if not code and not any(j["status"].startswith("ok") for j in log):
         code = 1  # nothing was delivered
     summary = save(" | ".join([stop, *notes]), code)
@@ -1530,8 +1529,6 @@ def command(args, root: Path) -> int:
                 return Result(False, error="mock executor has no oracle")
         print("note: " + smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
                                      allow_write=s.is_git))
-        if not s.is_git:  # belt and braces: the oracle must not smuggle editing jobs in
-            tasks = [t for t in tasks if not t.write]
     elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
         print("note: goal matched no built-in job kind; values are generic. Try --smart.")
     price(tasks, args.goal, budget, models, calib)
