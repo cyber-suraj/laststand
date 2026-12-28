@@ -710,7 +710,7 @@ def test_what_you_ignore_everywhere_has_no_say_in_it(shop, tmp_path, monkeypatch
 
 def test_no_answer_from_git_is_not_the_answer_no(shop):
     with pytest.raises(RuntimeError, match="git check-ignore failed: .*outside"):
-        laststand.excluded(shop, [Pattern("gen/", "", "")], ["../gen/schema.py"])
+        laststand.matched(shop, [Pattern("gen/", "", "")], ["../gen/schema.py"])
 
 
 @pytest.mark.parametrize("command", ["init", "check-ignore", "diff-tree"])
@@ -760,7 +760,7 @@ def test_spaces_at_the_end_do_not_count(pattern, named):
     """As in a .gitignore, unless there is a backslash before one."""
     patterns = laststand.settings({"cmd": "scan", "exclude": [pattern]}, Path.cwd()).exclude
     paths = ["gen/a.py", "b/gen/a.py", "gen /a.py", "a.py"]
-    assert [path for path in paths if path in laststand.excluded(Path.cwd(), patterns, paths)] == named
+    assert [path for path in paths if path in laststand.matched(Path.cwd(), patterns, paths)] == named
 
 
 def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
@@ -783,10 +783,10 @@ def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
         assert p.returncode < 2, p.stderr
         real = {path.removeprefix("./") for path in p.stdout.split("\0") if path}
         ours = [Pattern(p, folder, "") for p in patterns]
-        assert set(laststand.excluded(root, ours, files)) == real, (folder, patterns)
+        assert set(laststand.matched(root, ours, files)) == real, (folder, patterns)
         # In a prompt, they are written as if they were at the top.
         at_top = [Pattern(laststand.rooted(p), "", "") for p in ours]
-        assert set(laststand.excluded(root, at_top, files)) == real, (folder, patterns, at_top)
+        assert set(laststand.matched(root, at_top, files)) == real, (folder, patterns, at_top)
         checked += len(real)
     assert checked > 500
 
@@ -794,7 +794,7 @@ def test_patterns_mean_what_they_mean_in_a_gitignore(tmp_path):
 @pytest.mark.parametrize("says, off", [("true", {"api/gen/client.py", "gen/schema.py"}), ("false", set())])
 def test_capitals_count_as_much_as_they_do_in_the_repository(shop, says, off):
     sh(shop, "config", "core.ignoreCase", says)
-    if laststand.excluded(shop, [Pattern("GEN/", "", "")], ["gen/schema.py"]) and says == "false":
+    if laststand.matched(shop, [Pattern("GEN/", "", "")], ["gen/schema.py"]) and says == "false":
         pytest.skip("on this disk, they never count")
     assert excluding(shop, "Gen/").off == off
 

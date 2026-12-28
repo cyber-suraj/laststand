@@ -52,7 +52,7 @@ def table(page, heading):
 
 
 def test_every_setting_is_documented_with_what_it_is_by_default():
-    rows, built_in = table(SETTINGS_PAGE, "All settings"), laststand.start_over()
+    rows, built_in = table(SETTINGS_PAGE, "All settings"), laststand.BUILT_IN["settings"]
     assert set(rows) == set(laststand.SETTINGS)
     assert [name for name in rows if rows[name][1] != "no"] == list(laststand.FOR_REPOSITORIES)
     assert {name for name in rows if rows[name][1] == "yes"} == set(laststand.ADD_UP)  # others only narrow

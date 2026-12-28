@@ -274,27 +274,26 @@ class Kind:
     words: list = field(default_factory=list)
 
 
+BUILT_IN = tomllib.loads(CATALOG)
 MODELS: dict = {}  # name -> its price and its quality
 MODES: dict = {}  # name -> its settings
 KINDS: dict = {}  # name -> Kind
 CODE_EXT: set = set()  # the files that count as source: `code` in there
 
 
-def start_over() -> dict:
-    """Fill these tables with what is built in, and nothing else. Settings files can add to them, for one run. Returns
-    the built-in settings."""
-    built_in = tomllib.loads(CATALOG)
+def start_over() -> None:
+    """Fill these tables with what is built in, and nothing else. Settings files can add to them, for one run."""
     kinds = {name: Kind(**{key.replace("-", "_"): value for key, value in table.items()})
-             for name, table in built_in["job"].items()}
-    for table, content in ((MODELS, built_in["model"]), (MODES, built_in["mode"]), (KINDS, kinds)):
+             for name, table in BUILT_IN["job"].items()}
+    for table, content in ((MODELS, BUILT_IN["model"]), (MODES, BUILT_IN["mode"]), (KINDS, kinds)):
         table.clear()
         table.update(content)
     CODE_EXT.clear()
-    CODE_EXT.update(built_in["settings"]["code"])
-    return built_in["settings"]
+    CODE_EXT.update(BUILT_IN["settings"]["code"])
 
 
-MAX_COMMITS = start_over()["max-commits"]
+start_over()
+MAX_COMMITS = BUILT_IN["settings"]["max-commits"]
 
 # Every session is isolated: no hooks, plugins or MCP servers (the user's or the repo's),
 # file tools confined to the repo, and no tool that runs commands.
@@ -665,7 +664,7 @@ def git(root, *args: str, check: bool = False, **env) -> str:
 
 
 class Pattern(NamedTuple):
-    """Files that are off limits."""
+    """Files that somebody means."""
     text: str  # as somebody wrote it
     folder: str  # the one whose .gitignore could have it, as git names it: "api/", or "" for the top
     source: str  # where it stands. "" if it need not match anything here
@@ -680,7 +679,7 @@ def rooted(p: Pattern) -> str:
     return f"/{folder}{'' if anchored else '**/'}{text}" if folder or anchored else f"**/{text}"
 
 
-def excluded(root, patterns: list, paths: list) -> dict:
+def matched(root, patterns: list, paths: list) -> dict:
     """Which of these files the patterns name: path -> the pattern. git decides that, in an empty repository where each
     pattern stands in the .gitignore of its folder. So nothing else has a say in it. A folder ends with a slash."""
     if not (patterns and paths):
@@ -702,7 +701,7 @@ def excluded(root, patterns: list, paths: list) -> dict:
                      "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n", patience=60,
                      given="".join(f"./{path}\0" for path in paths))
     except OSError as e:
-        raise RuntimeError(f"nobody can tell which files are off limits: {e}") from None
+        raise RuntimeError(f"nobody can tell which files a pattern means: {e}") from None
     if p.returncode not in (0, 1):
         raise git_failed("check-ignore", p)
     said = p.stdout.split("\0")  # four things for each path: the file with the pattern, its line, it, and the path
@@ -803,6 +802,17 @@ def is_foreign(rel: str) -> bool:
     return any(d in SKIP_DIRS or d.startswith(".") for d in rel.split("/")[:-1])
 
 
+def look_at(root: Path, name: str) -> FileInfo | None:
+    """What there is to know about a file, or None if no job can be about it. An OSError if nobody can read it."""
+    if not name.isprintable() or name != printable(name):  # it would end up in prompts and on the terminal
+        return None
+    size = (root / name).stat().st_size
+    if size == 0 or size > BIG:
+        return None
+    text = (root / name).read_text(encoding="utf-8", errors="ignore")
+    return FileInfo(name, size, text.count("\n") + 1, len(TODO_RE.findall(text)), is_test_path(name))
+
+
 def _candidate_files(root: Path, listed: list | None):
     """Files worth looking at: those that git listed, or else all below this folder."""
     if listed is not None:
@@ -818,7 +828,7 @@ def set_limits(s: RepoScan, names: list, above: str) -> None:
     """Find out which of these files are off limits, and what follows from that."""
     readme = s.readme or READMES[0]
     at_top = {above + name: name for name in (*names, readme, CI_FILE)}
-    off = {at_top[path] for path in excluded(s.root, s.exclude, list(at_top))}
+    off = {at_top[path] for path in matched(s.root, s.exclude, list(at_top))}
     tests = {name for name in names if is_code(name) and is_test_path(name)}
     targets = {"docs": {readme}, "ci": {CI_FILE}, "tests": tests}
     s.off, s.barred = off & set(names), {kind for kind, files in targets.items() if files and files <= off}
@@ -827,7 +837,7 @@ def set_limits(s: RepoScan, names: list, above: str) -> None:
     # git names one pattern for each file. Others can match it as well, and it takes another round to find out.
     unused, paths = [p for p in s.exclude if p.source], list(at_top)
     for _ in range(10):
-        hit = excluded(s.root, unused, paths)
+        hit = matched(s.root, unused, paths)
         used, paths = set(hit.values()), list(hit)
         unused = [p for p in unused if p not in used]
     s.unused = [] if hit else unused
@@ -866,19 +876,14 @@ def scan(root, exclude=()) -> RepoScan:
             if is_test_path(rel):  # it still shows what has been tested
                 s.absent_tests.append(rel)
             continue
-        if not rel.isprintable() or rel != printable(rel):  # it would end up in prompts and on the terminal
-            continue
         try:
-            size = p.stat().st_size
-            if size == 0 or size > BIG:
-                continue
-            text = p.read_text(encoding="utf-8", errors="ignore")
+            info = look_at(root, rel)
         except OSError:
             if is_test_path(rel):
                 s.absent_tests.append(rel)
             continue
-        s.files.append(FileInfo(rel, size, text.count("\n") + 1,
-                                len(TODO_RE.findall(text)), is_test_path(rel)))
+        if info:
+            s.files.append(info)
         if len(s.files) >= MAX_FILES:
             s.truncated = True
             break
@@ -2661,7 +2666,7 @@ class Run:
         said = git(self.root, "diff-tree", "-r", "--no-renames", "--raw", "-z", "--ignore-submodules=none", self.tip,
                    commit, check=True).split("\0")
         changed = [path + "/" * ("160000" in modes[:14]) for modes, path in zip(said[:-1:2], said[1::2], strict=True)]
-        found = excluded(self.root, self.s.exclude, changed)
+        found = matched(self.root, self.s.exclude, changed)
         why = some(list(dict.fromkeys(p.text for p in found.values())))
         return found and f"{some(list(found))}, which {'is' if len(found) == 1 else 'are'} off limits ({why})"
 
@@ -3211,6 +3216,20 @@ def read_file(path: Path, name: str, own: bool) -> dict:
     return tables
 
 
+def read_value(label: str, name: str, value, keys: dict):
+    """What the value of one key means. `keys` says what each takes, and what reads that."""
+    takes, read = keys[name]
+    try:
+        return read(value)
+    except TypeError:
+        said = "that"
+        with contextlib.suppress(ValueError, RecursionError):  # nobody can print a number with 5,000 digits
+            said = short(json.dumps(value, default=str, ensure_ascii=False))
+        raise RuntimeError(f"{label}{name} takes {takes}, not {said}") from None
+    except ValueError as e:
+        raise RuntimeError(f"{label}{name}: {one_line(str(e))}") from None
+
+
 def read_settings(label: str, table: dict, own: bool = True) -> dict:
     """What the settings in a table mean, each checked. The label is for the names in messages."""
     found = {}
@@ -3221,16 +3240,7 @@ def read_settings(label: str, table: dict, own: bool = True) -> dict:
             raise RuntimeError(f"{label}{short(name)}: there is no such setting. {closest(name, SETTINGS)}")
         if not own and name not in FOR_REPOSITORIES:
             raise RuntimeError(label + not_here(name))
-        takes, read = SETTINGS[name]
-        try:
-            found[name] = read(value)
-        except TypeError:
-            said = "that"
-            with contextlib.suppress(ValueError, RecursionError):  # nobody can print a number with 5,000 digits
-                said = short(json.dumps(value, default=str, ensure_ascii=False))
-            raise RuntimeError(f"{label}{name} takes {takes}, not {said}") from None
-        except ValueError as e:
-            raise RuntimeError(f"{label}{name}: {one_line(str(e))}") from None
+        found[name] = read_value(label, name, value, SETTINGS)
     return found
 
 
@@ -3265,7 +3275,8 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     """All that decides about this call. What is typed counts most, then the user's own table for the mode, then what
     the repository says, then the user's other settings, and last what is built in. But a repository can only ask for
     less than there would be without it."""
-    built_in, nothing = start_over(), {"settings": {}, "mode": {}, "model": {}}
+    start_over()
+    built_in, nothing = BUILT_IN["settings"], {"settings": {}, "mode": {}, "model": {}}
     own, theirs, folder, their_file = nothing, nothing, root, ""
     if not typed.get("no_config"):
         own = nothing | read_file(HOME / "config.toml", own_file(), own=True)
