@@ -13,6 +13,7 @@ from conftest import (
     FAKE_CLAUDE,
     QUIET,
     REAL_CLAUDE_CLI,
+    REAL_CLAUDE_COMMAND,
     REAL_RUN_CLAUDE,
     clean,
     make_messy,
@@ -81,6 +82,14 @@ def test_a_session_gets_its_prompt_on_stdin_not_in_its_arguments(fake_claude, tm
     assert started()["prompt"] == evil and not any("evil" in a for a in started()["args"])
 
 
+@pytest.mark.parametrize("cap, given", [(0.5, "0.5000"), (0.0032, "0.0032"), (0.0, "0.0001")])
+def test_the_cli_gets_the_cap_of_the_job_and_not_more(fake_claude, tmp_path, cap, given):
+    started = fake_claude("replay")
+    REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, cap, 60)
+    seen = started()["args"]
+    assert seen[seen.index("--max-budget-usd") + 1] == given  # it refuses 0
+
+
 @pytest.mark.parametrize("write,tools", [(False, "Read,Glob,Grep"), (True, "Read,Glob,Grep,Edit,Write")])
 def test_every_session_is_isolated_from_the_repo_and_the_users_setup(fake_claude, tmp_path, write, tools):
     started = fake_claude("replay")
@@ -137,6 +146,7 @@ def test_the_cli_is_the_one_on_the_path(fake_claude, monkeypatch, tmp_path):
 
 def test_a_missing_cli_is_an_outage(monkeypatch, tmp_path):
     monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
+    monkeypatch.setattr(laststand, "claude_command", REAL_CLAUDE_COMMAND)
     monkeypatch.setattr(laststand, "find_tool", lambda name: None)
     r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
     assert r.outage and not r.ok and "not found" in r.error

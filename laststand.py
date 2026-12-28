@@ -981,7 +981,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     if WINDOWS:
         extra = extra.replace("\\", "\\\\")  # shlex would eat the backslashes of a path
     args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
-            "--max-budget-usd", f"{max(0.01, max_usd):.4f}",
+            "--max-budget-usd", f"{max(0.0001, max_usd):.4f}",
             "--restricted", "--strict-mcp-config", "--no-session-persistence",
             "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
@@ -1066,7 +1066,10 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     if cap_usd < 0.01:
         return "oracle skipped: the budget is too small to pay for it; using heuristic values"
     r = runner(prompt, s.root, model, False, cap_usd, 180, tools="")
-    budget.spent += budget.cost(r.tokens, r.usd, model)
+    if r.known:
+        budget.spent += budget.cost(r.tokens, r.usd, model)
+    elif not r.outage:
+        budget.spent += cap_usd / rate
     try:
         data = json.loads(r.text[r.text.index("{"): r.text.rindex("}") + 1])
         raw = data.get("scores") or {}

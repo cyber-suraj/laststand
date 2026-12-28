@@ -78,3 +78,22 @@ def test_the_most_a_run_can_cost_is_known_before_it_starts(plain, calib, unit):
             budget.spent = 0.0
             execute(s, build_tasks(s), budget, calib, "", list(laststand.MODELS), mode, executor="mock", **QUIET)
             assert budget.spent <= budget.total * (1 - RESERVE[mode]) * (1 + 1e-9), (budget.total, mode)
+
+
+@pytest.mark.parametrize("budget", ["$5", "2M"])
+def test_a_planning_call_that_never_reports_its_spend_is_booked_at_its_cap(repo, calib, budget):
+    s, b, caps = scan(repo), parse_budget(budget), []
+
+    def silent(prompt, cwd, model, write, max_usd, timeout, tools=None):
+        caps.append(max_usd)
+        return Result(False, error="timeout", known=False)
+    laststand.smart_score(s, build_tasks(s), "", b, calib, "haiku", runner=silent)
+    rate = 1 if b.unit == "usd" else b.top * laststand.TYPICAL / 1e6
+    assert b.spent == pytest.approx(caps[0] / rate) and b.spent > 0
+
+
+def test_a_planning_call_that_was_refused_costs_nothing(repo, calib):
+    s, b = scan(repo), parse_budget("$5")
+    refused = Result(False, error="not logged in", known=False, outage=True)
+    laststand.smart_score(s, build_tasks(s), "", b, calib, "haiku", runner=lambda *a, **k: refused)
+    assert b.spent == 0

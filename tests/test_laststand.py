@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, answer_auth, clean, make_files,
-                      patch_of, records, report, sh, todo_jobs, writer_stub)
+from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, answer_auth,
+                      clean, make_files, patch_of, records, report, sh, todo_jobs, writer_stub)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                        goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
@@ -974,6 +974,7 @@ def test_run_refuses_before_spending_when_no_job_could_start(repo, monkeypatch, 
 
 def test_planning_and_mock_runs_work_without_the_cli(repo, monkeypatch, capsys):
     monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
+    monkeypatch.setattr(laststand, "claude_command", REAL_CLAUDE_COMMAND)
     find = laststand.find_tool
     monkeypatch.setattr(laststand, "find_tool", lambda name: None if name == "claude" else find(name))
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0

@@ -13,6 +13,7 @@ from laststand import Calibration, Result, build_tasks  # noqa: E402
 
 REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
 REAL_CLAUDE_CLI = laststand.claude_cli
+REAL_CLAUDE_COMMAND = laststand.claude_command
 FAKE_CLAUDE = [sys.executable, str(Path(__file__).with_name("fake_claude.py"))]
 QUIET = dict(say=lambda *_: None)
 
@@ -43,6 +44,7 @@ def _isolate(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("real claude must never be called from tests")
     monkeypatch.setattr(laststand, "run_claude", boom)
+    monkeypatch.setattr(laststand, "claude_command", boom)  # whatever else a test replaces: this one finds the CLI
     answer_auth(monkeypatch, PLAN_LOGIN)
     handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
     yield
