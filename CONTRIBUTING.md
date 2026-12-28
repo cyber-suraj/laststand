@@ -45,9 +45,9 @@ optimise, start Claude Code, work in a copy, run the tests, run the plan, comman
 [How it works](docs/how-it-works.md) explains the model behind it, and [Decisions](docs/decisions.md) the choices that
 are easy to question.
 
-**A new kind of job** needs an entry in `KINDS`, a prompt in `PROMPTS`, and the rule in `build_tasks` that finds
-its targets. From 0.2 on it will be a few lines of TOML, so an issue with the prompt and the targets is
-enough for now: use the *Job request* form.
+**A new kind of job** needs a table in `CATALOG` (its prompt, what it is worth and what it costs) and the rule in
+`build_tasks` that finds its targets. From 0.2 on it will be a few lines of TOML, so an issue with the prompt and
+the targets is enough for now: use the *Job request* form.
 
 ## Changes
 

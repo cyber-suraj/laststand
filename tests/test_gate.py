@@ -1155,7 +1155,7 @@ def test_the_money_for_a_job_whose_tests_are_running_is_not_kept_back(tested, ca
     Team(monkeypatch, work=job)
     [task] = tasks = edits("a")
     price(tasks, "", parse_budget("2M"), ["opus"], calib)
-    budget = str(int(1.5 * task.options[0].cost / (1 - laststand.RESERVE["burn"])))
+    budget = str(int(1.5 * task.options[0].cost / (1 - laststand.MODES["burn"]["reserve"])))
     r = run(tested, calib, edits("a", "b"), 1, test=command, budget=budget)
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "verified"}
 

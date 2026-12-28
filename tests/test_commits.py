@@ -189,7 +189,7 @@ def test_as_long_as_there_is_nothing_to_review_the_money_is_for_editing(repo, ca
     tasks = [review(30), *edits("a", "b")]
     total = 1.1 * cost(calib, tasks[0]) + 20_000  # what the first job takes
     assert tasks[0].value > max(cost(calib, t) and t.value for t in tasks[1:])
-    r = run(repo, calib, tasks, budget=str(int(total / (1 - laststand.RESERVE["burn"]))))
+    r = run(repo, calib, tasks, budget=str(int(total / (1 - laststand.MODES["burn"]["reserve"]))))
     assert commits(repo, r) == ["laststand: edit 2"]
     assert [j["title"] for j in r["jobs"]] == ["edit 1", "edit 2", REVIEW]  # which is as small now as the only commit
 
@@ -227,7 +227,7 @@ def takes_all_it_can(folder, prompt, live):
 def test_other_jobs_leave_the_money_for_it(repo, calib, monkeypatch):
     prompts(monkeypatch, takes_all_it_can)
     total = cost(calib, review(), *edits("a")) * 1.2
-    r = run(repo, calib, [review(), *edits("a")], budget=str(int(total / (1 - laststand.RESERVE["burn"]))))
+    r = run(repo, calib, [review(), *edits("a")], budget=str(int(total / (1 - laststand.MODES["burn"]["reserve"]))))
     assert [j["title"] for j in r["jobs"]] == ["edit 1", REVIEW] and r["spent"] <= r["budget"]
 
 
@@ -310,7 +310,7 @@ def test_nothing_is_changed_once_the_review_has_begun(repo, calib, monkeypatch):
     a, b = edits("a", "b")
     b.est_override, b.signal = 60_000, 0.1
     total = 4 * cost(calib, a) + cost(calib, b) + 0.5 * cost(calib, review())
-    r = run(repo, calib, [review(), a, b], budget=str(int(total / (1 - laststand.RESERVE["burn"]))))
+    r = run(repo, calib, [review(), a, b], budget=str(int(total / (1 - laststand.MODES["burn"]["reserve"]))))
     assert [j["title"] for j in r["jobs"]] == ["edit 1", REVIEW] and r["skipped"] == ["edit 2"]
 
 
@@ -368,11 +368,12 @@ def test_whatever_the_jobs_and_the_budget_are(repo, calib, seed):
     made = [j["title"] for j in done if j["title"].startswith("edit")]
     wanted = sum(t.pinned and t.write for t in tasks)
     titles = [j["title"] for j in r["jobs"]]
-    assert len(made) <= max(most, wanted) and r["spent"] <= r["budget"] * (1 - laststand.RESERVE["burn"]) * (1 + 1e-9)
+    assert len(made) <= max(most, wanted)
+    assert r["spent"] <= r["budget"] * (1 - laststand.MODES["burn"]["reserve"]) * (1 + 1e-9)
     assert REVIEW not in titles or made and not any(t.startswith("edit") for t in titles[titles.index(REVIEW):])
     assert made or REVIEW not in r["skipped"]
     if made and REVIEW not in titles:  # a review of them has not been left out as long as there was money for it
-        left = r["budget"] * (1 - laststand.RESERVE["burn"]) - r["spent"]
+        left = r["budget"] * (1 - laststand.MODES["burn"]["reserve"]) - r["spent"]
         assert left < cost(calib, review(len(made)))
 
 

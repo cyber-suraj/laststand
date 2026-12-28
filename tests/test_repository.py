@@ -38,7 +38,7 @@ def test_documented_costs_and_worths_are_the_ones_in_the_code():
     assert set(rows) == set(laststand.KINDS)
     for name, kind in laststand.KINDS.items():
         cells = [cell.strip().replace(",", "") for cell in rows[name].split("|")]
-        assert [float(x) for x in cells[-3:]] == [kind.value, kind.overhead, kind.mult], name
+        assert [float(x) for x in cells[-3:]] == [kind.value, kind.tokens, kind.per_token], name
 
 
 # An address of a file in this repository, for pages that are also read in other places

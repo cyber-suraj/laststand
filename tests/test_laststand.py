@@ -258,6 +258,11 @@ def test_scan_skips_vendored_hidden_and_empty(plain):
     assert not any(f.path.endswith(("x.py", "empty.py")) for f in scan(plain).files)
 
 
+def test_only_what_the_scan_has_found_goes_into_a_prompt():
+    assert laststand.fill("`{path}` {loc}: {} {x} {{path}} {path!r}", {"path": "{loc}.py", "loc": 7}) == (
+        "`{loc}.py` 7: {} {x} {{loc}.py} {path!r}")
+
+
 def test_build_tasks_kinds_and_untested(plain):
     tasks = build_tasks(scan(plain), custom=["explain x"], custom_write=["do y"])
     kinds = {t.kind for t in tasks}

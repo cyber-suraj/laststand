@@ -5,7 +5,7 @@ import pytest
 
 import laststand
 from conftest import QUIET, records
-from laststand import RESERVE, Budget, Option, Result, Task, build_tasks, execute, parse_budget, run_mock, scan
+from laststand import MODES, Budget, Option, Result, Task, build_tasks, execute, parse_budget, run_mock, scan
 
 
 @pytest.mark.parametrize("text", ["$2,50", "2,50usd", "1,5M", "0,5M", "12,34", "1,,2", "1,500k", "1,5000", ",500"])
@@ -35,7 +35,7 @@ def test_the_question_names_the_most_that_can_be_spent(repo, monkeypatch, capsys
     monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or "y")
     laststand.main(["run", str(repo), "-b", budget, "--mode", mode])
     b = parse_budget(budget)
-    most = b.total * (1 - RESERVE[mode])
+    most = b.total * (1 - MODES[mode]["reserve"])
     [r] = records(repo)
     assert f"Spend up to {b.fmt(most)} now, paid by your Claude max plan? [y/N]" in asked[0]
     assert r["jobs"] and r["spent"] <= most + 0.0001  # the record is rounded
@@ -74,10 +74,10 @@ def test_the_most_a_run_can_cost_is_known_before_it_starts(plain, calib, unit):
     s = scan(plain)
     for i in range(40):
         budget = Budget(unit, 20_000 * 1.2 ** i if unit == "tokens" else 0.02 * 1.2 ** i)
-        for mode in RESERVE:
+        for mode in MODES:
             budget.spent = 0.0
             execute(s, build_tasks(s), budget, calib, "", list(laststand.MODELS), mode, executor="mock", **QUIET)
-            assert budget.spent <= budget.total * (1 - RESERVE[mode]) * (1 + 1e-9), (budget.total, mode)
+            assert budget.spent <= budget.total * (1 - MODES[mode]["reserve"]) * (1 + 1e-9), (budget.total, mode)
 
 
 @pytest.mark.parametrize("budget", ["$5", "2M"])
