@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -11,8 +12,8 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import QUIET, clean, only_checkout, patch_of, picture, records, report, sh, until, write
-from laststand import WINDOWS, Result, Task, execute, parse_budget, scan
+from conftest import QUIET, only_checkout, patch_of, picture, records, report, sh, until, write
+from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, price, scan
 from test_parallel import Team, edits, reports, statuses
 
 PYTHON = f'"{sys.executable}"'
@@ -69,7 +70,8 @@ def test_tests_that_fail_before_any_job_stop_the_run(tested, calib, monkeypatch)
     sh(tested, "commit", "-q", "-a", "-m", "red")
     team, (said, say) = Team(monkeypatch, work=no_session), heard()
     r = run(tested, calib, edits("a") + reports(1), say=say)
-    assert r["exit"] == 2 and r["stop"] == "needs setup: the tests fail on your last commit (exit code 1)"
+    assert r["exit"] == 2
+    assert r["stop"] == "needs setup: the tests do not pass on your last commit (FAILED src/beta.py def f0)"
     assert not r["jobs"] and not team.together and r["spent"] == 0
     assert "FAILED src/beta.py def f0" in "\n".join(said) and only_checkout(tested)
 
@@ -149,13 +151,32 @@ def test_a_run_that_only_reads_needs_no_tests(tested, calib, monkeypatch):
 
 # ------------------------------------------------------------ what lands
 
-def test_only_work_that_passes_the_tests_lands(tested, calib, monkeypatch):
+@pytest.fixture
+def trials(monkeypatch):
+    """What each run of the tests has brought. `takes` says how many seconds each one claims to have taken."""
+    real, trials = laststand.Bench.run, []
+
+    def noted(self, *args, **options):
+        trial = real(self, *args, **options)
+        trial.seconds = trials.takes(len(trials) + 1) if trials.takes else trial.seconds
+        trials.append(trial)
+        return trial
+
+    class Trials(list):
+        takes = None
+    trials = Trials()
+    monkeypatch.setattr(laststand.Bench, "run", noted)
+    return trials
+
+
+def test_only_work_that_passes_the_tests_lands(tested, calib, monkeypatch, trials):
     def job(folder, prompt, live):
         write(folder, f"src/{prompt[-1]}.py", "def (\n" if prompt == "edit 2" else "x = 1\n")
     Team(monkeypatch, work=job)
     before = picture(tested)
     r = run(tested, calib, edits(*"abc") + reports(1))
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "verified", "read 1": "report"}
+    assert len(trials) == 5  # two before the first job, and one for each that has changed something
     files = sh(tested, "ls-tree", "-r", "--name-only", r["branch"]).splitlines()
     assert "src/1.py" in files and "src/2.py" not in files and "src/3.py" in files
     bad = next(j for j in r["jobs"] if j["verdict"] == "parked")
@@ -210,7 +231,589 @@ def test_work_that_passes_alone_but_not_with_the_others_is_parked(tested, calib,
     assert "FAILED src/shop.py x + 1" in statuses(r)["edit 2"]
 
 
+@pytest.mark.parametrize("name, text, told", [
+    ("src/new.py", "x = 1\n", False), ("src/beta.py", "x = 1\n", False),
+    ("tests/more.py", "x = 1\n", False), ("tests/check.py", CHECK + "# more\n", False),
+    ("tests/check.py", "print('all well')\n", True), ("tests/conftest.py", "x = 1\n", True),
+    ("package.json", "{}\n", True), ("web/jest.config.js", "x = 1\n", True),
+])
+def test_a_job_that_changes_what_judges_it_is_verified_with_a_note(tested, calib, monkeypatch, name, text, told):
+    """The easiest way to pass a test is to delete it."""
+    Team(monkeypatch, work=lambda folder, *_: write(folder, name, text))
+    r = run(tested, calib, edits("a"))
+    note = f" (look at its changes to {name}: they decide what the tests say)" if told else ""
+    assert statuses(r) == {"edit 1": "ok (committed, tests pass)" + note} and verdicts(r) == {"edit 1": "verified"}
+
+
 def test_a_job_that_has_changed_nothing_needs_no_test(tested, calib, monkeypatch):
     Team(monkeypatch)
     r = run(tested, calib, edits("a"))
     assert statuses(r) == {"edit 1": "ok (nothing to commit)"} and verdicts(r) == {"edit 1": "unchanged"}
+
+
+# ------------------------------------------------------------ what the tests get to see
+
+SHOW = """import json, os, pathlib, sys
+seen = pathlib.Path(sys.argv[1])
+seen.write_text(json.dumps([dict(os.environ), os.getcwd(), sys.stdin.read()]), encoding="utf-8")
+"""
+
+
+def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tmp_path):
+    """They run code that a model has just written."""
+    secrets = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "github_pat",
+               "DB_PASSWORD", "DB_PWD", "SSH_AUTH_SOCK", "GOOGLE_APPLICATION_CREDENTIALS", "LASTSTAND_CLAUDE_ARGS",
+               "SENTRY_DSN", "SLACK_WEBHOOK_URL"]
+    for name in [*secrets, "PATTERN"]:
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("DATABASE_URL", "postgres://localhost:5432/test")
+    for name, value in (("PROD_DB", "postgres://shop:hunter2@db.example.org/shop"),
+                        ("JDBC", "jdbc:postgresql://db/shop?user=shop&password=hunter2")):
+        monkeypatch.setenv(name, value)
+        secrets.append(name)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "bin", os.environ["PATH"]]))
+    seen = tmp_path / "seen.json"
+    write(tested, "tests/show.py", SHOW + CHECK)
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "show")
+    Team(monkeypatch)
+    r = run(tested, calib, edits("a"), test=f'{PYTHON} tests/show.py "{seen}"')
+    env, folder, typed = json.loads(seen.read_text("utf-8"))
+    assert r["exit"] == 0 and not set(secrets) & set(env) and typed == ""
+    assert env["PATTERN"] == "x" and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
+    assert env["DATABASE_URL"] == "postgres://localhost:5432/test"
+    assert all(os.path.isabs(entry) for entry in env["PATH"].split(os.pathsep))
+    assert Path(folder).is_relative_to(laststand.state_dir(tested))
+
+
+def test_the_names_of_the_secrets_are_told_if_the_tests_fail_without_them(tested, calib, monkeypatch):
+    monkeypatch.setenv("SHOP_API_KEY", "hidden")
+    said, say = heard()
+    r = run(tested, calib, edits("a"), test=f"""{PYTHON} -c "import os; os.environ['SHOP_API_KEY']" """, say=say)
+    text = "\n".join(said)
+    assert r["exit"] == 2 and "look like secrets: " in text and "SHOP_API_KEY" in text and "hidden" not in text
+
+
+INSTALL = """import pathlib, shutil
+lib = pathlib.Path("node_modules/lib.js")
+assert lib.read_text() == "from the checkout"
+shutil.rmtree("node_modules")  # this is what `npm ci` does first
+lib.parent.mkdir()
+lib.write_text("from the checkout")
+"""
+
+
+def test_dependencies_are_there_and_belong_to_the_copy(tested, calib, monkeypatch):
+    """The command may install or generate something. Through a link it would do that to the user's files."""
+    write(tested, "package.json", "{}\n")
+    write(tested, "web/package.json", "{}\n")
+    write(tested, ".gitignore", "node_modules/\n")
+    write(tested, "tests/install.py", INSTALL + 'assert pathlib.Path("web/node_modules/a/b.js").exists()\n' + CHECK)
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "node")
+    write(tested, "node_modules/lib.js", "from the checkout")
+    write(tested, "web/node_modules/a/b.js")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    before = picture(tested)
+    r = run(tested, calib, edits("a"), test=f"{PYTHON} tests/install.py")
+    assert verdicts(r) == {"edit 1": "verified"} and picture(tested) == before
+
+
+def test_dependencies_that_git_tracks_are_those_of_the_commit(tested, calib, monkeypatch):
+    write(tested, "composer.json", "{}\n")
+    write(tested, "vendor/lib.php", "from the commit")
+    command = suite(tested, "import pathlib\nassert pathlib.Path('vendor/lib.php').read_text() == 'from the commit'\n"
+                            "assert not pathlib.Path('vendor/new.php').exists()\n" + CHECK)
+    write(tested, "vendor/lib.php", "changed since")
+    write(tested, "vendor/new.php")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"), test=command)) == {"edit 1": "verified"}
+
+
+@pytest.mark.skipif(WINDOWS, reason="a link needs special rights there")
+def test_a_package_of_the_same_repository_is_the_one_in_the_copy(tested, calib, monkeypatch):
+    """An installation links it into `node_modules`."""
+    write(tested, "package.json", "{}\n")
+    write(tested, ".gitignore", "node_modules/\n")
+    command = suite(tested, "import pathlib\nif pathlib.Path('src/new.py').exists():\n"
+                            "    assert pathlib.Path('node_modules/shop/new.py').exists()\n" + CHECK)
+    (tested / "node_modules").mkdir()
+    (tested / "node_modules" / "shop").symlink_to("../src")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"), test=command)) == {"edit 1": "verified"}
+
+
+@pytest.mark.skipif(WINDOWS, reason="a link needs special rights there")
+def test_dependencies_are_not_copied_through_a_link_that_leads_out(tested, calib, monkeypatch, tmp_path):
+    """The commit has a link in the place of a folder that the checkout really has."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (tested / "web").symlink_to(outside)
+    write(tested, ".gitignore", "node_modules/\n")
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "link")
+    (tested / "web").unlink()
+    write(tested, "web/package.json", "{}\n")
+    write(tested, "web/node_modules/lib.js")
+    sh(tested, "rm", "-q", "--cached", "web")
+    sh(tested, "add", "web/package.json")
+    Team(monkeypatch)
+    r = run(tested, calib, edits("a"))
+    assert r["exit"] == 0 and not list(outside.iterdir())
+
+
+SPOILS = """import pathlib
+lib = pathlib.Path("node_modules/lib.js")
+if pathlib.Path("src/1.py").exists():
+    lib.write_text("spoilt")
+assert lib.read_text() == "from the checkout"
+"""
+
+
+def test_work_that_is_parked_has_no_say_in_the_tests_of_other_work(tested, calib, monkeypatch):
+    """Its code has run, and can have changed the dependencies."""
+    write(tested, "package.json", "{}\n")
+    write(tested, ".gitignore", "node_modules/\n")
+    command = suite(tested, SPOILS + CHECK)
+    write(tested, "node_modules/lib.js", "from the checkout")
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"))
+    r = run(tested, calib, edits(*"abc"), test=command)
+    assert verdicts(r) == {"edit 1": "parked", "edit 2": "verified", "edit 3": "verified"}
+
+
+@pytest.mark.skipif(not WINDOWS, reason="only Windows has these links")
+def test_dependencies_that_lead_in_circles_are_copied_without_that_link(tested, calib, monkeypatch):
+    """Packages of one repository that use each other."""
+    write(tested, "package.json", "{}\n")
+    write(tested, ".gitignore", "node_modules/\n")
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "node")
+    write(tested, "node_modules/lib.js")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(tested / "node_modules" / "shop"), str(tested)], check=True)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"))) == {"edit 1": "verified"}
+
+
+INSTALLS = """import pathlib, sys
+packages = "Lib/site-packages" if sys.platform == "win32" else "lib/python*/site-packages"
+info = next(pathlib.Path(sys.prefix).glob(packages)) / "shop-1.0.dist-info"
+info.mkdir(exist_ok=True)
+(info / "direct_url.json").write_text('{"url": "' + pathlib.Path.cwd().as_uri() + '", "dir_info": {"editable": true}}')
+import shop
+assert shop.total(1) == 2
+"""
+
+
+def test_a_command_that_installs_the_copy_for_the_user_is_refused(editable, calib, monkeypatch):
+    """`pip install -e . && pytest` leads the user's own environment to a folder that is about to be deleted. If this
+    went on, there could be the work of a bad job in it."""
+    suite(editable, INSTALLS)
+    Team(monkeypatch, work=no_session)
+    r = run(editable, calib, edits("a"), test="python tests/suite.py")
+    assert r["exit"] == 2 and r["stop"] == f"needs setup: the command installs the copy into {editable / '.venv'}"
+
+
+LEAVES = """import pathlib
+for name in ("junk.db", "ignored.log", "obj", "target/built.o"):
+    file = pathlib.Path(name)
+    print(name, file.exists())
+    file.parent.mkdir(exist_ok=True)
+    file.write_text("left behind")
+"""
+
+
+def test_a_test_run_finds_what_was_built_before_and_nothing_else(tested, calib, monkeypatch):
+    """A database that the last run has filled would make the next one fail. Compiled code only saves time."""
+    write(tested, ".gitignore", "*.log\ntarget/\n")
+    write(tested, "tests/leaves.py", LEAVES + CHECK)
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "leaves")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "def (\n"))
+    r = run(tested, calib, edits("a"), test=f"{PYTHON} tests/leaves.py")
+    [output] = laststand.state_dir(tested).glob("out/*-tests.txt")
+    assert output.read_text("utf-8").splitlines()[:4] == ["junk.db False", "ignored.log False", "obj False",
+                                                          "target/built.o True"]
+    assert verdicts(r) == {"edit 1": "parked"}
+
+
+def test_two_versions_of_one_size_within_a_second_are_not_mixed_up(tested, calib, monkeypatch):
+    """Python would take the compiled file of the first one for that of the second."""
+    write(tested, "src/shop.py", "price = 1\n")
+    write(tested, "tests/price.py", "import shop\nassert shop.price < 3, shop.price\n")
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "price")
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, "src/shop.py", f"price = {prompt[-1]}\n"))
+    r = run(tested, calib, [t for t in edits("a", "a", "a", "a") if t.title != "edit 1"],
+            test=f"{PYTHON} tests/price.py")
+    assert verdicts(r) == {"edit 2": "verified", "edit 3": "parked", "edit 4": "parked"}
+
+
+# ------------------------------------------------------------ tests that do not behave
+
+def slow_with(name, seconds):
+    """A suite that takes this long as soon as a certain file exists."""
+    return f"import pathlib, time\nif pathlib.Path({name!r}).exists():\n    time.sleep({seconds})\n" + CHECK
+
+
+def suite(root, text, name="tests/suite.py"):
+    write(root, name, text)
+    sh(root, "add", "-A")
+    sh(root, "commit", "-q", "-m", "suite")
+    return f"{PYTHON} {name}"
+
+
+def test_tests_that_never_end_are_stopped(tested, calib, monkeypatch):
+    """Such as those of a job that has written an endless loop."""
+    monkeypatch.setattr(laststand.Run, "test_limit", lambda self: 1.0 if self.longest else 20.0)
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    command = suite(tested, slow_with("src/2.py", 60))
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"))
+    began = time.monotonic()
+    r = run(tested, calib, edits("a", "b", "c"), test=command)
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "verified"}
+    assert "stopped after 1s" in statuses(r)["edit 2"] and time.monotonic() - began < 30
+
+
+def test_tests_that_print_without_end_are_stopped(tested, calib, monkeypatch):
+    """They would fill the disk before their time is over."""
+    monkeypatch.setattr(laststand, "FLOOD", 1_000_000)
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    command = suite(tested, "import pathlib, time\nwhile pathlib.Path('src/1.py').exists():\n"
+                            "    print('x' * 10_000)\n    time.sleep(0.001)\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/1.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), test=command)
+    assert statuses(r)["edit 1"].startswith("parked: the tests fail with it: stopped after 1 MB of output")
+
+
+SERVER = """import os, sys, time
+with open(sys.argv[1], "a") as mark:
+    print(os.getpid(), file=mark)
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(WINDOWS, reason="there the tests can leave something running")
+def test_a_server_that_a_test_has_left_running_is_ended(tested, calib, monkeypatch, tmp_path):
+    """It also holds on to the output of the tests, which nobody may wait for."""
+    mark = tmp_path / "server"
+    write(tested, "tests/server.py", SERVER)
+    command = suite(tested, "import subprocess, sys, time\n" + CHECK
+                    + f"subprocess.Popen([sys.executable, 'tests/server.py', {str(mark)!r}])\n"
+                      f"while not pathlib.Path({str(mark)!r}).exists(): time.sleep(0.01)\n")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    began = time.monotonic()
+    r = run(tested, calib, edits("a"), test=command)
+    assert verdicts(r) == {"edit 1": "verified"} and time.monotonic() - began < 30
+
+    def gone(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0] == "Z" if Path("/proc/self").exists() \
+                else os.kill(pid, 0)
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+    assert all(until(lambda pid=int(pid): gone(pid)) for pid in mark.read_text().split())
+
+
+def test_only_the_end_of_what_the_tests_print_is_kept(tested, calib, monkeypatch):
+    command = suite(tested, "print('x' * 3_000_000)\nprint('\\x1b[31mred\\x1b[0m')\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "def (\n"))
+    run(tested, calib, edits("a"), test=command)
+    [output] = laststand.state_dir(tested).glob("out/*-tests.txt")
+    text = output.read_text("utf-8")
+    assert len(text) <= laststand.OUTPUT_LIMIT and "SyntaxError" in text and "\nred\n" in text
+
+
+def test_tests_that_begin_to_fail_by_themselves_end_the_editing(tested, calib, monkeypatch, tmp_path):
+    """Every other job would be parked as well, whatever it does, and all of them have to be paid for."""
+    mark, (said, say) = tmp_path / "the server is down", heard()
+    command = suite(tested, f"import pathlib\nassert not pathlib.Path({str(mark)!r}).exists(), 'no server'\n" + CHECK)
+
+    def job(folder, prompt, live):
+        kind, number = prompt.split()
+        write(folder, f"src/{number}.py", "x = 1\n")
+        if kind == "edit" and number != "1":  # not before the one ahead of it is done with
+            assert until(lambda: any(line.startswith(f"  [{int(number) - 1}] ") and "tok, $" in line for line in said))
+        if prompt == "edit 2":
+            mark.touch()
+    Team(monkeypatch, work=job)
+    r = run(tested, calib, edits(*"abcdef") + reports(1), test=command, say=say)
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "parked", "edit 4": "parked",
+                           "read 1": "report"}  # the fourth one had begun by then
+    assert all(statuses(r)[f"edit {n}"].startswith("parked: the tests have begun to fail without it as well: ")
+               for n in (3, 4)) and "AssertionError: no server" in statuses(r)["edit 2"]
+    assert "the tests have begun to fail without any new work as well" in r["stop"] and len(r["skipped"]) == 2
+
+
+def test_two_bad_jobs_in_a_row_do_not_end_the_editing(tested, calib, monkeypatch, trials):
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py",
+                                                              "x = 1\n" if int(prompt[-1]) > 4 else "def (\n"))
+    r = run(tested, calib, edits(*"abcdef"))
+    assert list(verdicts(r).values()) == ["parked"] * 4 + ["verified"] * 2 and r["stop"] == "all jobs done"
+    assert len(trials) == 2 + 6 + 2  # after the second and the fourth one, what has landed is tested without it
+
+
+def test_an_interrupt_is_not_taken_for_tests_that_fail_by_themselves(tested, calib, monkeypatch, tmp_path, trials):
+    """It comes while what has landed is tested once more, after two bad jobs."""
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    mark = tmp_path / "waits"
+    command = suite(tested, waits_for(tmp_path / "never", "src/wait.py", mark))
+    furnish = laststand.Bench.furnish
+
+    def prepare(self):
+        furnish(self)
+        if len(trials) == 4:
+            write(self.copy.folder, "src/wait.py", "x = 1\n")
+    monkeypatch.setattr(laststand.Bench, "furnish", prepare)
+    threading.Thread(target=lambda: until(mark.exists) and signal.raise_signal(signal.SIGINT), daemon=True).start()
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "def (\n"))
+    r = run(tested, calib, edits("a", "b"), test=command)
+    assert r["stop"] == "interrupted" and trials[4].cut
+    assert statuses(r)["edit 2"].startswith("parked: the tests fail with it: SyntaxError")
+
+
+# ------------------------------------------------------------ while the tests are running
+
+def waits_for(go, name="src/1.py", mark=None):
+    """A suite that passes, but as soon as a certain file exists only once another one is there. `mark` says that it has
+    begun to wait."""
+    begun = f"    pathlib.Path({str(mark)!r}).touch()\n" if mark else ""
+    return (f"import pathlib, time\nif pathlib.Path({name!r}).exists():\n{begun}    end = time.monotonic() + 30\n"
+            f"    while not pathlib.Path({str(go)!r}).exists():\n        assert time.monotonic() < end, 'too late'\n"
+            "        time.sleep(0.01)\n" + CHECK)
+
+
+def test_other_jobs_go_on_meanwhile_but_none_on_the_same_file(tested, calib, monkeypatch, tmp_path):
+    go = tmp_path / "go"
+    command = suite(tested, waits_for(go))
+
+    def job(folder, prompt, live):
+        if prompt == "edit 2":
+            time.sleep(0.5)  # there is a free place beside it for a while
+            go.touch()
+        if prompt == "edit 3":  # it is about the same file as the first one, and builds on its work
+            assert (folder / "src/1.py").exists()
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+    Team(monkeypatch, work=job)
+    r = run(tested, calib, edits("a", "b", "a"), 2, test=command)
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "verified", "edit 3": "verified"}
+
+
+def test_only_so_many_jobs_wait_for_the_tests(tested, calib, monkeypatch, tmp_path):
+    """Each of them has a copy of the repository."""
+    go = tmp_path / "go"
+    command = suite(tested, waits_for(go))
+
+    def job(folder, prompt, live):
+        if prompt == "edit 2":
+            threading.Timer(0.5, go.touch).start()
+        assert go.exists() or prompt != "edit 3"
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+    Team(monkeypatch, work=job)
+    assert set(verdicts(run(tested, calib, edits(*"abc"), 1, test=command)).values()) == {"verified"}
+
+
+def test_tests_that_take_long_are_heard_of(tested, calib, monkeypatch):
+    monkeypatch.setattr(laststand, "PROGRESS", 0.5)
+    said, say = heard()
+    command = suite(tested, "import time\ntime.sleep(1.5)\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    run(tested, calib, edits("a"), test=command, say=say)
+    assert "  0 min, the tests are still running" in said and "  [1] 0 min, the tests are still running" in said
+
+
+def test_an_interrupt_ends_the_tests_and_keeps_the_work(tested, calib, monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    mark, begun = tmp_path / "waits", time.monotonic()
+    command = suite(tested, waits_for(tmp_path / "never", mark=mark))
+    threading.Thread(target=lambda: until(mark.exists) and signal.raise_signal(signal.SIGINT), daemon=True).start()
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"))
+    before = picture(tested)
+    r = run(tested, calib, edits(*"a"), test=command)
+    [job] = r["jobs"]
+    assert r["exit"] == 130 and r["stop"] == "interrupted" and time.monotonic() - begun < 25
+    assert job["status"].startswith("parked: no test result (interrupted)") and "src/1.py" in patch_of(r, job)
+    assert picture(tested) == before and only_checkout(tested)
+
+
+def test_an_interrupt_before_the_first_job_ends_the_tests_too(tested, calib, monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    mark, begun = tmp_path / "waits", time.monotonic()
+    command = suite(tested, waits_for(tmp_path / "never", "src/beta.py", mark))
+    threading.Thread(target=lambda: until(mark.exists) and signal.raise_signal(signal.SIGINT), daemon=True).start()
+    Team(monkeypatch, work=no_session)
+    r = run(tested, calib, edits("a"), test=command)
+    assert r["exit"] == 130 and r["stop"] == "interrupted" and not r["jobs"] and time.monotonic() - begun < 25
+    assert only_checkout(tested)
+
+
+def test_a_crash_ends_the_tests_and_keeps_the_work(tested, calib, monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    mark, begun = tmp_path / "waits", time.monotonic()
+    command = suite(tested, waits_for(tmp_path / "never", mark=mark))
+
+    def job(folder, prompt, live):
+        if prompt == "read 1":
+            assert until(mark.exists)
+            raise ValueError("boom")
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+    Team(monkeypatch, work=job)
+    with pytest.raises(ValueError, match="boom"):
+        run(tested, calib, edits("a", "b") + reports(1), 2, test=command)
+    [r] = records(tested)
+    for n in (1, 2):  # one is with the tests, the other waits for them
+        assert statuses(r)[f"edit {n}"].startswith("parked: no test result (the run has crashed)")
+        assert f"src/{n}.py" in patch_of(r, r["jobs"][n - 1])
+    assert time.monotonic() - begun < 25 and only_checkout(tested)
+
+
+def test_a_limit_of_the_plan_ends_the_sessions_but_not_the_tests(tested, calib, monkeypatch, tmp_path):
+    """They cost nothing, and the work is paid for."""
+    mark, go = tmp_path / "waits", tmp_path / "go"
+    command = suite(tested, waits_for(go, mark=mark))
+
+    def job(folder, prompt, live):
+        if prompt == "read 1":
+            assert until(mark.exists)
+            live.over = laststand.OVERAGE
+            assert until(lambda: live.stopped)
+            go.touch()
+            return Result(False, 3000, 0.01, error=live.stopped)
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+    Team(monkeypatch, work=job)
+    r = run(tested, calib, edits("a", "b") + reports(1), 2, test=command)
+    assert verdicts(r) == {"edit 1": "verified", "edit 2": "verified", "read 1": "failed"}
+    assert r["stop"] == "stopped: " + laststand.OVERAGE and r["exit"] == 1
+
+
+# ------------------------------------------------------------ the deadline
+
+def session_time(calib):
+    """How long a job of ours is expected to take."""
+    [task] = tasks = edits("a")
+    price(tasks, "", parse_budget("2M"), ["opus"], calib)
+    return task.options[0].seconds
+
+
+def test_an_editing_job_starts_only_if_there_is_time_for_its_tests_too(tested, calib, monkeypatch, trials):
+    """And for those of all jobs at work, as the tests take one after the other."""
+    team, trials.takes = Team(monkeypatch, 2, pause=0.1), lambda n: 1000.0
+    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 2500)
+    assert team.peak == 2 and len(r["jobs"]) == 4 and r["stop"] == "all jobs done"
+
+
+def test_once_the_tests_are_quick_more_jobs_fit(tested, calib, monkeypatch, trials):
+    """The first run of the tests may have to compile everything."""
+    trials.takes = lambda n: 1000.0 if n < 3 else 1.0
+    team = Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"), start=2)
+    r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 1500)
+    assert len(team.together[0]) == 1 and team.peak == 3 and len(r["jobs"]) == 4
+
+
+def test_without_time_for_the_tests_only_jobs_that_read_start(tested, calib, monkeypatch, trials):
+    trials.takes = lambda n: 1000.0
+    Team(monkeypatch)
+    r = run(tested, calib, edits("a", "b") + reports(1), deadline=time.time() + session_time(calib) + 500)
+    assert verdicts(r) == {"read 1": "report"} and r["stop"] == "deadline reached"
+
+
+def test_the_tests_get_a_multiple_of_their_usual_time_but_not_more_than_is_left(tested, calib):
+    s = scan(tested)
+    a_run = laststand.Run(s, edits("a"), parse_budget("2M"), calib, "", ["opus"], task_timeout=900, **QUIET)
+    assert a_run.test_limit() == 900  # nobody knows yet how long they take
+    a_run.longest = 100.0
+    assert a_run.test_limit() == 360
+    a_run.deadline = time.time() + 50
+    assert 45 < a_run.test_limit() <= 50
+    a_run.pool.shutdown()
+
+
+def test_the_deadline_ends_the_tests_and_keeps_the_work(tested, calib, monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    make, runs, began = laststand.Run.__init__, [], time.monotonic()
+
+    def made(self, *args, **options):
+        runs.append(self)
+        make(self, *args, **options)
+    monkeypatch.setattr(laststand.Run, "__init__", made)
+
+    def job(folder, prompt, live):
+        runs[0].deadline = time.time() + 1  # it has taken much longer than anybody thought
+        write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
+        write(folder, "src/late.py", "x = 1\n")
+    Team(monkeypatch, 2, work=job)
+    r = run(tested, calib, edits("a", "b"), 2, test=suite(tested, waits_for(tmp_path / "never", "src/late.py")))
+    assert all(s.startswith("parked: no test result (the deadline has come)") for s in statuses(r).values())
+    assert [f"src/{j['title'][-1]}.py" in patch_of(r, j) for j in r["jobs"]] == [True, True]
+    assert r["stop"] in ("deadline reached", "all jobs done") and time.monotonic() - began < 25
+
+
+# ------------------------------------------------------------ what the user and the models are told
+
+def test_a_job_knows_what_will_be_run_on_its_work(repo):
+    s = scan(repo)
+    assert not any("put to the test" in t.prompt for t in build_tasks(s))
+    s.test = "npm test"
+    assert all(("put to the test with `npm test`" in t.prompt) == t.write for t in build_tasks(s))
+
+
+def test_the_question_names_the_command_and_nothing_starts_it_before(tested, monkeypatch, capsys, tmp_path):
+    """It runs what a model has written, with all the rights of the user."""
+    mark, asked = tmp_path / "started", []
+    command = f"""{PYTHON} -c "open(r'{mark}', 'w')" """.strip()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or "n")
+    assert laststand.main(["plan", str(tested), "-b", "2M", "--test", command]) == 0
+    assert f"\ntests: {command} (first on your last commit" in capsys.readouterr().out
+    assert laststand.main(["run", str(tested), "-b", "2M", "--test", command]) == 1
+    assert f"and run `{command}` on what the jobs write? [y/N]" in asked[0]
+    assert laststand.main(["run", str(tested), "-b", "2M", "--test", command, "-y", "--executor", "mock"]) == 0
+    assert not mark.exists()
+
+
+def test_without_a_command_the_plan_says_that_nothing_checks_the_jobs(repo, monkeypatch, capsys):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda q: print(q) or "n")
+    assert laststand.main(["run", str(repo), "-b", "2M"]) == 1
+    said = capsys.readouterr().out
+    assert "\ntests: none. Nothing checks what the jobs change" in said and "on what the jobs write" not in said
+
+
+def test_the_last_line_has_the_counts(fake_claude, tested, capsys):
+    """And all of it with a program in the place of the CLI. Each editing session leaves the same file behind."""
+    fake_claude("replay")
+    assert laststand.main(["run", str(tested), "-b", "2M", "-y", "-j", "2", "--test", SUITE]) == 0
+    [r] = records(tested)
+    changes = list(verdicts(r).values()).count("unchanged")
+    assert f"done: 1 verified, 0 unverified, 0 parked, {len(r['jobs']) - changes - 1} reports, {changes} without a" in (
+        said := capsys.readouterr().out) and "they pass, in 0s, and fail once the code is broken" in said
+    assert "half.py" in sh(tested, "ls-tree", "--name-only", r["branch"])
+
+
+def test_what_the_tests_say_does_not_break_the_table_of_the_report(tested, calib, monkeypatch):
+    write(tested, "never.txt", "src/beta.py a|b\n")
+    sh(tested, "commit", "-q", "-a", "-m", "a|b")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/beta.py", "# a|b\n"))
+    r = run(tested, calib, edits("a"))
+    assert "FAILED src/beta.py a|b" in statuses(r)["edit 1"]
+    rows = [line for line in report(tested).splitlines() if line.startswith("|")]
+    assert len(rows) == 3 and {row.count("|") for row in rows} == {9}
+
+
+@pytest.mark.parametrize("said, line", [
+    ("tests/test_a.py .F  [100%]\n==== FAILURES ====\n____ test_a ____\n>  assert 1 == 2\nE  assert 1 == 2\n"
+     "==== short test summary info ====\nFAILED tests/test_a.py::test_a - assert 1 == 2\n", "FAILED tests/test_a.py::"),
+    ("E  ModuleNotFoundError: No module named 'shop'\nERROR tests/test_a.py\n", "E ModuleNotFoundError: No module"),
+    ("F.\n====\nFAIL: test_a (test_a.A.test_a)\n----\nTraceback (most recent call last):\n", "FAIL: test_a (test_a"),
+    (" FAIL  src/a.test.js\n  x adds (3 ms)\n", "FAIL src/a.test.js"),
+    ("ok  \tshop/a\t0.1s\n--- FAIL: TestB (0.00s)\n    b_test.go:9: got 1\nFAIL\n", "--- FAIL: TestB (0.00s)"),
+    ("test a ... ok\ntest b ... FAILED\n\nfailures:\n", "test b ... FAILED"),
+    ("TAP version 13\nok 1 - a\nnot ok 2 - b\n", "not ok 2 - b"),
+    ("src/a.c:3:1: error: expected ';' before '}' token\nmake: *** [Makefile:2: test] Error 1\n", "src/a.c:3:1: error"),
+    ("nothing that says so\n", "exit code 3"),
+])
+def test_the_status_has_the_line_that_says_what_has_failed(tested, calib, monkeypatch, said, line):
+    command = suite(tested, f"import sys\nif {said!r} and __import__('pathlib').Path('src/1.py').exists():\n"
+                            f"    sys.stdout.write({said!r})\n    sys.exit(3)\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/1.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), test=command)
+    assert statuses(r)["edit 1"].startswith(f"parked: the tests fail with it: {line}")

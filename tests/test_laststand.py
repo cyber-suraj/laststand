@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, answer_auth,
-                      clean, kept_files, make_files, patch_of, records, report, sh, todo_jobs, writer_stub)
+from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, UNTESTED,
+                      answer_auth, clean, kept_files, make_files, patch_of, records, report, sh, todo_jobs,
+                      writer_stub)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                        goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
@@ -704,7 +705,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(pkg)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed, not tested)"
+    assert r["jobs"][0]["status"] == UNTESTED
     assert r["branch"] and r["branch"] in sh(top, "branch", "--list", "laststand*")
     assert sh(top, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert (top / "keep.txt").read_text() == "keep\n"
@@ -717,7 +718,7 @@ def test_existing_branch_named_laststand_does_not_crash(repo, calib, monkeypatch
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == "ok (committed, not tested)"
+    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == UNTESTED
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
 
 
@@ -789,7 +790,7 @@ def test_commits_do_not_go_through_the_repos_hooks_or_signing(repo, calib, monke
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and r["branch"]
+    assert r["jobs"][0]["status"] == UNTESTED and r["branch"]
     assert not (repo.parent / "hooks-ran").exists()
 
 
@@ -807,7 +808,7 @@ def test_a_job_that_edits_a_tracked_hook_cannot_get_it_executed(repo, calib, mon
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed, not tested)" and not (repo.parent / "pwned").exists()
+    assert r["jobs"][0]["status"] == UNTESTED and not (repo.parent / "pwned").exists()
 
 
 def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(repo, calib, monkeypatch):
@@ -827,7 +828,7 @@ def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(rep
     s = scan(repo)
     r = execute(s, build_tasks(s), parse_budget("5M"), calib, "", ["opus"], **QUIET)
     assert calls.count(True) == 1 and calls.count(False) >= 1  # report jobs still run
-    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git add failed")]
+    failed = [j for j in r["jobs"] if j["status"].startswith("parked: git add failed")]
     assert len(failed) == 1 and "'gone' failed" in failed[0]["status"] and "jobs were dropped" in r["stop"]
     assert kept_files(r, failed[0]) == {"w.py": "x = 1\n"}
     assert r["branch"] == "" and sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main"

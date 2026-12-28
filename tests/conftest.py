@@ -17,6 +17,7 @@ REAL_CLAUDE_CLI = laststand.claude_cli
 REAL_CLAUDE_COMMAND = laststand.claude_command
 FAKE_CLAUDE = [sys.executable, str(Path(__file__).with_name("fake_claude.py"))]
 QUIET = dict(say=lambda *_: None)
+UNTESTED = "ok (committed, not tested)"  # the status of work that lands where no tests are named
 
 # What `claude auth status` answers, with invented identity fields.
 IDENTITY = {"email": "someone@example.org", "orgId": "org-1234", "orgName": "Someone's Organization"}

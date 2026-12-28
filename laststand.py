@@ -652,7 +652,9 @@ def rules(s: RepoScan, write: bool) -> str:
     """The footer every job prompt ends with."""
     if not write:
         return RULES_READ
-    return RULES_WRITE + (f" Follow the conventions in {s.conventions}." if s.conventions else "")
+    return (RULES_WRITE + (f" Follow the conventions in {s.conventions}." if s.conventions else "")
+            + (f" Afterwards your work is put to the test with `{one_line(s.test)}`, and dropped if that fails. You "
+               "cannot run it yourself, so read carefully. Nothing new can be installed for it." if s.test else ""))
 
 
 def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> list:
@@ -1358,16 +1360,25 @@ class Worktree:
         return said
 
 
-# Environment variables that the tests do not get, going by their names: they run code that a model has just written.
-PRIVATE = re.compile(r"^(anthropic|claude|laststand)|key|token|secret|passw|credential|auth|(^|_)pat$", re.I)
+# Environment variables that the tests do not get, going by their names or by a password in their value: they run
+# code that a model has just written.
+PRIVATE = re.compile(r"^(anthropic|claude|laststand)|key|token|secret|passw|passphrase|_pwd|credential|auth(?!or_)"
+                     r"|dsn|webhook|connection_?string|(^|_)pat$", re.I)
+HAS_PASSWORD = re.compile(r"://[^/\s@]*:[^/\s@]+@|\b(password|pwd|accountkey)=", re.I)
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",), "Gemfile": ("vendor", ".bundle")}
-KEPT = tuple({name for names in DEPENDENCIES.values() for name in names}  # and what a compiler can use again
-             | {"target", "build", "obj", ".gradle"})
+# These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
+KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
 CONFIG_RE = re.compile(r"(^|[._-])(config|conf|rc|setup|noxfile|gulpfile|gruntfile)\.[a-z]+$", re.I)
 BROKEN = "laststand broke this file on purpose ((\n"  # no language takes that for a program
-FAILED_RE = re.compile(r"^.*(?:\bFAIL|\bnot ok\b|\bError\b).*$", re.M)
+# Files that say how the tests are run. Together with the tests they are what the work of a job is judged by.
+TEST_SETUP_RE = re.compile(r"(^|/)(package\.json|composer\.json|makefile|justfile|rakefile|conftest\.py|pyproject\.toml"
+                           r"|(setup|tox|pytest)\.(cfg|ini)|cargo\.toml|pom\.xml|build\.gradle(\.kts)?)$", re.I)
+# The line that says what has failed. The second one is for tests that have no better one than an error message.
+FAILED_RES = [re.compile(line, re.M) for line in (r"^(?!\s*=).*(?:\bFAIL|\bnot ok\b|[✖✕✗]).*$",
+                                                  r"^.*(?:Error|\berror|\bERROR)\b.*$")]
 OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the last ones
+FLOOD = 100_000_000  # bytes that they may print
 
 
 def test_env(root: Path, folder: Path) -> tuple[dict, list]:
@@ -1375,8 +1386,9 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
 
     A project that is installed with `pip install -e` is one that Python finds in the user's checkout, where all is
     well whatever a job has done. So the copy comes first."""
-    left_out = sorted(name for name in os.environ if PRIVATE.search(name))
+    left_out = sorted(name for name, value in os.environ.items() if PRIVATE.search(name) or HAS_PASSWORD.search(value))
     env = {name: value for name, value in os.environ.items() if name not in left_out}
+    env.pop("NoDefaultCurrentDirectoryInExePath", None)  # it is for us. The command is to work as the user knows it
     path = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]  # never a program from the current folder
     for venv in (root / ".venv", root / "venv"):
         if (venv / "pyvenv.cfg").is_file():
@@ -1389,13 +1401,23 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
             "CI": "true"}, left_out  # some tools wait for further changes after the tests, unless they see this
 
 
+@dataclass
+class Trial:
+    """What one run of the tests has brought."""
+    why: str  # they have not passed. "" if they have
+    said: str  # the end of what they have printed
+    seconds: float
+    cut: bool  # we have ended them
+    alone: bool = False  # they do not pass without the work of that job either
+
+
 class Bench:
     """A copy of the repository in which the tests of the user run, on one commit after the other."""
 
     def __init__(self, command: str, root: Path, copy: Worktree):
         self.command, self.root, self.copy = command, root, copy
         self.env, self.left_out = test_env(root, copy.folder)
-        self.furnish()
+        self.spoilt = True  # the dependencies have to be copied, again if need be
 
     def furnish(self) -> None:
         """Copy the installed dependencies from the checkout. A link would be quicker, but the command may install or
@@ -1406,14 +1428,17 @@ class Bench:
             for name in DEPENDENCIES[manifest.name]:
                 source, target = top / manifest.parent / name, self.copy.path / manifest.parent / name
                 if source.is_dir() and not target.exists() and self.copy.inside(target.parent):
-                    shutil.copytree(source, target, symlinks=True, copy_function=unless_interrupted)
+                    shutil.copytree(source, target, symlinks=True, ignore=junctions, copy_function=unless_interrupted)
 
-    def run(self, commit: str, limit: float, live: Live, broken: tuple = (), tell=None) -> tuple[str, str]:
-        """Run the tests on a commit, or on one with these files broken. Returns why they do not pass, or "", and what
-        they have printed. `tell` gets a line about it once a minute."""
-        self.copy.reset(commit, KEPT)
+    def run(self, commit: str, limit: float, live: Live, broken: tuple = (), tell=None) -> Trial:
+        """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
+        # What the tests have left behind must not help or harm other work, unless they have passed with it.
+        self.copy.reset(commit, () if self.spoilt else KEPT)
+        if self.spoilt:
+            self.furnish()
+        self.spoilt = not broken
         for name in broken:
-            if self.copy.inside(path := self.copy.folder / name):
+            if (path := self.copy.folder / name).is_file() and self.copy.inside(path):
                 path.write_text(BROKEN, encoding="utf-8")
         began = time.monotonic()
         with scratch_file() as out:  # not a pipe: a server that a test has left behind would keep that open
@@ -1428,14 +1453,33 @@ class Bench:
                             live.stop("interrupted")
                         elif time.monotonic() - began > limit:
                             live.stop(f"stopped after {limit:.0f}s")
+                        elif os.fstat(out.fileno()).st_size > FLOOD:
+                            live.stop(f"stopped after {FLOOD / 1e6:.0f} MB of output")
                         if tell and (news := live.news()):
                             tell(f"  {news}")
                 finally:
                     live.kill()  # whatever it has started and left behind
                     live.attach(None)
+            seconds = time.monotonic() - began
             out.seek(max(0, out.seek(0, os.SEEK_END) - OUTPUT_LIMIT))
             said = printable(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.read().decode("utf-8", "replace")))
-        return live.stopped or (f"exit code {p.returncode}" if p.returncode else ""), said
+        why = live.stopped
+        if p.returncode and not why:
+            why = next((one_line(line[0])[:150] for r in FAILED_RES if (line := r.search(said))),
+                       f"exit code {p.returncode}")
+        if not why:
+            self.spoilt = False
+        return Trial(why, said, seconds, bool(live.stopped))
+
+    def installed_in(self) -> str:
+        """The virtual environment of the user's into which the command has installed this copy, or ""."""
+        venv, work = self.env.get("VIRTUAL_ENV", ""), self.copy.path.parent
+        mark = f"{work.parent.name[-8:]}/{work.name}/"  # the part of its address that is written the same everywhere
+        for packages in ("lib/python*/site-packages", "Lib/site-packages"):
+            for origin in Path(venv).glob(f"{packages}/*.dist-info/direct_url.json") if venv else ():
+                if mark in origin.read_text(encoding="utf-8", errors="replace"):
+                    return venv
+        return ""
 
 
 def unless_interrupted(source, target) -> None:
@@ -1443,6 +1487,13 @@ def unless_interrupted(source, target) -> None:
     if HURRY:
         raise InterruptedError("interrupted")
     shutil.copy2(source, target)
+
+
+def junctions(folder, names: list) -> list:
+    """Links between folders on Windows. To follow them can lead in circles, if packages of one repository use each
+    other, and out of the copy."""
+    tags = {name: getattr(os.lstat(os.path.join(folder, name)), "st_reparse_tag", 0) for name in names}
+    return [name for name in names if tags[name] == 0xA0000003]  # IO_REPARSE_TAG_MOUNT_POINT
 
 
 WORKERS = {"burn": 4, "conserve": 1}  # jobs at a time. One by one, each is planned with the real cost of the last
@@ -1462,6 +1513,7 @@ class Job:
     over: bool = False  # its session is, and what that has cost is booked
     commit: str = ""  # what it has made, on top of all that has landed before
     landed: str = ""  # its verdict, once all that it has changed is on the run's branch
+    note: str = ""  # what else to say about that
 
 
 # What a job that is done counts as, and how its status says it.
@@ -1498,8 +1550,8 @@ class Run:
         self.spared: list = []  # paths of those that hold work which could not be saved anywhere else
         self.queue: list = []  # jobs whose session is over, and whose work has yet to land
         self.bench: Bench | None = None  # where the tests run
-        self.normal: float | None = None  # seconds that they take on the last commit
-        self.red = 0  # how many jobs in a row have not passed them, as long as nobody has asked why
+        self.longest = self.latest = 0.0  # seconds that they have taken when they have passed
+        self.red = False  # the last job has not passed them, and nobody knows yet whether that is its fault
         self.crashed = False
         self.log: list = []
         self.notes: list = []
@@ -1562,7 +1614,7 @@ class Run:
         late = False
         if self.deadline is not None:  # a job that is cut off half way is pure waste
             # So is one that nobody can test in time. The tests take one job after the other, and all at work first.
-            tests = (self.normal or 0.0) * (1 + sum(job.task.write for job in self.running))
+            tests = self.latest * (1 + sum(job.task.write for job in self.running))
             for t in todo:
                 in_time = [o for o in t.options
                            if time.time() + o.seconds + (tests if t.write else 0) <= self.deadline]
@@ -1669,14 +1721,15 @@ class Run:
         the work of all jobs together: two can pass them one by one, and fail them together."""
         while self.queue and not self.queue[0].future:
             job = self.queue[0]
-            if self.bench and self.test_limit() <= 0:
-                self.settle(job, "parked: the run ended before the tests could look at it", "parked")
+            if self.bench and (end := self.ended()):
+                self.settle(job, f"parked: no test result ({end})", "parked")
                 continue
             try:
                 if not job.landed:
                     job.commit = job.copy.commit(f"laststand: {job.task.title}", self.tip)
                     if job.commit and self.bench:
-                        self.say(f"  [{job.number}] now the tests, with its work and all before it")
+                        self.say(f"  [{job.number}] now the tests, with its work and all that has landed before")
+                        job.live = Live(testing=True)
                         job.future = self.pool.submit(self.try_out, job)
                         return
                     if job.commit:
@@ -1692,7 +1745,7 @@ class Run:
         """git would refuse the next one just the same, unless the user has broken it off."""
         self.look()
         self.no_more_edits("their work could not be committed either")
-        self.settle(job, f"failed: {why}", "parked")
+        self.settle(job, f"parked: {why}", "parked")
 
     def no_more_edits(self, why: str) -> None:
         dropped = [] if self.stop else [t for t in self.pending.values() if t.write]
@@ -1700,79 +1753,102 @@ class Run:
             self.skipped += [self.pending.pop(t.id).title for t in dropped]
             self.notes.append(f"the remaining editing jobs were dropped: {why}")
 
+    def ended(self) -> str:
+        """Why nobody waits for the tests any more, or "". Once there is a reason, there always will be."""
+        return ("interrupted" if HURRY else "the run has crashed" if self.crashed else
+                "the deadline has come" if self.deadline is not None and time.time() >= self.deadline else "")
+
     def test_limit(self) -> float:
-        """How many seconds the tests may take now. One that a model has written can go on for ever."""
-        limit = 0.0 if self.crashed else self.task_timeout if self.normal is None else 3 * self.normal + 60
+        """How many seconds the tests may take now. Some that a model has written can go on for ever."""
+        limit = 3 * self.longest + 60 if self.longest else self.task_timeout
         return limit if self.deadline is None else min(limit, self.deadline - time.time())
 
     def set_up_tests(self) -> None:
         """Before anything is spent, the tests have to show that they can tell good work from bad: they pass on the
         last commit, and fail once the code is broken."""
-        base, problem, said = self.s.base, "", ""
-        self.say(f"first the tests, on your last commit: {self.s.test}")
-        broken = tuple(f.path for f in self.s.code if not CONFIG_RE.search(f.path))
+        base, problem, advice = self.s.base, "", ""
+        self.say(f"first the tests, on a copy of your last commit: {one_line(self.s.test)}")
+        code = tuple(f.path for f in self.s.code if not CONFIG_RE.search(f.path))
         try:
             self.bench = Bench(self.s.test, self.root, Worktree(self.root, self.state / "work", base))
-            began = time.monotonic()
-            why, said = self.bench.run(base, self.test_limit(), Live(), tell=self.say)
-            self.normal = time.monotonic() - began
-            if why:
-                problem = f"the tests fail on your last commit ({why})"
-            elif not broken:
-                self.say("note: laststand knows no source file here, so nobody has checked that the tests notice "
-                         "broken code")
-            elif not self.bench.run(base, self.test_limit(), Live(), broken, tell=self.say)[0]:
-                problem = "the tests pass even with broken code, so they cannot tell good work from bad"
+            trial = self.bench.run(base, self.test_limit(), Live(testing=True), tell=self.say)
+            self.longest = self.latest = trial.seconds
+            if trial.why:
+                problem = f"the tests do not pass on your last commit ({trial.why})"
+                advice = ("What git ignores is not in the copy, except for the dependencies in "
+                          f"{', '.join(sorted({name for names in DEPENDENCIES.values() for name in names}))}. ")
+                if self.bench.left_out:
+                    advice += ("These variables were kept from the tests, because they look like secrets: "
+                               f"{', '.join(self.bench.left_out)}. ")
+            elif venv := self.bench.installed_in():
+                problem = f"the command installs the copy into {venv}"
+                advice = "Install your checkout there again. The command must run the tests, and install nothing. "
+            elif code:
+                trial = self.bench.run(base, self.test_limit(), Live(testing=True), code, tell=self.say)
+                if not trial.why:
+                    problem = "the tests pass even with broken code, so they cannot tell good work from bad"
+                    advice = (f"{len(code)} source files were broken on purpose, and nothing has failed. Do the tests "
+                              f"look at an installed copy of the project, or at nothing at all? ")
         except (RuntimeError, OSError) as e:
             if not HURRY:
                 self.no_more(f"stopped: {one_line(str(e))[:300]}", 1)
         self.look()
-        if self.stop or not problem:
+        if self.stop:
             return
-        for line in [line for line in said.splitlines() if line.strip()][-15:]:
+        if not problem:
+            self.say(f"they pass, in {self.longest:.0f}s, and fail once the code is broken. So they can judge the jobs"
+                     if code else "they pass. laststand knows no source file here, so nobody has checked whether they "
+                                  "notice broken code")
+            return
+        for line in [line for line in trial.said.splitlines() if line.strip()][-15:]:
             self.say(f"  | {line}")
-        self.say(f"They ran in a copy of your last commit. What git ignores is not in there, except for "
-                 f"{', '.join(sorted({name for names in DEPENDENCIES.values() for name in names}))}.")
-        if self.bench.left_out:
-            self.say(f"These variables were kept from them, because they look like secrets: "
-                     f"{', '.join(self.bench.left_out)}.")
-        if not why:
-            self.say(f"{len(broken)} source files were broken on purpose, and nothing failed. Do the tests look at an "
-                     f"installed copy of the project, or at nothing at all?")
-        self.say("Name another command with --test, or leave it out: then nothing checks what the jobs change.")
+        self.say(f"{advice}Name another command with --test, or none: then nothing checks what the jobs change.")
         self.no_more(f"needs setup: {problem}", 2)
 
-    def try_out(self, job: Job) -> tuple[str, str, bool]:
+    def try_out(self, job: Job) -> Trial:
         """In a thread: test what a job has made. If the one before has failed as well, also test what has landed
         without it: tests can begin to fail by themselves, and then every other job would be paid for in vain."""
-        job.live = Live(testing=True)
-        why, said = self.bench.run(job.commit, self.test_limit(), job.live)
-        if not (why and self.red) or HURRY:
-            return why, said, False
-        job.live = Live(testing=True)
-        return why, said, bool(self.bench.run(self.tip, self.test_limit(), job.live)[0])
+        trial = self.bench.run(job.commit, self.test_limit(), job.live)
+        if trial.why and self.red:
+            job.live = Live(testing=True)
+            if not self.ended():
+                trial.alone = bool(self.bench.run(self.tip, self.test_limit(), job.live).why) and not self.ended()
+        return trial
+
+    def own_judge(self, commit: str) -> str:
+        """What to say if a job has taken something out of the tests, or changed how they are run: that can be why its
+        work passes them."""
+        changes = self.bench.copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, commit,
+                                      check=False)
+        lines = [change.split("\t", 2) for change in changes.split("\0") if change]
+        found = [one_line(path) for _, gone, path in lines
+                 if gone != "0" and is_test_path(path) or TEST_SETUP_RE.search(path) or CONFIG_RE.search(path)]
+        more = f" and {len(found) - 3} more" if len(found) > 3 else ""
+        return found and f" (look at its changes to {', '.join(found[:3])}{more}: they decide what the tests say)" or ""
 
     def judge(self, job: Job) -> None:
         """The tests have looked at what a job has made, together with all that has landed before."""
         try:
-            why, said, alone = job.future.result()
-            if not (why or job.landed):
+            trial = job.future.result()
+            if not (trial.why or job.landed):
+                job.note = self.own_judge(job.commit)
                 self.publish(job.commit)
                 job.landed = "verified"
         except (RuntimeError, OSError) as e:
             return self.refused(job, e)
         if job.landed:
-            self.red = 0
-            return self.settle(job, LANDED[job.landed], job.landed)
-        output = self.state / "out" / f"{self.stamp}-{job.task.id}-tests.txt"
-        output.write_text(said, encoding="utf-8")
-        found = FAILED_RE.search(said)
-        self.red = 0 if self.red else 1
-        if alone:
+            self.red, self.latest, self.longest = False, trial.seconds, max(self.longest, trial.seconds)
+            return self.settle(job, LANDED[job.landed] + job.note, job.landed)
+        if trial.cut and (end := self.ended()):
+            why = f"no test result ({end})"
+        elif trial.alone:
+            why = f"the tests have begun to fail without it as well: {trial.why}"
             self.no_more_edits("the tests have begun to fail without any new work as well")
-        self.settle(job, ("parked: the tests have begun to fail without it as well" if alone else
-                          "parked: the tests fail with it")
-                    + f": {one_line(found[0])[:150] if found else why} (what they print: out/{output.name})", "parked")
+        else:
+            why, self.red = f"the tests fail with it: {trial.why}", not self.red
+        output = self.state / "out" / f"{self.stamp}-{job.task.id}-tests.txt"
+        output.write_text(trial.said, encoding="utf-8")
+        self.settle(job, f"parked: {why} (what they print: out/{output.name})", "parked")
 
     def settle(self, job: Job, status: str, verdict: str) -> None:
         """The last word about a job. Its copy is free for another one."""
@@ -1780,7 +1856,7 @@ class Run:
         entry.update(status=status + self.leftovers(job), verdict=verdict)
         self.say(f"  [{job.number}] {entry['status']}: {human(entry['tokens'])} tok, ${entry['usd']:.3f}, "
                  f"{entry['seconds']:.0f}s")
-        self.has_tests = self.has_tests or job.task.kind == "tests" and status.startswith("ok")
+        self.has_tests = self.has_tests or job.task.kind == "tests" and verdict in ("verified", "unverified")
         self.drop(job)
         if job.copy and job.copy.path not in self.spared:
             self.copies.append(job.copy)
@@ -1872,15 +1948,13 @@ def execute(*args, **options) -> dict:
 
 
 def counts(jobs: list) -> str:
-    """What a run has brought, in one line. Whether its work was tested comes first."""
-    n = {verdict: sum(j["verdict"] == verdict for j in jobs) for verdict in
-         ("verified", "unverified", "parked", "report", "unchanged", "failed")}
-    said = [f"{n[verdict]} {verdict}" for verdict in ("verified", "unverified", "parked")]
-    if not any(n[verdict] for verdict in ("verified", "unverified", "parked")):
-        said = [] if n["report"] or n["unchanged"] or n["failed"] else ["nothing was done"]
-    said += [f"{n['report']} report{'s' if n['report'] > 1 else ''}"] if n["report"] else []
-    said += [f"{n['unchanged']} without a change"] if n["unchanged"] else []
-    said += [f"{n['failed']} failed"] if n["failed"] else []
+    """What a run has brought, in one line. Whether its work has passed the tests comes first."""
+    found = [j["verdict"] for j in jobs]
+    said = [f"{found.count(verdict)} {verdict}" for verdict in ("verified", "unverified", "parked")]
+    for verdict, one, more in (("report", "report", "reports"), ("unchanged", "without a change", "without a change"),
+                               ("failed", "failed", "failed")):
+        if n := found.count(verdict):
+            said.append(f"{n} {one if n == 1 else more}")
     return ", ".join(said)
 
 
@@ -1889,7 +1963,7 @@ def legend(r: dict) -> str:
     found = {j["verdict"] for j in r["jobs"]}
     said = ""
     if "verified" in found:
-        said += f" Verified: it is on the branch, and `{r['test']}` passes with all of it together."
+        said += f" Verified: it is on the branch, and `{one_line(r['test'])}` passes with all of it together."
     if "unverified" in found:
         said += " Unverified: it is on the branch, but nothing has tested it."
     if "parked" in found:
@@ -1911,8 +1985,9 @@ def render_report(r: dict, budget: Budget) -> str:
     lines += ["", "| # | job | model | est tok | actual tok | est $ | status | output |",
               "|---|-----|-------|---------|------------|-------|--------|--------|"]
     for i, j in enumerate(r["jobs"], 1):
-        lines.append(f"| {i} | {j['title']} | {j['model']} | {human(j['est_tokens'])} | "
-                     f"{human(j['tokens'])} | {j['usd']:.3f} | {j['status']} | {j['output']} |")
+        cells = (i, j["title"], j["model"], human(j["est_tokens"]), human(j["tokens"]), f"{j['usd']:.3f}", j["status"],
+                 j["output"])
+        lines.append(f"| {' | '.join(str(cell).replace('|', '&#124;') for cell in cells)} |")
     if r["skipped"]:
         lines += ["", "Not done: " + "; ".join(r["skipped"])]
     lines += ["", ESTIMATES[0].upper() + ESTIMATES[1:] + "."]
@@ -1985,6 +2060,9 @@ def main(argv=None) -> int:
                        help="one more job that writes a report (repeatable)")
         p.add_argument("-w", "--write-task", action="append", default=[],
                        help="one more job that may edit the repository (repeatable)")
+        p.add_argument("--test", default="", metavar="COMMAND",
+                       help="the command that runs your tests, such as 'npm test'. It runs in a copy of the "
+                            "repository, on the work of each job, and only what passes lands")
         p.add_argument("--smart", action="store_true",
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
         p.add_argument("--smart-model", choices=list(MODELS), default="haiku",
@@ -2023,6 +2101,7 @@ def main(argv=None) -> int:
 
 def command(args, root: Path) -> int:
     s = scan(root)
+    s.test = getattr(args, "test", "").strip()
     if s.truncated:
         print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
     if args.cmd == "scan":
@@ -2104,6 +2183,11 @@ def command(args, root: Path) -> int:
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
     workers = args.jobs or WORKERS[args.mode]
     show_plan(picks, standby, tasks, budget, capacity, workers)
+    edits = any(t.write for t, _ in picks + standby)
+    if edits:
+        print(f"tests: {one_line(s.test)} (first on your last commit, then on the work of each job. Only what passes "
+              f"lands)" if s.test else "tests: none. Nothing checks what the jobs change, unless you name a command "
+                                       "with --test")
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. "
@@ -2112,7 +2196,8 @@ def command(args, root: Path) -> int:
         return 0 if picks else 1
 
     if not args.yes:
-        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}? [y/N] "
+        tests = f", and run `{one_line(s.test)}` on what the jobs write" if edits and s.test and not mock else ""
+        question = f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{tests}? [y/N] "
         try:
             answer = input(question)
         except EOFError:  # Ctrl-D
@@ -2124,8 +2209,7 @@ def command(args, root: Path) -> int:
                 deadline=time.time() + deadline_s if deadline_s is not None else None,
                 task_timeout=task_timeout, workers=workers,
                 approved={t.id: allowed[t.id] for t, _ in picks + standby})
-    ok = sum(1 for j in r["jobs"] if j["status"].startswith("ok"))
-    say(f"\ndone: {ok}/{len(r['jobs'])} jobs ok | spent {budget.fmt(r['spent'])} of "
+    say(f"\ndone: {counts(r['jobs'])} | spent {budget.fmt(r['spent'])} of "
         f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
     if r["branch"]:
         say(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")

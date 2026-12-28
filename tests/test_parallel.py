@@ -12,6 +12,7 @@ import pytest
 import laststand
 from conftest import (
     QUIET,
+    UNTESTED,
     clean,
     kept_files,
     only_checkout,
@@ -125,9 +126,18 @@ def test_the_first_tests_of_a_repository_are_the_work_of_one_job(repo, calib, mo
         sh(repo, "rm", "-q", "-r", "tests")
         sh(repo, "commit", "-q", "-m", "no tests")
     tasks = [Task(f"tests-{f}", "tests", f, f, 1000, write=True, file=f) for f in "abcd"]
-    team = Team(monkeypatch, 3, pause=0.2, start=1 if has_tests else 2)
+    team = Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"tests/{prompt}.py"), pause=0.2,
+                start=1 if has_tests else 2)
     run(repo, calib, tasks, 3)
     assert len(team.together[1]) == (2 if has_tests else 1) and team.peak == 3
+
+
+def test_a_job_that_has_written_no_test_has_not_shown_the_others_how(repo, calib, monkeypatch):
+    sh(repo, "rm", "-q", "-r", "tests")
+    sh(repo, "commit", "-q", "-m", "no tests")
+    team = Team(monkeypatch, 1, pause=0.2)
+    run(repo, calib, [Task(f"tests-{f}", "tests", f, f, 1000, write=True, file=f) for f in "abc"], 3)
+    assert team.peak == 1
 
 
 def test_jobs_that_would_write_the_same_test_file_do_not_work_beside_each_other(repo, calib, monkeypatch):
@@ -204,7 +214,7 @@ def test_the_work_of_all_jobs_ends_up_on_one_branch(repo, calib, monkeypatch):
     Team(monkeypatch, 3, job)
     before = picture(repo)
     r = run(repo, calib, edits(*"abcdef"), 3)
-    assert set(statuses(r).values()) == {"ok (committed, not tested)"}
+    assert set(statuses(r).values()) == {UNTESTED}
     commits = sh(repo, "log", "--format=%s %P", "--name-only", f"main..{r['branch']}").replace("\n\n", " ").splitlines()
     assert len(commits) == 6 and all(len(c.split()) == 5 for c in commits), commits  # one parent and one file each
     assert {c.split()[-1] for c in commits} == {f"{i}.py" for i in range(1, 7)}
@@ -243,7 +253,7 @@ def test_changes_in_different_places_of_a_file_are_put_together(repo, calib, mon
 
 def test_the_same_change_twice_is_no_conflict(repo, calib, monkeypatch):
     r = two(repo, calib, monkeypatch, same_new_file, same_new_file)
-    assert sorted(statuses(r).values()) == ["ok (committed, not tested)", "ok (nothing to commit)", "ok (nothing to commit)"]
+    assert sorted(statuses(r).values()) == [UNTESTED, "ok (nothing to commit)", "ok (nothing to commit)"]
 
 
 def other_first_line(folder):
@@ -264,7 +274,7 @@ def test_a_change_that_no_longer_fits_is_kept_as_a_patch(repo, calib, monkeypatc
     """Only that job has failed. Its patch has its own changes, not the reverse of what others did meanwhile."""
     r = two(repo, calib, monkeypatch, one, other)
     ok, _, parked = sorted(statuses(r).values())
-    assert ok == "ok (committed, not tested)", statuses(r)
+    assert ok == UNTESTED, statuses(r)
     assert parked.startswith("parked: another job has changed src/alpha.py meanwhile (its changes: out/")
     [job] = [j for j in r["jobs"] if j["status"] == parked]
     sh(repo, "apply", "--check", str(next(laststand.state_dir(repo).glob(f"out/*{job['id']}.patch"))))
@@ -399,7 +409,7 @@ def test_a_signal_while_work_is_being_committed_does_not_cost_it(repo, calib, mo
         return at_work_until_stopped(folder, prompt, live)
     Team(monkeypatch, 2, job)
     r = run(repo, calib, edits(*"abcd"), 2)
-    assert statuses(r)["edit 1"] == "ok (committed, not tested)" and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert statuses(r)["edit 1"] == UNTESTED and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert r["stop"] == "interrupted" and len(r["jobs"]) == 2 and only_checkout(repo)
 
 
@@ -430,7 +440,7 @@ def test_a_git_that_hangs_costs_neither_the_end_of_the_run_nor_the_work(repo, ca
     r = run(repo, calib, edits("a", "b"), 1)
     assert time.monotonic() - began < 40 and r["stop"] == "interrupted" and r["exit"] == 130 and only_checkout(repo)
     [job] = r["jobs"]
-    assert job["status"].startswith("failed: git add failed: it took too long (kept in out/")
+    assert job["status"].startswith("parked: git add failed: it took too long (kept in out/")
     kept = kept_files(r, job)
     assert kept["w.py"] == "x = 1\n" and kept[ALPHA.as_posix()] == "# first\n" + (repo / ALPHA).read_text()
     assert r["spent"] == job["tokens"] > 0
@@ -534,7 +544,7 @@ def test_ctrl_c_does_not_break_off_a_git_that_works(repo, calib, monkeypatch, tm
     threading.Thread(target=press).start()
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
     r = run(repo, calib, edits("a", "b"), 1)
-    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and r["stop"] == "interrupted"
+    assert statuses(r) == {"edit 1": UNTESTED} and r["stop"] == "interrupted"
 
 
 def test_the_first_reason_to_stop_is_the_one_to_report(repo, calib, monkeypatch):
@@ -572,7 +582,7 @@ def test_after_an_outage_no_job_starts_and_those_at_work_may_finish(repo, calib,
     Team(monkeypatch, 2, job)
     r = run(repo, calib, edits(*"abcd"), 2)
     assert r["stop"] == "stopped: API error" and r["exit"] == 1
-    assert statuses(r)["edit 2"] == "ok (committed, not tested)" and len(r["jobs"]) == 2
+    assert statuses(r)["edit 2"] == UNTESTED and len(r["jobs"]) == 2
 
 
 def test_a_crash_ends_the_other_sessions_too(repo, calib, monkeypatch):
@@ -609,7 +619,7 @@ def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo,
     with pytest.raises(OSError):
         run(repo, calib, edits("a", "b"), 1)
     [r] = records(repo)
-    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert statuses(r) == {"edit 1": UNTESTED} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert r["stop"].startswith("crashed: OSError") and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
     assert sh(repo, "branch", "--list", "laststand*").split() == [r["branch"]] and only_checkout(repo)
 
@@ -640,7 +650,7 @@ def test_a_copy_that_cannot_be_made_does_not_end_the_jobs_at_work(repo, calib, m
     monkeypatch.setattr(laststand.Worktree, "__init__", once)
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1), pause=0.2)
     r = run(repo, calib, edits("a", "b", "c"), 2)
-    assert statuses(r) == {"edit 1": "ok (committed, not tested)"} and r["exit"] == 1
+    assert statuses(r) == {"edit 1": UNTESTED} and r["exit"] == 1
     assert r["stop"] == "stopped: git worktree failed: No space left on device" and only_checkout(repo)
 
 
