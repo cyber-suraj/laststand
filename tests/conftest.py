@@ -50,8 +50,9 @@ def _isolate(tmp_path, monkeypatch):
     answer_auth(monkeypatch, PLAN_LOGIN)
     handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
     yield
-    for sig, handler in handlers.items():  # a run ignores signals once it cleans up
+    for sig, handler in handlers.items():  # a run only notes them
         signal.signal(sig, handler)
+    laststand.HURRY.clear()
 
 
 @pytest.fixture

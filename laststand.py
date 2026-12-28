@@ -43,7 +43,7 @@ VERSION = "0.1.2"
 HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand").expanduser().absolute()
 MIN_CLAUDE = (2, 1, 248)  # first Claude Code release with --restricted
 PROGRESS = 60  # seconds between two lines about a running job
-GRACE = 10  # seconds a session gets to end by itself once it is interrupted
+GRACE = 10  # seconds that a session, or git, gets to end by itself once the user wants the run to end
 ESTIMATES = "dollar figures are estimates at API list prices"  # Claude Code computes them, nobody bills them
 
 # price: list price in $ per 1M input tokens on 2026-12-27 (Haiku 5.5, Sonnet 5.6, Opus 5.6).
@@ -208,25 +208,15 @@ def ignore_signals() -> None:
             signal.signal(sig, signal.SIG_IGN)
 
 
-GIT_AT_WORK: list = []  # the git command that is running right now, and since when
-PATIENCE = 2  # seconds after which it may be one that hangs: normally they take a moment
+HURRY: list = []  # the time of every signal during a run, and of every git command that had to be broken off
 
 
-def note_signals(noted: list) -> None:
-    """From now on signals are only noted, so that none can hit in the middle of a commit or of the books, and it is
-    up to the run to end in good order. Only git can hang, if a program of the user's that it has to ask never
-    answers. So a second signal ends such a command, and another one kills it."""
-    told: list = []
-
-    def note(*_):
-        noted.append(True)
-        for p, began in GIT_AT_WORK:
-            if len(noted) > 1 and time.monotonic() - began > PATIENCE:  # some people always press Ctrl-C twice
-                signal_all(p, "SIGKILL" if p in told else "SIGTERM")  # told to end, git leaves no lock behind
-                told.append(p)
+def note_signals() -> None:
+    """From now on signals are only noted, so that none can hit in the middle of a commit or of the books. It is up
+    to the run to end in good order, and up to `_git` not to wait for ever."""
     for sig in STOP_SIGNALS:
         if signal.getsignal(sig) != signal.SIG_IGN:
-            signal.signal(sig, note)
+            signal.signal(sig, lambda *_: HURRY.append(time.monotonic()))
 
 
 def signal_all(proc, name: str) -> None:
@@ -380,34 +370,54 @@ DIFF_LIMIT = 200_000  # characters of a diff that go into a prompt
 def _git_call(root, args, env) -> dict:
     """The arguments for subprocess."""
     settings = {**GIT_SETTINGS, "core.hooksPath": HOME / "no-hooks"}
+    if not find_tool("git"):
+        raise FileNotFoundError("git not found")
     return dict(args=[find_tool("git"), "-C", str(root), "--no-optional-locks",
                       *(x for name, value in settings.items() for x in ("-c", f"{name}={value}")), *args],
                 env={**os.environ, **GIT_OFFLINE, **env}, encoding="utf-8", errors="replace", **OWN_GROUP)
 
 
-def _git(root, *args: str, **env):
-    """Raw git call. None when git itself cannot be run."""
-    if not find_tool("git"):
-        return None
-    # It prints into files. A pipe stays open until all that git has started is gone, and a filter that hangs
-    # can outlive the git that asked it.
-    text = dict(mode="w+", encoding="utf-8", errors="replace")
+def scratch_file(**how):
+    """A file without a name, in our own folder, which every run has. The one that the system has for such files can
+    be full, or be cleaned up while a run is going on."""
     try:
-        with tempfile.TemporaryFile(**text) as out, tempfile.TemporaryFile(**text) as err:
+        return tempfile.TemporaryFile(dir=HOME, **how)
+    except OSError:
+        return tempfile.TemporaryFile(**how)
+
+
+def _git(root, *args: str, **env) -> subprocess.CompletedProcess:
+    """Raw git call. If git cannot be started, that is an error like any other.
+
+    A run could hang in here, if git asks a filter of the user's that never answers. So once a signal has come, git
+    gets ten seconds, as sessions do, and less with each further signal and each time that this was in vain."""
+    text = dict(mode="w+", encoding="utf-8", errors="replace")
+    gave_up = False
+    try:
+        # Not into pipes: they stay open until all that git has started is gone, and that can outlive git.
+        with scratch_file(**text) as out, scratch_file(**text) as err:
             with subprocess.Popen(**_git_call(root, args, env), stdout=out, stderr=err) as p:
-                GIT_AT_WORK.append((p, time.monotonic()))
+                began = time.monotonic()
                 try:
-                    while p.returncode is None:  # step by step: on Windows no signal gets in while Python waits
+                    while p.returncode is None and not gave_up:
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            p.wait(1)  # in steps, since no signal gets in on Windows while Python waits
+                        gave_up = bool(HURRY) and time.monotonic() - max(began, HURRY[0]) > GRACE / len(HURRY)
+                finally:
+                    if p.returncode is None:
+                        signal_all(p, "SIGTERM")  # told to end, git leaves no lock behind
                         with contextlib.suppress(subprocess.TimeoutExpired):
                             p.wait(1)
-                finally:
-                    GIT_AT_WORK.pop()
-                    if p.returncode is None:  # Ctrl-C while nothing is being run
                         signal_all(p, "SIGKILL")
-            said = [stream.seek(0) or stream.read() for stream in (out, err)]
-    except OSError:
-        return None
-    return subprocess.CompletedProcess(p.args, p.returncode, *said)
+            for stream in (out, err):
+                stream.seek(0)
+            said, why = out.read(), err.read()
+    except OSError as e:
+        return subprocess.CompletedProcess(args, 127, "", str(e))
+    if gave_up and p.returncode:
+        HURRY.append(time.monotonic())
+        why = "it took too long"
+    return subprocess.CompletedProcess(args, p.returncode, said, why)
 
 
 def git_top(root, limit: int, *args: str, **env) -> str:
@@ -423,14 +433,13 @@ def git_top(root, limit: int, *args: str, **env) -> str:
 
 def git_failed(name: str, p) -> RuntimeError:
     """What git said about it, which can quote the settings and the file names of a repository."""
-    why = one_line(p.stderr)[:300] or "it was broken off" if p else "it could not be started"
-    return RuntimeError(f"git {name} failed: {why}")
+    return RuntimeError(f"git {name} failed: {one_line(p.stderr)[:300] or f'exit code {p.returncode}'}")
 
 
 def git(root, *args: str, check: bool = False, **env) -> str:
     """What a git command prints, without the end of the last line. '' on failure (or RuntimeError with check)."""
     p = _git(root, *args, **env)
-    if p is None or p.returncode:
+    if p.returncode:
         if check:
             raise git_failed(next(a for a in args if not a.startswith("-") and "=" not in a), p)
         return ""
@@ -447,7 +456,7 @@ def dirty_paths(root) -> list[str]:
     """Changed and new files of the whole repository. Submodules do not count: no job gets to see them."""
     p = _git(root, "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=all",
              f"--untracked-files={'all' if shows_new_files(root) else 'no'}")
-    if p is None or p.returncode:  # not knowing is not the same as clean
+    if p.returncode:  # not knowing is not the same as clean
         raise git_failed("status", p)
     return [entry[3:] for entry in p.stdout.split("\0") if entry]
 
@@ -503,8 +512,7 @@ def _git_can_protect(root) -> bool:
     False outside git, and inside a parent repo that ignores this directory."""
     if git(root, "rev-parse", "--is-inside-work-tree") != "true":
         return False
-    p = _git(root, "check-ignore", "-q", ".")
-    return not (p is not None and p.returncode == 0)
+    return _git(root, "check-ignore", "-q", ".").returncode != 0
 
 
 def _candidate_files(root: Path, listed: list | None):
@@ -1099,7 +1107,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     final, t0 = None, time.monotonic()
     watchdog = threading.Timer(max(1.0, timeout), live.stop, [f"timeout after {timeout:.0f}s"])
     try:
-        with tempfile.TemporaryFile() as log:
+        with scratch_file() as log:
             with subprocess.Popen([*claude_command(), *args], cwd=str(cwd), stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=log, encoding="utf-8", errors="replace",
                                   **OWN_GROUP) as p:
@@ -1112,6 +1120,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
                     p.stdin.close()
                 except OSError:  # it gave up before it had read everything, and says why below
                     pass
+                # This would also wait for a program that the CLI has left behind with its output. It leaves none.
                 for line in p.stdout:
                     if final := live.read(line):
                         break
@@ -1219,10 +1228,10 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 FORCE = ("--force", "--force")
 
 
-def drop_worktrees(root, folder: Path) -> None:
+def drop_worktrees(root, folder: Path, spare: list) -> None:
     """Remove our working copies, whatever state they are in, also those of a run that was killed. Never
     `git worktree prune`: it would forget worktrees of the user's on a disk that is not connected right now."""
-    for path in folder.glob("*"):
+    for path in set(folder.glob("*")).difference(spare):
         if _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
             shutil.rmtree(path, ignore_errors=True)
             _git(root, "worktree", "remove", *FORCE, str(path))
@@ -1291,7 +1300,7 @@ class Worktree:
     def merge(self, tip: str, tree: str) -> str:
         """What a job made of its commit, and what others have made of it, in one tree. This does what `git merge`
         would do, except that a repository's settings can name programs for that one to run."""
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory(dir=self.path.parent, ignore_cleanup_errors=True) as tmp:
             git = functools.partial(self.git, at=tmp, GIT_INDEX_FILE=str(Path(tmp) / "index"))
             git("read-tree", "-i", "-m", "--aggressive", self.start, tip, tree)
             both: dict = {}  # path of a file that both have changed -> {"1": before, "2": theirs, "3": the job's}
@@ -1314,31 +1323,32 @@ class Worktree:
     def keep(self, place: Path, landed: bool) -> str:
         """Save what a job changed and no commit has: all of it as a patch for `git apply` unless it has landed, and
         as files what git does not take. Returns what to say about it."""
-        said, patch, names = "", Path(f"{place}.patch"), []
-        try:
-            if not landed:
-                self.git(*self.add_all, check=False)
-                try:
-                    self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", self.start)
-                    if patch.stat().st_size:
-                        said = f" (its changes: out/{patch.name})"
-                    else:
-                        patch.unlink()
-                except RuntimeError:  # the old version of a file is missing, as it can be in a partial clone
-                    patch.unlink(missing_ok=True)
-                    names = self.git("diff-index", "--cached", "--name-only", "-z", self.start).split("\0")
-            names += self.git("ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
-            names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
-            files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
-            for file in files:
-                (place / file).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
-            if files:
-                said += (f" (kept in out/{place.name}, because git does not take it: "
-                         + one_line(", ".join(f.as_posix() for f in files[:3]))
-                         + (f" and {len(files) - 3} more)" if len(files) > 3 else ")"))
-        except (RuntimeError, OSError) as e:
-            said += f" (not all of its changes could be saved: {e})"
+        said, patch, names, plain = "", Path(f"{place}.patch"), [], []
+        if not landed:
+            try:
+                self.git(*self.add_all)
+            except RuntimeError:  # a filter of the user's, perhaps. git runs those to compare files as well
+                filters = self.git("config", "--name-only", "--get-regexp", r"^filter\.", check=False).splitlines()
+                plain = [x for name in filters for x in ("-c", f"{name}=")]
+            try:
+                self.git("diff-index", *PLAIN_DIFF, "--cached", "--binary", f"--output={patch}", self.start)
+                if patch.stat().st_size:
+                    said = f" (its changes: out/{patch.name})"
+                else:
+                    patch.unlink()
+            except RuntimeError:  # the old version of a file is missing, as it can be in a partial clone
+                patch.unlink(missing_ok=True)
+                names = self.git("diff-index", "--cached", "--name-only", "-z", self.start).split("\0")
+        names += self.git(*plain, "ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
+        names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
+        files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
+        for file in files:
+            (place / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
+        if files:
+            said += (f" (kept in out/{place.name}, because git does not take it: "
+                     + one_line(", ".join(f.as_posix() for f in files[:3]))
+                     + (f" and {len(files) - 3} more)" if len(files) > 3 else ")"))
         return said
 
 
@@ -1385,10 +1395,10 @@ class Run:
         self.begun: dict = {}  # job kind -> how many have started: the next one is worth a little less
         self.running: list = []
         self.copies: list = []  # those that no job is using
+        self.spared: list = []  # paths of those that hold work which could not be saved anywhere else
         self.log: list = []
         self.notes: list = []
         self.stop, self.code = "", 0  # why no other job starts, and the exit code
-        self.signals: list = []  # an entry for each one that has arrived
         self.pool = ThreadPoolExecutor(workers)
 
     def work(self) -> None:
@@ -1413,7 +1423,7 @@ class Run:
 
     def look(self) -> None:
         """See whether the user wants the run to end, or whether a session has come to a limit or to paid usage."""
-        if self.signals:
+        if HURRY:
             self.halt("interrupted", 130, "interrupted")
         for job in self.running:
             if job.live.over:
@@ -1527,7 +1537,7 @@ class Run:
                               tokens=res.tokens, usd=res.usd, ok=res.ok, seconds=round(res.seconds, 1))
         self.has_tests = self.has_tests or task.kind == "tests" and res.ok
         self.running.remove(job)
-        if job.copy:
+        if job.copy and job.copy.path not in self.spared:
             self.copies.append(job.copy)
         self.save("still running", 1)
         if res.outage:  # the CLI has already retried: every other job would fail the same way
@@ -1570,7 +1580,11 @@ class Run:
         """Save what an editing job changed but did not deliver. Returns what to say about it."""
         if not (job.copy and job.task.write):
             return ""
-        return job.copy.keep(self.state / "out" / f"{self.stamp}-{job.task.id}", bool(job.landed))
+        try:
+            return job.copy.keep(self.state / "out" / f"{self.stamp}-{job.task.id}", bool(job.landed))
+        except (RuntimeError, OSError) as e:
+            self.spared.append(job.copy.path)
+            return f" (not all of its changes could be saved: {e}. They are in {job.copy.path} until the next run)"
 
     def close(self) -> None:
         """Clean up. If a job is still at work, the run has crashed."""
@@ -1585,7 +1599,7 @@ class Run:
                                            + self.leftovers(job))
                 self.budget.spent += job.cap
         self.pool.shutdown()
-        drop_worktrees(self.root, self.state / "work")  # this run's, and those of runs that were killed
+        drop_worktrees(self.root, self.state / "work", self.spared)  # also those of runs that were killed
 
     def save(self, stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
@@ -1604,7 +1618,7 @@ class Run:
 def execute(*args, **options) -> dict:
     """Do a Run, and clean up behind it however it ends. Returns its record."""
     run, crash = Run(*args, **options), None
-    note_signals(run.signals)
+    note_signals()
     try:
         run.work()
     except BaseException as e:  # clean up and write the report first; re-raised below

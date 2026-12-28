@@ -102,9 +102,10 @@ ten seconds later, it is killed. Windows has no way to interrupt another program
 at once, and the usage seen so far is booked at list price. A session whose last response is complete is not
 interrupted: it is paid for, and gets those ten seconds to hand over its result.
 
-Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. That can take some
-seconds. If git hangs meanwhile, for example because a filter in your git settings never answers, press Ctrl-C again
-to break it off.
+Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. So do `kill` and a
+closed terminal. It can take some seconds. If git hangs meanwhile, for example because a filter in your git settings
+never answers, it gets ten seconds as well, and less each time you press Ctrl-C again. The work that it should have
+committed is then kept as files.
 
 ### In a copy
 
@@ -116,7 +117,8 @@ before. There is one run at a time per repository; a second one is refused.
   first commit and moves along with each new one.
 - What a failed or interrupted job has changed is saved as a patch. `git apply` puts it into your checkout.
 - What git does not take is copied to a folder next to the report: files that the repository ignores, files in the
-  folder of a submodule, and files that git refuses. The status of the job names them.
+  folder of a submodule, and files that git refuses. The status of the job names them. If even that fails, for example
+  because the disk is full, the copy itself stays until the next run, and the status says where it is.
 - The review job starts from your commit instead of the run's. If you have uncommitted changes, their diff is part
   of its prompt, including new files.
 - A sparse checkout is sparse in the copy as well. In a partial clone git is not allowed to fetch what is missing, so
