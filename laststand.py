@@ -860,6 +860,8 @@ class Live:
         self.usage: dict = {}  # response id -> usage, exact once the response is complete
         self.doing = ""  # its last tool call
         self.stopped = ""  # why laststand ended it
+        self.over = ""  # OVERAGE or LIMIT: no other session may start, however this one ends
+        self._answered = False  # its last response was the final one: there is nothing left to stop
         self._response = self._proc = None
         self._lock = threading.Lock()
 
@@ -881,28 +883,36 @@ class Live:
                 self.usage[self._response] = event["message"]["usage"]
             elif event.get("type") == "message_delta":
                 self.usage[self._response] = {**self.usage[self._response], **event["usage"]}
-                last = (event.get("delta") or {}).get("stop_reason") == "end_turn"
-                if self.tokens >= self.max_tokens and not last:  # the last response is paid for: keep the work
-                    self.stop(f"stopped at its cap of {human(self.max_tokens)} tokens")
+                self._answered = (event.get("delta") or {}).get("stop_reason") == "end_turn"
+                if self.tokens >= self.max_tokens:
+                    self._no_more(f"stopped at its cap of {human(self.max_tokens)} tokens")
             elif e["type"] == "assistant":
                 for part in e["message"]["content"]:
                     if part["type"] == "tool_use":
                         target = str(part["input"].get("file_path") or part["input"].get("pattern") or "")
                         name = target.replace("\\", "/").rsplit("/", 1)[-1]
                         self.doing = printable(f"{part['name']} {name}").strip()
-            elif e["type"] == "rate_limit_event":
+            elif e["type"] == "rate_limit_event":  # it comes after the response that it is about
                 if e["rate_limit_info"].get("isUsingOverage"):
-                    self.stop(OVERAGE)
+                    self.over = OVERAGE
                 elif e["rate_limit_info"].get("status") == "rejected":
-                    self.stop(LIMIT)
+                    self.over = LIMIT
+                if self.over:
+                    self._no_more(self.over)
         except (ValueError, KeyError, TypeError, AttributeError):
             pass  # not an event we know, and the final one has the totals
         return None
 
+    def _no_more(self, why: str) -> None:
+        """No further response is wanted. One that was the last anyway is paid for: keep the work."""
+        if not self._answered:
+            self.stop(why)
+
     def attach(self, proc) -> None:
+        """The process that stop() has to end. None: it is over, and its number can become somebody else's."""
         with self._lock:
             self._proc = proc
-        if self.stopped:  # before it had even started
+        if proc and self.stopped:  # before it had even started
             self.kill()
 
     def stop(self, why: str) -> None:
@@ -910,23 +920,29 @@ class Live:
         interrupt it, so there the numbers seen so far have to do."""
         with self._lock:
             first, self.stopped = not self.stopped, self.stopped or why
-        if not first or self._proc is None or self._proc.poll() is not None:
+        if not first:
             return
         if WINDOWS:
             self.kill()
         else:
-            self._proc.send_signal(signal.SIGINT)
+            self._signal("SIGINT")
             last_resort = threading.Timer(GRACE, self.kill)
             last_resort.daemon = True
             last_resort.start()
 
     def kill(self) -> None:
-        if self._proc.poll() is not None:
-            return
-        if WINDOWS:  # claude.cmd starts a child of its own, which would live on
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
-        else:
-            os.killpg(self._proc.pid, signal.SIGKILL)
+        self._signal("SIGKILL")
+
+    def _signal(self, name: str) -> None:
+        """Signal all that was started. The first process may only be a launcher, which keeps a signal to itself."""
+        with self._lock:
+            if self._proc is None:
+                return
+            if WINDOWS:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self._proc.pid)], capture_output=True)
+            else:
+                with contextlib.suppress(OSError):  # nothing of it is left
+                    os.killpg(self._proc.pid, getattr(signal, name))
 
 
 def claude_command() -> list:
@@ -1014,16 +1030,16 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
                 for line in p.stdout:
                     if final := live.read(line):
                         break
-                try:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     p.wait(GRACE)
-                except subprocess.TimeoutExpired:  # it has said all it had to say, and hangs
-                    live.kill()
+                live.kill()  # it has said all it had to say: whatever is left of it hangs
             log.seek(0)
             said = " ".join(printable(log.read().decode("utf-8", "replace")).split())[-300:]
     except OSError as e:
         return Result(False, error=str(e), outage=True)
     finally:
         watchdog.cancel()
+        live.attach(None)
     if final:
         r = read_result(final)
     elif live.usage:
@@ -1032,7 +1048,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
     else:
         r = Result(False, error=f"claude exited {p.returncode}: {said or 'no output'}", known=False, outage=True)
     if live.stopped and not r.ok:
-        r.error, r.outage = live.stopped, live.stopped in (OVERAGE, LIMIT)
+        r.error, r.outage = live.stopped, bool(live.over)
     r.seconds = time.monotonic() - t0
     return r
 
@@ -1048,7 +1064,7 @@ def run_mock(task: Task, opt: Option, share: float) -> Result:
 # ----------------------------------------------------------------- LLM oracle (--smart)
 
 def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Calibration,
-                model: str, runner=run_claude, allow_write: bool = True) -> str:
+                model: str, runner=run_claude, allow_write: bool = True, live: Live | None = None) -> str:
     """One cheap call that scores every job against the goal and may propose
     extra jobs. Its spend is charged to the budget. Nothing is applied unless the
     whole answer is valid. Returns a status note."""
@@ -1072,7 +1088,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     cap_usd = rate * min(max(0.05 / rate, 0.03 * budget.total), 0.25 * budget.left)  # never a big slice of it
     if cap_usd < 0.01:
         return "oracle skipped: the budget is too small to pay for it; using heuristic values"
-    live = Live()
+    live = live or Live()
     r, interrupted = attend(functools.partial(runner, prompt, s.root, model, False, cap_usd, 180, tools="", live=live),
                             live, say)
     if interrupted:
@@ -1289,11 +1305,12 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 copy.reset(s.base if task.kind == "review" else tip)  # a review is about the user's own changes
             share = min(4.0, (budget.left - reserve) / opt.cost)  # of its estimate: that is its cap
             unpaid = share * opt.cost  # booked if nobody gets to know what it has spent
+            live = Live()
             if mock:
                 res = run_mock(task, opt, share)
             else:
                 timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
-                live, cap_usd = Live(), share * opt.usd
+                cap_usd = share * opt.usd
                 if budget.unit == "tokens":  # counted here; the dollar cap, at the dearest rate, is a backstop
                     live = Live(share * opt.tokens)
                     cap_usd = live.max_tokens * MODELS[opt.model]["price"] * OUTPUT / 1e6
@@ -1333,8 +1350,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
             save("still running", 1)
             if code:  # interrupted
                 break
-            if res.outage:  # the CLI has already retried: every further job would fail the same way
-                stop, code = f"stopped: {res.error}", 1
+            if live.over or res.outage:  # the CLI has already retried: every further job would fail the same way
+                stop, code = f"stopped: {live.over or res.error}", 1
                 break
     except KeyboardInterrupt:
         stop, code = "interrupted", 130
@@ -1526,12 +1543,15 @@ def command(args, root: Path) -> int:
         print("nothing to do here: no source files found. Add jobs with --task.")
         return 1
     if args.smart:
-        runner = run_claude
+        runner, live = run_claude, Live()
         if mock:
             def runner(*_a, **_k):
                 return Result(False, error="mock executor has no oracle")
         print("note: " + smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
-                                     allow_write=s.is_git))
+                                     allow_write=s.is_git, live=live))
+        if live.over and args.cmd == "run":
+            print(f"error: {live.over}. No job was started", file=sys.stderr)
+            return 1
     elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
         print("note: goal matched no built-in job kind; values are generic. Try --smart.")
     price(tasks, args.goal, budget, models, calib)

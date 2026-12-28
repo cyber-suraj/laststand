@@ -4,6 +4,8 @@ FAKE_CLAUDE says how it behaves:
   replay   the recorded session in fixtures/session.jsonl
   endless  one response of 5,002 tokens after the other, until it is interrupted
   overage  the same, but from the second response on it is paid usage beyond the plan
+  over     a complete answer in three responses, and the last one is paid usage beyond the plan
+  rejected no answer, because the usage limit is reached, and it ignores the interrupt
   stuck    three quick responses of 1,002 tokens, then nothing more until it is interrupted
   deaf     the same, but it ignores the interrupt
   silent   no output at all, and it ignores the interrupt
@@ -25,8 +27,9 @@ done = 0
 size, pace = (5000, 0.25) if how in ("endless", "overage") else (1000, 0.02)
 
 
-def emit(event):
-    print(json.dumps(event), flush=True)
+def emit(*events):
+    """All in one write: whoever has read the first one can have the others too, even if it interrupts us now."""
+    print("\n".join(json.dumps(e) for e in events), flush=True)
 
 
 def finish(ok):
@@ -37,8 +40,13 @@ def finish(ok):
           "usage": {}, "modelUsage": {"claude-haiku-5-5": usage}, "result": "done" if ok else None})
 
 
+def limits(**info):
+    """What the CLI passes on about the user's plan. It comes after the response that it is about."""
+    return {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", **info}}
+
+
 def interrupted(*_):
-    if how not in ("deaf", "silent"):
+    if how not in ("deaf", "silent", "rejected"):
         finish(ok=False)
         os._exit(0)
 
@@ -67,18 +75,23 @@ if how == "replay":
     sys.exit()
 if how == "hang":
     finish(ok=True)
-if how in ("hang", "silent"):
+if how == "rejected":
+    emit(limits(status="rejected"))
+if how in ("hang", "silent", "rejected"):
     wait()
-while done < 200:
+while done < (3 if how == "over" else 200):
     if how in ("stuck", "deaf") and done == 3:
         wait()
     usage = {"input_tokens": 2, "output_tokens": 1}
     emit({"type": "stream_event",
           "event": {"type": "message_start", "message": {"id": f"msg_{done + 1}", "usage": usage}}})
-    if how == "overage" and done == 1:
-        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": True}})
     time.sleep(pace)
     done += 1
-    emit({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
-                                            "usage": dict(usage, output_tokens=size)}})
+    reason = "end_turn" if how == "over" and done == 3 else "tool_use"
+    emit({"type": "stream_event", "event": {"type": "message_delta", "delta": {"stop_reason": reason},
+                                            "usage": dict(usage, output_tokens=size)}},
+         {"type": "stream_event", "event": {"type": "message_stop"}},
+         *([limits(isUsingOverage=True)] if (how, done) in (("overage", 2), ("over", 3)) else []))
+if how == "over":
+    time.sleep(0.5)  # an interrupt would arrive before the answer is out
 finish(ok=True)

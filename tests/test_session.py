@@ -113,19 +113,19 @@ def test_oracle_session_gets_no_tools_at_all(fake_claude, plain, calib):
     assert seen[seen.index("--tools") + 1] == "" and seen[seen.index("--allowedTools") + 1] == ""
 
 
-@pytest.mark.parametrize("name", ["nt", "posix"])
-def test_extra_cli_arguments_keep_windows_paths(fake_claude, monkeypatch, tmp_path, name):
+def test_extra_cli_arguments_reach_the_session(fake_claude, monkeypatch, tmp_path):
     started = fake_claude("replay")
-    extra = r'--settings "C:\my files\s.json"' if name == "nt" else "--settings '/a b'"
-    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", extra)
-    if (name == "nt") != WINDOWS:  # only the parsing is under test: keep the process handling of this system
-        real = laststand.subprocess.Popen
-        monkeypatch.setattr(laststand.subprocess, "Popen",
-                            lambda *a, creationflags=0, start_new_session=False, **k: real(*a, **k))
-        monkeypatch.setattr(laststand.subprocess, "CREATE_NEW_PROCESS_GROUP", 0, raising=False)
-        monkeypatch.setattr(laststand, "WINDOWS", name == "nt")
+    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", "--settings '/a b'")
     REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60)
-    assert started()["args"][-1] == (r"C:\my files\s.json" if name == "nt" else "/a b")
+    assert started()["args"][-2:] == ["--settings", "/a b"]
+
+
+@pytest.mark.parametrize("windows, text, path", [(True, r'"C:\my files\s.json"', r"C:\my files\s.json"),
+                                                 (False, r"/my\ files/s.json", "/my files/s.json")])
+def test_a_backslash_in_the_extra_arguments_means_what_it_means_on_that_system(monkeypatch, windows, text, path):
+    monkeypatch.setattr(laststand, "WINDOWS", windows)
+    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", "--settings " + text)
+    assert laststand.extra_args() == ["--settings", path]
 
 
 def test_the_cli_is_the_one_on_the_path(fake_claude, monkeypatch, tmp_path):
@@ -220,12 +220,81 @@ def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo)
     assert 0 < run["spent"] < 3 * 5010 and clean(repo)
 
 
+def test_paid_usage_that_begins_with_the_last_response_ends_the_run_but_spares_the_work(fake_claude, repo):
+    fake_claude("over")
+    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "write it", "-y"]) == 1
+    [run] = records(repo)
+    assert [j["status"] for j in run["jobs"]] == ["ok (committed)"]
+    assert run["stop"] == "stopped: " + laststand.OVERAGE
+
+
+def test_a_cap_does_not_hide_that_paid_usage_has_begun(fake_claude, tmp_path):
+    fake_claude("overage")
+    live = Live(max_tokens=10_000)  # reached with the response that is the first to be paid for
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60, live=live)
+    assert "stopped at its cap" in r.error and live.over == laststand.OVERAGE
+
+
+@pytest.mark.parametrize("how, why", [("overage", laststand.OVERAGE), ("rejected", laststand.LIMIT)])
+def test_a_limit_that_the_planning_call_runs_into_ends_the_run(fake_claude, monkeypatch, repo, capsys, how, why):
+    monkeypatch.setattr(laststand, "GRACE", 0.5)
+    fake_claude(how)
+    assert laststand.main(["run", str(repo), "-b", "2M", "--smart", "-y"]) == 1
+    assert f"{why}. No job was started" in capsys.readouterr().err and records(repo) == []
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 0  # a plan starts nothing
+    assert f"note: oracle failed ({why})" in capsys.readouterr().out
+
+
+def test_a_limit_that_was_reached_before_costs_nothing(fake_claude, monkeypatch, repo):
+    monkeypatch.setattr(laststand, "GRACE", 0.5)
+    fake_claude("rejected")
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    [run] = records(repo)
+    assert run["stop"] == "stopped: " + laststand.LIMIT and run["spent"] == 0 and len(run["jobs"]) == 1
+
+
+def test_nothing_is_killed_after_a_session_has_ended(fake_claude, monkeypatch, tmp_path):
+    """The timer for a session that ignores the interrupt may still be running. The process number may be reused."""
+    fake_claude("replay")
+    live = Live()
+    REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60, live=live)
+    monkeypatch.setattr(laststand.os, "killpg", lambda *_: pytest.fail("a signal was sent"), raising=False)
+    monkeypatch.setattr(laststand.subprocess, "run", lambda *_, **__: pytest.fail("a command was started"))
+    live.kill()
+
+
 def test_a_used_up_limit_ends_the_session():
     live = Live()
     live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}))
-    assert not live.stopped
+    assert not live.stopped and not live.over
     live.read(json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}))
-    assert live.stopped == laststand.LIMIT
+    assert live.stopped == live.over == laststand.LIMIT
+
+
+@pytest.mark.skipif(WINDOWS, reason="there, a session is not interrupted but killed, with all that it has started")
+def test_a_launcher_in_between_does_not_keep_the_interrupt_from_the_session(fake_claude, monkeypatch, tmp_path):
+    fake_claude("stuck")
+    monkeypatch.setattr(laststand, "claude_command", lambda: ["sh", "-c", '"$@"; exit $?', "launcher", *FAKE_CLAUDE])
+    began = time.monotonic()
+    r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 1.5)
+    assert r.known and r.tokens == 3 * 1002 and time.monotonic() - began < laststand.GRACE
+
+
+@pytest.mark.skipif(WINDOWS, reason="the shell script is for POSIX")
+@pytest.mark.parametrize("last_words", ["", '{"type": "result", "subtype": "success", "result": "done"}'])
+def test_a_launcher_that_is_gone_does_not_leave_the_session_behind(monkeypatch, tmp_path, last_words):
+    """The program ignores the interrupt, or hangs after its answer. Whoever started it has ended long ago."""
+    monkeypatch.setattr(laststand, "GRACE", 0.5)
+    pid = tmp_path / "pid"
+    script = f"""trap "" INT; (echo '{last_words}'; exec sleep 30) & echo $! > '{pid}'; exit 0"""
+    monkeypatch.setattr(laststand, "claude_command", lambda: ["sh", "-c", script])
+    began = time.monotonic()
+    REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 1)
+    assert time.monotonic() - began < 10
+    with pytest.raises(ProcessLookupError):
+        for _ in range(50):  # until the system has cleared it away
+            laststand.os.kill(int(pid.read_text()), 0)
+            time.sleep(0.1)
 
 
 def test_a_long_job_says_once_in_a_while_how_far_it_is(fake_claude, monkeypatch, plain, calib):
