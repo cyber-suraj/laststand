@@ -222,6 +222,7 @@ def test_without_tests_all_work_lands_and_is_called_unverified(repo, calib, monk
     ({"src/a.py": "x = 1\n"}, None), ({"tests/test_a.py": "x = 1\n"}, "they do not look at tests/test_a.py"),
     ({"src/a.py": "x = 1\n", "tests/test_a.py": "x = 1\n", "README.md": "new\n"}, None),
     ({"lib/a.py": "x = 1\n"}, "they do not look at lib/a.py"),
+    ({"lib/a.py": "x = 1\n", "tests/check.py": CHECK + "# more\n"}, "they do not look at lib/a.py"),
     ({f"lib/{n}.py": "x = 1\n" for n in "abcde"}, "they do not look at lib/a.py, lib/b.py, lib/c.py and 2 more"),
     ({"README.md": "new\n"}, "laststand cannot tell whether they look at README.md"),
 ])
@@ -236,7 +237,7 @@ def test_work_that_no_test_looks_at_is_not_called_verified(tested, calib, monkey
     assert statuses(r) == {"edit 1": f"ok (committed, tests pass{f', but {seen}' if seen else ''})"}
     assert set(files) <= set(sh(tested, "ls-tree", "-r", "--name-only", r["branch"]).splitlines())
     for name, text in files.items():
-        assert sh(tested, "show", f"{r['branch']}:{name}") == text.strip()
+        assert sh(tested, "show", f"{r['branch']}:{name}").strip() == text.strip()
 
 
 def test_a_job_that_only_removes_code_is_not_called_verified(tested, calib, monkeypatch):
@@ -273,6 +274,18 @@ def test_work_that_has_passed_lands_even_if_there_is_no_time_to_look_closer(test
     r = run(tested, calib, edits("a"), **options)
     assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/new.py)")
     assert verdicts(r) == {"edit 1": "unverified"} and r["branch"] and len(trials) == 3
+
+
+def test_an_interrupt_is_not_taken_for_tests_that_notice_broken_code(tested, calib, monkeypatch, tmp_path):
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    mark = tmp_path / "waits"
+    command = suite(tested, "import pathlib, time\nif any('broke this' in f.read_text() for f in pathlib.Path('src')"
+                            f".glob('new*')):\n    pathlib.Path({str(mark)!r}).touch()\n    time.sleep(60)\n" + CHECK)
+    threading.Thread(target=lambda: until(mark.exists) and signal.raise_signal(signal.SIGINT), daemon=True).start()
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), test=command)
+    assert r["stop"] == "interrupted" and verdicts(r) == {"edit 1": "unverified"} and r["branch"]
+    assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/new.py)")
 
 
 def fixes_the_bug(folder):
@@ -840,6 +853,14 @@ def test_once_the_tests_are_quick_more_jobs_fit(tested, calib, monkeypatch, tria
     team = Team(monkeypatch, 3, lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"), start=2)
     r = run(tested, calib, edits(*"abcd"), 4, deadline=time.time() + session_time(calib) + 2500)
     assert len(team.together[0]) == 1 and team.peak == 3 and len(r["jobs"]) == 4
+
+
+def test_both_runs_of_the_tests_count(tested, calib, monkeypatch, trials):
+    """One with the work of a job, and one that shows whether they look at it."""
+    trials.takes = lambda n: 1000.0
+    team = Team(monkeypatch, 1, lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"), 0.1)
+    r = run(tested, calib, edits(*"abc"), 4, deadline=time.time() + session_time(calib) + 2500)
+    assert team.peak == 1 and set(verdicts(r).values()) == {"verified"} and len(r["jobs"]) == 3
 
 
 def test_without_time_for_the_tests_only_jobs_that_read_start(tested, calib, monkeypatch, trials):
