@@ -663,36 +663,47 @@ def git(root, *args: str, check: bool = False, **env) -> str:
 class Pattern(NamedTuple):
     """Files that are off limits."""
     text: str  # as somebody wrote it
-    rule: str  # the same for a .gitignore at the top of the repository
+    folder: str  # the one whose .gitignore could have it, as git names it: "api/", or "" for the top
     source: str  # where it stands. "" if it need not match anything here
 
 
-def rooted(pattern: str, folder: str) -> str:
-    """A pattern in the .gitignore of a folder, such as "api/", as one at the top of the repository."""
-    pattern = re.sub(r"(?<!\\) +$", "", pattern)  # git does not count spaces at the end either
-    anchored = "/" in pattern[:-1]
-    pattern = pattern.removeprefix("." if pattern.startswith("./") else "").lstrip("/")
-    folder = re.sub(r"([\\*?\[\]])", r"\\\1", folder)
-    return f"/{folder}{'' if anchored else '**/'}{pattern}" if folder or anchored else f"**/{pattern}"
+def rooted(p: Pattern) -> str:
+    """The same as a pattern at the top of the repository."""
+    text = re.sub(r"(?<!\\) +$", "", p.text)  # git does not count spaces at the end either
+    anchored = "/" in text[:-1]
+    text = text.removeprefix("." if text.startswith("./") else "").lstrip("/")
+    folder = re.sub(r"([\\*?\[\]])", r"\\\1", p.folder)
+    return f"/{folder}{'' if anchored else '**/'}{text}" if folder or anchored else f"**/{text}"
 
 
-def excluded(rules: list, paths: list) -> dict:
-    """Which of these files the patterns name: path -> the pattern. git decides that, in an empty repository. So they
-    mean the same as in a .gitignore, and nothing else has a say in it."""
-    if not (rules and paths):
+def excluded(root, patterns: list, paths: list) -> dict:
+    """Which of these files the patterns name: path -> the pattern. git decides that, in an empty repository where each
+    pattern stands in the .gitignore of its folder. So nothing else has a say in it. A folder ends with a slash."""
+    if not (patterns and paths):
         return {}
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
-        git(folder, "init", "-q", "--template=", check=True)
-        (Path(folder) / ".git" / "info").mkdir(exist_ok=True)
-        (Path(folder) / ".git" / "info" / "exclude").write_text("\n".join(rules) + "\n", encoding="utf-8", newline="\n")
-        # Without the `./`, a name that begins with a colon would be a pattern itself.
-        p = _git(folder, "-c", "core.excludesFile=", "check-ignore", "--no-index", "--stdin", "-z", "-v", patience=60,
-                 given="".join(f"./{path}\0" for path in paths))
+    places: dict = {}  # folder -> its patterns
+    for p in patterns:
+        places.setdefault(p.folder, []).append(p)
+    capitals = git(root, "config", "--type=bool", "core.ignoreCase") == "true"
+    try:  # in our own folder, if there is one: see scratch_file()
+        with tempfile.TemporaryDirectory(dir=HOME if HOME.is_dir() else None, ignore_cleanup_errors=True) as top:
+            git(top, "init", "-q", "--template=", check=True)
+            for folder, here in places.items():
+                texts = ["\\" * p.text.startswith("#") + p.text.removeprefix("." * p.text.startswith("./"))
+                         for p in here]
+                Path(top, folder).mkdir(parents=True, exist_ok=True)
+                Path(top, folder, ".gitignore").write_text("\n".join(texts) + "\n", encoding="utf-8", newline="\n")
+            # Without the `./`, a name that begins with a colon would be a pattern itself.
+            p = _git(top, "-c", "core.excludesFile=", *(("-c", "core.ignoreCase=true") if capitals else ()),
+                     "check-ignore", "--no-index", "--stdin", "-z", "-v", "-n", patience=60,
+                     given="".join(f"./{path}\0" for path in paths))
+    except OSError as e:
+        raise RuntimeError(f"nobody can tell which files are off limits: {e}") from None
     if p.returncode not in (0, 1):
         raise git_failed("check-ignore", p)
-    found = p.stdout.split("\0")  # four things for each file: the file with the pattern, its line, it, and the path
-    return {path.removeprefix("./"): rules[int(line) - 1]
-            for line, path in zip(found[1::4], found[3::4], strict=True)}
+    said = p.stdout.split("\0")  # four things for each path: the file with the pattern, its line, it, and the path
+    return {path: places[file.removesuffix(".gitignore")][int(line) - 1]
+            for path, file, line in zip(paths, said[:-1:4], said[1::4], strict=True) if line}
 
 
 def shows_new_files(root) -> bool:
@@ -803,15 +814,19 @@ def set_limits(s: RepoScan, names: list, above: str) -> None:
     """Find out which of these files are off limits, and what follows from that."""
     readme = s.readme or READMES[0]
     at_top = {above + name: name for name in (*names, readme, CI_FILE)}
-    off = {at_top[path] for path in excluded([p.rule for p in s.exclude], list(at_top))}
+    off = {at_top[path] for path in excluded(s.root, s.exclude, list(at_top))}
     tests = {name for name in names if is_code(name) and is_test_path(name)}
     targets = {"docs": {readme}, "ci": {CI_FILE}, "tests": tests}
     s.off, s.barred = off & set(names), {kind for kind, files in targets.items() if files and files <= off}
-    # git names one pattern for each file. Others can match it as well.
-    unused = [p.rule for p in s.exclude if p.source]
-    while hit := set(excluded(unused, list(at_top)).values()):
-        unused = [rule for rule in unused if rule not in hit]
-    s.unused = [p for p in s.exclude if p.source and p.rule in unused]
+    if not s.is_git:  # nobody has looked into all folders
+        return
+    # git names one pattern for each file. Others can match it as well, and it takes another round to find out.
+    unused, paths = [p for p in s.exclude if p.source], list(at_top)
+    for _ in range(10):
+        hit = excluded(s.root, unused, paths)
+        used, paths = set(hit.values()), list(hit)
+        unused = [p for p in unused if p not in used]
+    s.unused = [] if hit else unused
 
 
 def scan(root, exclude=()) -> RepoScan:
@@ -834,6 +849,10 @@ def scan(root, exclude=()) -> RepoScan:
     if exclude:
         files = list(files)
         names = [p.relative_to(root).as_posix() for p in files] if listed is None else [name for name in listed if name]
+        if s.is_git:  # for git a submodule is a folder, and the only one that it lists
+            tree = git(root, "ls-tree", "-r", "-z", "HEAD", check=True).split("\0")
+            submodules = {entry.partition("\t")[2] for entry in tree if entry.startswith("160000 ")}
+            names = [f"{name}/" if name in submodules else name for name in names]
         set_limits(s, names, here)
     for p in files:
         if p.suffix.lower() not in CODE_EXT or p.is_symlink():
@@ -1091,9 +1110,12 @@ def fill(template: str, found: dict) -> str:
 def limits(s: RepoScan) -> str:
     """The patterns that are off limits, for a prompt. Not all of them if there are many: what counts is that work which
     touches such a file does not land."""
-    listed = [f"`{one_line(p.rule)}`" for p in s.exclude]
-    fit = sum(size <= 2000 for size in itertools.accumulate(map(len, listed)))
-    return ", ".join(listed[:fit]) + (f" and {len(listed) - fit} more" if fit < len(listed) else "")
+    listed, room = [], 2000
+    for pattern in s.exclude:
+        if len(rule := one_line(rooted(pattern)).replace("`", "'")) <= room:
+            listed.append(f"`{rule}`")
+            room -= len(rule)
+    return ", ".join(listed) + (f" and {len(s.exclude) - len(listed)} more" if len(listed) < len(s.exclude) else "")
 
 
 def rules(s: RepoScan, write: bool) -> str:
@@ -2631,10 +2653,12 @@ class Run:
         """The files that a commit changes although no job may, and why that is so. Or ""."""
         if not self.s.exclude:
             return ""
-        texts = {p.rule: p.text for p in self.s.exclude}
-        changed = git(self.root, "diff-tree", "-r", "--no-renames", "--name-only", "-z", self.tip, commit, check=True)
-        found = excluded(list(texts), changed.split("\0")[:-1])
-        why = some(list(dict.fromkeys(texts[rule] for rule in found.values())))
+        # The repository can say that it does not want to hear about a submodule.
+        said = git(self.root, "diff-tree", "-r", "--no-renames", "--raw", "-z", "--ignore-submodules=none", self.tip,
+                   commit, check=True).split("\0")
+        changed = [path + "/" * ("160000" in modes[:14]) for modes, path in zip(said[:-1:2], said[1::2], strict=True)]
+        found = excluded(self.root, self.s.exclude, changed)
+        why = some(list(dict.fromkeys(p.text for p in found.values())))
         return found and f"{some(list(found))}, which {'is' if len(found) == 1 else 'are'} off limits ({why})"
 
     def refused(self, job: Job, why: Exception) -> None:
@@ -3234,18 +3258,20 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     options = {option.replace("_", "-"): value for option, value in typed.items()}
     said = read_settings("--", {option: value for option, value in options.items() if option in SETTINGS})
     mode = said.get("mode") or mine.get("mode") or built_in["mode"]
+    their = read_settings(f"{their_file}: ", theirs["settings"], own=False)
     found: dict = dict.fromkeys(SETTINGS)
-    # The patterns of a repository begin at the folder that they stand in, as in a .gitignore, and those that somebody
-    # types at the one that they name. If all of these files are looked at, each pattern should match something.
-    for table, at, source in ((read_settings("", built_in), None, ""), (read_settings("", MODES[mode]), None, ""),
-                              (mine, None, ""), (read_settings(f"{their_file}: ", theirs["settings"], own=False),
-                                                 folder, f"exclude in {their_file}" if folder == root else ""),
-                              (own_modes.get(mode, {}), None, ""), (said, root, "--exclude")):
+    for table in (read_settings("", built_in), read_settings("", MODES[mode]), mine, their, own_modes.get(mode, {}),
+                  said):
         for option, value in table.items():
-            if option == "exclude":
-                above = git(at, "rev-parse", "--show-prefix") if at else ""
-                value = [Pattern(text, rooted(text, above), source) for text in value]
             found[option] = [*(found[option] or []), *value] if option in ADD_UP else value
+    # The patterns of a repository begin at the folder that they stand in, as in a .gitignore, and those that somebody
+    # types at the one that they name. If all of these files are looked at, each pattern should match something. Those
+    # of the repository come last: a prompt does not take all of them if there are many.
+    found["exclude"] = []
+    for table, at, source in ((said, root, "--exclude"), (own_modes.get(mode, {}), None, ""), (mine, None, ""),
+                              (their, folder, f"exclude in {their_file}" if folder == root else "")):
+        above = git(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
+        found["exclude"] += [Pattern(text, above, source) for text in table.get("exclude", ())]
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
     MODES[mode] = {option: found[option] for option in ("reserve", "jobs", "thrifty")}
