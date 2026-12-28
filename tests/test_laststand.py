@@ -242,6 +242,12 @@ def test_scan_non_git(plain):
     assert s.readme_bytes == 0 and not s.has_ci and s.manifests == []
 
 
+def test_scan_without_git_on_the_machine(repo, monkeypatch):
+    monkeypatch.setattr(laststand, "find_tool", lambda name: None)
+    s = scan(repo)
+    assert not s.is_git and "src/alpha.py" in [f.path for f in s.files]
+
+
 def test_scan_skips_vendored_hidden_and_empty(plain):
     for d in ("node_modules", ".hidden"):
         (plain / d).mkdir()

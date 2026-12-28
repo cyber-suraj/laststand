@@ -147,12 +147,14 @@ def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
 
 
 def until(condition):
-    """Wait for something that another thread or process does."""
-    for _ in range(2000):
-        if condition():
-            return True
+    """Wait for something that another thread or process does, but not until it would happen by itself: whatever hangs
+    in a test does so for 60 seconds."""
+    end = time.monotonic() + 30
+    while not condition():
+        if time.monotonic() > end:
+            return False
         time.sleep(0.01)
-    return False
+    return True
 
 
 def ctrl_c(live):
