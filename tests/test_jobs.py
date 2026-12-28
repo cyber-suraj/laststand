@@ -88,9 +88,17 @@ def test_one_job_for_each_file(shop, capsys):
     ('".github/workflows/*.yml"', [".github/workflows/ci.yml"]),
 ])
 def test_files_need_not_be_source(shop, patterns, found):
-    """The longest and the busiest ones come first."""
+    """The longest ones come first."""
     ours(f'[job.look]\nfiles = {patterns}\nprompt = "Look at {{path}}"\n')
     assert [t.file for t in offered(shop, "look")] == found
+
+
+def test_a_file_that_changes_often_comes_before_a_long_one(shop):
+    for times in range(2, 7):
+        write(shop, "locale/de.po", 'msgid "one"\nmsgstr ""\n' * times)
+        commit(shop)
+    ours('[job.look]\nfiles = "locale/"\nprompt = "Look at {path}"\n')
+    assert [t.file for t in offered(shop, "look")] == ["locale/de.po", "locale/fr.po"]
 
 
 def test_one_job_for_each_thing_on_a_list(shop):
@@ -167,6 +175,15 @@ def test_a_line_that_is_left_out_is_named(shop, capsys, name, why):
     capsys.readouterr()
     assert [t.file for t in offered(shop, "list")] == ["stock.py"]
     assert capsys.readouterr().out == f"note: no list jobs for {name} ({why})\n"
+
+
+def test_a_folder_can_hold_secrets_as_a_whole(shop, capsys):
+    """No session may read what is in there, wherever laststand is run."""
+    write(shop, ".env.d/notes.md", BODY)
+    commit(shop)
+    ours('[job.list]\nitems = [".env.d/notes.md"]\nprompt = "{1}"\n')
+    assert offered(shop / ".env.d", "list") == []
+    assert "note: no list jobs for .env.d/notes.md (it may hold secrets)\n" in capsys.readouterr().out
 
 
 def test_a_submodule_is_no_file(shop, tmp_path):
@@ -360,6 +377,22 @@ def test_a_job_for_the_repository_comes_back_once_much_has_changed(shop, work):
     assert there()
 
 
+def test_without_source_files_any_change_is_enough(tmp_path, work):
+    """Nobody can say then how much of it has changed."""
+    docs = tmp_path / "docs"
+    write(docs, "guide.md", "# Guide\n")
+    sh(tmp_path, "init", "-q", str(docs))
+    commit(docs)
+    ours('[job.glossary]\nprompt = "Write a glossary."\n')
+    assert offered(docs, "glossary")
+    work()
+    go(docs)
+    assert not offered(docs, "glossary")
+    write(docs, "guide.md", "# Another guide\n")
+    commit(docs)
+    assert offered(docs, "glossary")
+
+
 def test_two_at_a_time_never_work_on_the_same_file(shop, monkeypatch):
     """One that is not about a file could change any."""
     ours('[job.a]\nfiles = ["*.py"]\nprompt = "{path}"\nwrite = true\n'
@@ -446,6 +479,7 @@ def test_one_job_for_each_line_that_a_command_prints(shop, capsys, work):
     code, out = said(capsys, "scan", shop)
     assert code == 0 and chores(out) == ["chore: stock.py", "chore: Free text", "chore: web/cart.js"]
     assert "for chore, on a copy of your last commit: " in out and "tools/list.py" in out  # so everybody knows
+    assert "  it lists 3 things\n" in out
     assert nothing_left(shop)
     prompts = work()
     r = go(shop, "--only", "chore")
@@ -533,6 +567,8 @@ def test_it_does_not_get_the_passwords_of_the_user(shop, capsys, monkeypatch):
     listing(shop, 'import os\nprint(os.environ.get("SHOP_TOKEN", "none"))\n')
     out = said(capsys, "scan", shop)[1]
     assert chores(out) == ["chore: none"] and "hunter2" not in out and "SHOP_TOKEN" not in out
+    listing(shop, "")
+    assert "  it lists nothing\n" in said(capsys, "scan", shop)[1]  # that is an answer, and needs no explanation
     listing(shop, 'import os\nos.environ["SHOP_TOKEN"]\n')
     out = said(capsys, "scan", shop)[1]
     assert ("code 1, and says: KeyError: 'SHOP_TOKEN'. These variables were kept from it, because they look like "
@@ -558,19 +594,37 @@ def test_the_next_one_gets_another_copy_if_one_had_to_be_stopped(shop, capsys, m
     assert first != second == third and nothing_left(shop)
 
 
-def test_no_more_than_a_thousand_lines(shop, capsys):
-    listing(shop, 'for n in range(1200):\n    print(n)\n')
+def test_no_more_than_a_thousand_lines(shop, capsys, monkeypatch):
+    listing(shop, 'for n in range(1001):\n    print(n)\n')
     code, out = said(capsys, "plan", shop, "-b", "900M", "--only", "chore")
-    assert "  it lists 1,200 things. Only the first 1,000 count\n" in out and " of 80 jobs " in out
+    assert "  it lists 1,001 things. Only the first 1,000 count\n" in out and " of 80 jobs " in out
+    s = scan(shop)
+    laststand.find_targets(s)
+    assert len(s.targets["chore"]) == 1000
     listing(shop, 'while True:\n    print("x" * 999)\n    print("y" * 5000)\n')
     code, out = said(capsys, "scan", shop)
     assert "  stopped after 1 MB of output" in out and [len(title) for title in chores(out)] == [110, 110]
+    assert [len(t.prompt.split(":")[0]) for t in offered(shop, "chore")] == [999, 2000]
+    # It can also have ended by itself, right after the last look at how much there is.
+    monkeypatch.setattr(laststand.Bench, "watch", lambda self, *how: how[5].write(b"one\n" + b"x" * 1_100_000) and 0)
+    code, out = said(capsys, "scan", shop)
+    assert "  it lists more than 1 MB. The rest does not count\n" in out and chores(out) == ["chore: one"]
+
+
+def test_the_dependencies_are_only_copied_once(shop, capsys, monkeypatch):
+    """They can be huge, and all commands get the same."""
+    copied, furnish = [], laststand.Bench.furnish
+    monkeypatch.setattr(laststand.Bench, "furnish", lambda self: copied.append(self) or furnish(self))
+    ours("".join(f'[job.{name}]\neach = "echo x"\nprompt = "{{1}}"\n' for name in ("one", "two", "three")))
+    code, out = said(capsys, "scan", shop)
+    assert out.count("  it lists 1 thing\n") == 3 and len(copied) == 1
 
 
 def test_a_command_that_nobody_wants_does_not_run(shop, capsys, trap):
     command, sprung = trap
-    ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
-    for options in (["--skip", "chore"], ["--only", "tests"], ["--no-config"]):
+    ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n'
+         '[job.other]\neach = "echo x"\nprompt = "{1}"\n')
+    for options in (["--skip", "chore"], ["--only", "other"], ["--only", "tests"], ["--no-config"]):
         assert said(capsys, "scan", shop, *options)[0] == 0 and not sprung()
     assert said(capsys, "scan", shop)[0] == 0 and sprung()
 
@@ -733,6 +787,7 @@ def test_nobody_is_asked_twice_about_the_same(shop, asked):
     assert asked(False)[1] and asked(False)[1] and asked(True)[1]  # a no is no decision for ever
     assert not asked(False)[1] and not asked()[0].waits and not asked(yes=True)[0].waits
     same = ASKS.replace("[job.lint]", "# a comment\n[job.lint]").replace('["docs"]', '["docs", "ci"]')
+    same = same.replace("write = true\n", "").replace("each =", "write = true\neach =")
     theirs(shop, same)
     assert not asked(False)[1] and asked()[0].skip == ["docs", "ci"]
     for change in (("cat todo.txt", "cat  todo.txt"), ("make check", "make checks"), ("nothing else.", "nothing else!"),
@@ -740,8 +795,9 @@ def test_nobody_is_asked_twice_about_the_same(shop, asked):
                    ("[job.lint]", "[job.lints]")):
         theirs(shop, ASKS.replace(*change))
         assert asked(False)[1] and asked()[0].waits, change
+    assert asked(True)[1]
     theirs(shop, ASKS)
-    assert not asked(False)[1]  # as before
+    assert not asked(False)[1]  # as before: a yes to one text takes nothing back
     laststand.state_dir(shop).joinpath("agreed").write_bytes(b"\xff\0garbage\n")
     assert asked(True)[1] and not asked(False)[1]
 
@@ -815,10 +871,14 @@ def test_nothing_runs_before_you_agree(shop, capsys, monkeypatch, trap):
     assert code == 2 and not sprung() and out == (
         "error: laststand.toml asks for test, [job.chore], and nobody has agreed to that. Do so once, without --yes, "
         "or go without any settings file: --no-config\n")
-    for stream in (sys.stdin, sys.stdout):
-        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
     answers = []
     monkeypatch.setattr("builtins.input", lambda question: print(question) or answers.pop(0))
+    for stream in (sys.stdin, sys.stdout):
+        code, out = said(capsys, "scan", shop)
+        assert code == 0 and "[y/N]" not in out and not sprung()  # nobody would see it, or could answer
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    code, out = said(capsys, "run", shop, "-b", "1M", "-y")  # that is a yes to the plan, and to nothing else
+    assert code == 2 and "nobody has agreed to that" in out and "[y/N]" not in out and not sprung()
     answers = ["n"]
     code, out = said(capsys, "scan", shop)
     assert code == 0 and "Do you agree to all of this? [y/N]" in out and not sprung() and not answers
@@ -847,13 +907,17 @@ def test_a_pattern_of_a_repository_that_matches_nothing(shop, capsys, asked):
     asked(True)
     assert "note: no file here matches the files of [job.look] (laststand.toml)\n" in said(capsys, "scan", shop)[1]
     assert "no file here" not in said(capsys, "scan", shop / "api")[1]
+    theirs(shop, table.replace('"*.vue"', ""))
+    asked(True)
+    assert "no file here" not in said(capsys, "scan", shop)[1]  # it does not ask for any
     ours(table)  # these go for all repositories
     (shop / "laststand.toml").unlink()
     assert "no file here" not in said(capsys, "scan", shop)[1]
 
 
 def test_paths_begin_at_the_folder_of_the_file(shop, capsys, asked):
-    write(shop, "api/tools/list.py", 'print("orders.py\\ta")\nprint("../stock.py:3: b")\n')
+    write(shop, "api/tools/list.py", 'import os\nprint(os.path.abspath("orders.py") + "\\ta")\n'
+                                     'print("../stock.py:3: b")\n')
     write(shop, "api/laststand.toml",
           f'[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = "{{1}} | {{2}}"\n'
           '[job.look]\nfiles = ["orders.py"]\nprompt = "{path}"\n'
@@ -929,7 +993,8 @@ def test_all_of_the_example_is_right(shop, asked):
 @pytest.mark.skipif(laststand.WINDOWS, reason="a link needs special rights there")
 def test_init_does_not_write_through_a_link(shop, tmp_path, capsys):
     (shop / "laststand.toml").symlink_to(tmp_path / "elsewhere")
-    assert said(capsys, "init", shop)[0] == 2 and not (tmp_path / "elsewhere").exists()
+    assert said(capsys, "init", shop) == (2, f"error: {shop / 'laststand.toml'} is there already\n")
+    assert not (tmp_path / "elsewhere").exists()
 
 
 def test_init_does_not_take_the_place_of_a_file_further_up(shop, capsys):

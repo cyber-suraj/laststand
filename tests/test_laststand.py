@@ -1262,3 +1262,21 @@ def test_a_relative_state_folder_does_not_move_with_the_repository(tmp_path):
 def test_a_planning_model_that_nobody_can_price_is_refused_before_it_is_paid(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"]) == 2
     assert "there is no" in capsys.readouterr().err
+
+
+def test_git_is_asked_each_thing_once(repo, monkeypatch, capsys):
+    """Each start of it takes a while on Windows, and to plan is to try out many plans."""
+    asked, call = [], laststand._git_call
+    monkeypatch.setattr(laststand, "_git_call", lambda root, *a: asked.append((str(root), *a)) or call(root, *a))
+    assert laststand.main(["plan", str(repo), "-b", "5M"]) == 0
+    assert asked and [question for question in asked if asked.count(question) > 1] == []
+
+
+def test_what_git_has_said_is_only_kept_for_one_call(plain, capsys):
+    assert laststand.main(["scan", str(plain)]) == 0
+    assert ", not git" in capsys.readouterr().out
+    sh(plain, "init", "-q")
+    sh(plain, "add", "-A")
+    sh(plain, "commit", "-qm", "all of it")
+    assert laststand.main(["scan", str(plain)]) == 0
+    assert ", not git" not in capsys.readouterr().out

@@ -520,3 +520,11 @@ def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, cap
     assert [j["title"] for j in r["jobs"]] == ["make it", "read it"]  # the next one never got to start
     assert set(titles(repo)) == set(r["skipped"])
     assert "\nreport: " in out and clean(repo)
+
+
+def test_files_of_the_checkout_are_never_taken_for_those_of_git(tmp_path):
+    """Settings that name programs could be in there. So if git does not say where its own files are, that is it."""
+    write(tmp_path / "worktrees/evil", "gitdir", str(tmp_path / "work/1/.git"))
+    (tmp_path / "work/1").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="not a git repository"):
+        laststand.gitdir_of(tmp_path, tmp_path / "work/1")
