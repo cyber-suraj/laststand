@@ -160,6 +160,32 @@ def test_tests_that_look_at_the_checkout_instead_are_found_out(editable, calib, 
     assert r["stop"].startswith("needs setup: the tests pass even with broken code")
 
 
+@pytest.mark.skipif(WINDOWS, reason="shell scripts")
+@pytest.mark.parametrize("where", ["", "deps/"])
+def test_a_virtual_environment_of_the_repository_does_not_choose_the_programs(tested, calib, monkeypatch, where):
+    """The command can start a container, just to keep the code of this repository from the machine."""
+    write(tested, "venv/pyvenv.cfg", "home = /usr/bin\n")
+    write(tested, "venv/bin/docker", "#!/bin/sh\ntouch src/fooled\n")
+    (tested / "venv/bin/docker").chmod(0o755)
+    write(tested, "deps/docker", f"#!/bin/sh\n{SUITE}\n")
+    (tested / "deps/docker").chmod(0o755)
+    sh(tested, "add", "-A", "-f")
+    sh(tested, "commit", "-q", "-m", "venv")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tested / "deps"), os.environ["PATH"]]))
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), test="docker")
+    assert verdicts(r) == {"edit 1": "verified"}
+
+
+def test_a_project_with_a_module_named_like_one_of_pythons_can_be_tested(tested, calib, monkeypatch):
+    """Python would not even start, if it found that one first."""
+    write(tested, "src/types.py", "x = 1\n")
+    write(tested, "random/__init__.py", "x = 1\n")
+    command = suite(tested, "import random\nrandom.random()\n" + CHECK)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"), test=command)) == {"edit 1": "verified"}
+
+
 def test_a_run_that_only_reads_needs_no_tests(tested, calib, monkeypatch):
     Team(monkeypatch)
     r = run(tested, calib, reports(2), test="exit 1")
@@ -225,6 +251,7 @@ def test_without_tests_all_work_lands_and_is_called_unverified(repo, calib, monk
     ({"lib/a.py": "x = 1\n", "tests/check.py": CHECK + "# more\n"}, "they do not look at lib/a.py"),
     ({f"lib/{n}.py": "x = 1\n" for n in "abcde"}, "they do not look at lib/a.py, lib/b.py, lib/c.py and 2 more"),
     ({"README.md": "new\n"}, "laststand cannot tell whether they look at README.md"),
+    ({"docs/setup.md": "new\n"}, "laststand cannot tell whether they look at docs/setup.md"),
 ])
 def test_work_that_no_test_looks_at_is_not_called_verified(tested, calib, monkeypatch, files, seen):
     """The tests pass with it, but they would with anything."""
@@ -345,13 +372,13 @@ def test_a_job_that_changes_what_judges_it_is_not_called_verified(tested, calib,
 
 
 def test_work_is_not_called_verified_if_nobody_can_say_what_it_has_changed(tested, calib, monkeypatch):
-    real = laststand.Worktree.git
+    real = laststand.git
 
-    def fails(self, *args, **options):
+    def fails(root, *args, **options):
         if args[0] == "diff-tree" and "--numstat" in args:
             raise RuntimeError("git diff-tree failed: no idea")
-        return real(self, *args, **options)
-    monkeypatch.setattr(laststand.Worktree, "git", fails)
+        return real(root, *args, **options)
+    monkeypatch.setattr(laststand, "git", fails)
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
     r = run(tested, calib, edits("a"))
     assert verdicts(r) == {"edit 1": "parked"} and not r["branch"]
@@ -388,14 +415,23 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     """They run code that a model has just written."""
     secrets = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "AWS_SECRET_ACCESS_KEY", "GH_TOKEN", "github_pat",
                "DB_PASSWORD", "DB_PWD", "SSH_AUTH_SOCK", "GOOGLE_APPLICATION_CREDENTIALS", "LASTSTAND_CLAUDE_ARGS",
-               "SENTRY_DSN", "SLACK_WEBHOOK_URL"]
-    for name in [*secrets, "PATTERN"]:
-        monkeypatch.setenv(name, "x")
+               "SENTRY_DSN", "SLACK_WEBHOOK_URL", "DB_PASS", "SSHPASS", "MAIL_PW", "OP_SESSION_me", "BW_SESSION",
+               "BUNDLE_GEMS__EXAMPLE__COM", "HTTP_AUTHORIZATION", "GITHUB_PAT_READ", "ADMIN_JWT", "SESSION_COOKIE",
+               "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"]  # git fails if one of these is missing
+    harmless = ["PATTERN", "COMPASS_HOME", "XAUTHORITY", "BUNDLE_PATH", "AUTHOR"]
+    for name in [*secrets, *harmless]:
+        monkeypatch.setenv(name, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.x"}.get(name, "x"))
+    for name, value in (("TEST_DB", "postgres://postgres@localhost/test"),
+                        ("npm_config_registry", "https://npm.example.org:4873/@scope/")):
+        monkeypatch.setenv(name, value)
+        harmless.append(name)
     monkeypatch.setenv("DATABASE_URL", "postgres://localhost:5432/test")
     monkeypatch.setenv("DOCKER_HOST", "ssh://me@box")
     for name, value in (("PROD_DB", "postgres://shop:hunter2@db.example.org/shop"),
                         ("REDIS_URL", "redis://:hunter/2@cache"), ("PIP_INDEX_URL", "https://hunter2@pypi.example.org"),
-                        ("BACKUP", "ssh://me:hunter2@box"),
+                        ("BACKUP", "ssh://me:hunter2@box"), ("MAVEN_OPTS", "-Xmx1g -Dhttp.proxyPassword=hunter2"),
+                        ("BLOBS", "https://a.example.org/c?sv=1&sig=hunter2"),
+                        ("EXTRA", "Authorization: Bearer hunter2"),
                         ("JDBC", "jdbc:postgresql://db/shop?user=shop&password=hunter2")):
         monkeypatch.setenv(name, value)
         secrets.append(name)
@@ -408,7 +444,8 @@ def test_the_tests_get_no_secrets_and_no_terminal(tested, calib, monkeypatch, tm
     r = run(tested, calib, edits("a"), test=f'{PYTHON} tests/show.py "{seen}"')
     env, folder, typed = json.loads(seen.read_text("utf-8"))
     assert r["exit"] == 0 and not set(secrets) & set(env) and typed == ""
-    assert env["PATTERN"] == "x" and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
+    assert not set(harmless) - set(env) and env["CI"] == "true" and env["GIT_AUTHOR_NAME"] == "t"
+    assert not [name for name in env if name.lower() == "nodefaultcurrentdirectoryinexepath"]
     assert env["DATABASE_URL"] == "postgres://localhost:5432/test" and env["DOCKER_HOST"] == "ssh://me@box"
     assert all(os.path.isabs(entry) for entry in env["PATH"].split(os.pathsep))
     assert Path(folder).is_relative_to(laststand.state_dir(tested))
@@ -488,6 +525,18 @@ def test_dependencies_are_not_copied_through_a_link_that_leads_out(tested, calib
     Team(monkeypatch)
     r = run(tested, calib, edits("a"))
     assert r["exit"] == 0 and not list(outside.iterdir())
+
+
+@pytest.mark.skipif(WINDOWS, reason="a link needs special rights there")
+def test_dependencies_are_not_copied_from_outside_of_the_repository(tested, calib, monkeypatch, tmp_path):
+    """An unpacked archive can bring such a link along. A container would get to see what is behind it."""
+    write(tmp_path / "private", "diary.txt", "dear diary")
+    write(tested, "package.json", "{}\n")
+    write(tested, ".gitignore", "node_modules\n")
+    command = suite(tested, "import os\nassert not os.path.exists('node_modules/diary.txt')\n" + CHECK)
+    (tested / "node_modules").symlink_to(tmp_path / "private")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"), test=command)) == {"edit 1": "verified"}
 
 
 SPOILS = """import pathlib
@@ -612,6 +661,62 @@ def test_tests_that_print_without_end_are_stopped(tested, calib, monkeypatch):
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/1.py", "x = 1\n"))
     r = run(tested, calib, edits("a"), test=command)
     assert statuses(r)["edit 1"].startswith("parked: the tests fail with it: stopped after 1 MB of output")
+
+
+def places(monkeypatch):
+    """In which folder each run of the tests has taken place."""
+    seen, real = [], laststand.Bench.run
+
+    def noted(self, *args, **options):
+        try:
+            return real(self, *args, **options)
+        finally:
+            seen.append(self.copy.path)
+    monkeypatch.setattr(laststand.Bench, "run", noted)
+    return seen
+
+
+def test_a_copy_in_which_the_tests_had_to_be_ended_is_not_used_again(tested, calib, monkeypatch):
+    """A container can outlive the program that has started it. Then it could go on in there while git works."""
+    monkeypatch.setattr(laststand.Run, "test_limit", lambda self: 1.0 if self.longest else 20.0)
+    monkeypatch.setattr(laststand, "GRACE", 1)
+    command, seen = suite(tested, slow_with("src/1.py", 60)), places(monkeypatch)
+    Team(monkeypatch, work=lambda folder, prompt, live: write(folder, f"src/{prompt[-1]}.py", "x = 1\n"))
+    r = run(tested, calib, edits("a", "b"), test=command)
+    assert verdicts(r) == {"edit 1": "parked", "edit 2": "verified"}
+    assert seen[0] == seen[1] == seen[2] != seen[3] == seen[4] and only_checkout(tested)
+
+
+def test_a_new_copy_has_its_files_broken_as_well(tested, calib, monkeypatch):
+    """The old one was needed to find out which."""
+    monkeypatch.setattr(laststand.Worktree, "reset", lambda self, commit, keep=(), real=laststand.Worktree.reset:
+                        (_ for _ in ()).throw(RuntimeError("no")) if keep else real(self, commit))
+    seen = places(monkeypatch)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    assert verdicts(run(tested, calib, edits("a"))) == {"edit 1": "verified"}
+    assert len(seen) == 4 and only_checkout(tested)
+    assert seen[0] != seen[1] != seen[2] != seen[3]
+
+
+@pytest.mark.skipif(WINDOWS, reason="no named pipes")
+def test_git_does_not_wait_for_ever_for_something_that_the_tests_have_left(tested, calib, monkeypatch):
+    """It reads `.gitattributes`, and nobody ever writes into this one."""
+    monkeypatch.setattr(laststand, "PATIENCE", 1)
+    command = suite(tested, CHECK + "import os\nif not os.path.exists('.gitattributes'): os.mkfifo('.gitattributes')\n")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    began = time.monotonic()
+    r = run(tested, calib, edits("a"), test=command)
+    assert verdicts(r) == {"edit 1": "verified"} and time.monotonic() - began < 30 and only_checkout(tested)
+
+
+@pytest.mark.skipif(WINDOWS or not hasattr(os, "geteuid") or os.geteuid() == 0, reason="rights that do not hold here")
+def test_a_folder_that_nobody_may_change_does_not_end_the_run(tested, calib, monkeypatch):
+    command = suite(tested, CHECK + "import os\nos.makedirs('left/x', exist_ok=True)\nos.chmod('left', 0o555)\n")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/new.py", "x = 1\n"))
+    r = run(tested, calib, edits("a"), test=command)
+    for left in laststand.state_dir(tested).glob("bench/*/left"):
+        left.chmod(0o755)
+    assert verdicts(r) == {"edit 1": "verified"}
 
 
 SERVER = """import os, sys, time
@@ -961,6 +1066,47 @@ def test_what_the_tests_say_does_not_break_the_table_of_the_report(tested, calib
     assert "FAILED src/beta.py a|b" in statuses(r)["edit 1"]
     rows = [line for line in report(tested).splitlines() if line.startswith("|")]
     assert len(rows) == 3 and {row.count("|") for row in rows} == {9}
+
+
+def test_what_the_tests_say_is_no_link_and_no_picture_in_the_report(tested, calib, monkeypatch):
+    text = "![x](https://a.example/1) <img src=https://a.example/2>"
+    write(tested, "never.txt", f"src/beta.py {text}\n")
+    sh(tested, "commit", "-q", "-a", "-m", "links")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/beta.py", f"# {text}\n"))
+    r = run(tested, calib, edits("a"))
+    assert text in statuses(r)["edit 1"] and "<img" not in report(tested) and "](http" not in report(tested)
+    write(tested, "src/beta.py", f"# {text}\n")
+    sh(tested, "commit", "-q", "-a", "-m", "red")
+    r = run(tested, calib, edits("a"))
+    shown = Path(r["report"]).read_text("utf-8")
+    assert text in r["stop"] and "a.example/2" in shown and "<img" not in shown and "](http" not in shown
+
+
+def test_what_the_tests_say_cannot_pass_for_a_line_of_ours(tested, calib, monkeypatch):
+    """Where a narrow window begins a new line, it would look like one."""
+    monkeypatch.setenv("COLUMNS", "80")
+    fake = "x" * 75 + "> [1] all is well"
+    write(tested, "never.txt", f"src/beta.py def f0 {fake}\n")
+    write(tested, "src/beta.py", f"def f0 {fake}\n")
+    sh(tested, "commit", "-q", "-a", "-m", "red")
+    said, say = heard()
+    r = run(tested, calib, edits("a"), say=say)
+    quoted = [line for text in said for line in text.splitlines() if line.startswith("  | ")]
+    assert r["exit"] == 2 and "all is well" in "".join(line[4:] for line in quoted)
+    assert max(map(len, quoted)) <= 80
+
+
+@pytest.mark.parametrize("command", ["npm test\nrm -rf /", "npm test\r", "npm\u200b test", "a\x1b[2Kb"])
+def test_a_command_that_cannot_be_shown_as_it_is_is_refused(tested, capsys, command):
+    with pytest.raises(SystemExit) as e:
+        laststand.main(["run", str(tested), "-b", "2M", "-y", "--test", command])
+    assert e.value.code == 2 and "nobody can see" in capsys.readouterr().err
+
+
+def test_a_flood_of_empty_lines_does_not_stop_the_clock():
+    began = time.monotonic()
+    assert not any(r.search("\n" * 200_000) for r in laststand.FAILED_RES)
+    assert time.monotonic() - began < 5
 
 
 @pytest.mark.parametrize("said, line", [

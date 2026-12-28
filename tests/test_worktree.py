@@ -317,6 +317,30 @@ def review_prompt(repo):
     return next(t.prompt for t in build_tasks(scan(repo)) if t.kind == "review")
 
 
+def test_git_never_deletes_what_is_in_a_copy(repo, calib, monkeypatch):
+    """It would follow a link that something outside of our reach puts in the place of a folder meanwhile."""
+    real = laststand._git
+
+    def watched(root, *args, **env):
+        if args[:2] == ("worktree", "remove") and not laststand.WINDOWS:
+            assert not Path(args[-1]).exists()
+        return real(root, *args, **env)
+    monkeypatch.setattr(laststand, "_git", watched)
+    monkeypatch.setattr(laststand, "run_claude", writer_stub)
+    run(repo, calib)
+    assert only_checkout(repo)
+
+
+def test_folders_that_are_too_deep_do_not_cost_the_report(repo, calib, monkeypatch):
+    def too_deep(*args, **options):
+        raise RecursionError
+    monkeypatch.setattr(laststand.shutil, "rmtree", too_deep)
+    monkeypatch.setattr(laststand, "run_claude", writer_stub)
+    assert run(repo, calib)["exit"] == 0
+    [r] = records(repo)
+    assert r["jobs"]
+
+
 def test_the_review_of_uncommitted_changes_has_new_files_but_no_secrets(repo):
     make_messy(repo)
     (repo / ".env").write_text("TOKEN=hunter2\n")

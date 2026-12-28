@@ -189,6 +189,17 @@ def one_line(text: str) -> str:
     return " ".join(printable(text).split())
 
 
+def quoted(text: str) -> str:
+    """Text that others have written, with a mark in front of each line. A long one is cut into several: where a narrow
+    window begins a new line by itself, there would be no mark, and the rest could pass for something that we say."""
+    width = max(20, shutil.get_terminal_size((120, 0)).columns - 5)
+    pieces = []
+    for line in filter(str.strip, printable(text).expandtabs(4).splitlines()):
+        step = width if line.isascii() else width // 2  # there are characters that take the place of two
+        pieces += [line[i:i + step] for i in range(0, len(line), step)]
+    return "\n".join(f"  | {piece}" for piece in pieces)
+
+
 def some(names: list) -> str:
     """The first of these file names, and how many more there are."""
     return one_line(", ".join(names[:3])) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
@@ -391,11 +402,12 @@ def scratch_file(**how):
         return tempfile.TemporaryFile(**how)
 
 
-def _git(root, *args: str, **env) -> subprocess.CompletedProcess:
+def _git(root, *args: str, patience: float = math.inf, **env) -> subprocess.CompletedProcess:
     """Raw git call. If git cannot be started, that is an error like any other.
 
     A run could hang in here, if git asks a filter of the user's that never answers. So once a signal has come, git
-    gets ten seconds, as sessions do, and less with each further signal and each time that this was in vain."""
+    gets ten seconds, as sessions do, and less with each further signal and each time that this was in vain. Before
+    that it only has to end after `patience` seconds."""
     text = dict(mode="w+", encoding="utf-8", errors="replace")
     gave_up = False
     try:
@@ -409,7 +421,9 @@ def _git(root, *args: str, **env) -> subprocess.CompletedProcess:
                             p.wait(1)  # in steps, since no signal gets in on Windows while Python waits
                             break
                         except subprocess.TimeoutExpired:
-                            gave_up = bool(HURRY) and time.monotonic() - max(began, HURRY[0]) > GRACE / len(HURRY)
+                            now = time.monotonic()
+                            gave_up = (now - began > patience
+                                       or bool(HURRY) and now - max(began, HURRY[0]) > GRACE / len(HURRY))
                 finally:
                     if p.returncode is None:
                         signal_all(p, "SIGTERM")  # told to end, git leaves no lock behind
@@ -422,7 +436,8 @@ def _git(root, *args: str, **env) -> subprocess.CompletedProcess:
     except OSError as e:
         return subprocess.CompletedProcess(args, 127, "", str(e))
     if gave_up and p.returncode:
-        HURRY.append(time.monotonic())
+        if HURRY:  # and only then: an entry in there stops the run
+            HURRY.append(time.monotonic())
         why = "it took too long"
     return subprocess.CompletedProcess(args, p.returncode, said, why)
 
@@ -1239,13 +1254,17 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 FORCE = ("--force", "--force")
 
 
-def drop_worktrees(root, folder: Path, spare: list) -> None:
-    """Remove our working copies, whatever state they are in, also those of a run that was killed. Never
-    `git worktree prune`: it would forget worktrees of the user's on a disk that is not connected right now."""
-    for path in set(folder.glob("*")).difference(spare):
-        if _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
-            shutil.rmtree(path, ignore_errors=True)
-            _git(root, "worktree", "remove", *FORCE, str(path))
+def drop_worktree(root, path: Path) -> None:
+    """Remove a working copy of ours, whatever state it is in. Never `git worktree prune`: it would forget worktrees
+    of the user's on a disk that is not connected right now."""
+    # A container that has outlived the tests can still put a link in the place of a folder. git would go through that
+    # and delete what is behind it. Python does not. But on Windows, there is much that only git can delete.
+    if WINDOWS and not _git(root, "worktree", "remove", *FORCE, str(path)).returncode:
+        return
+    with contextlib.suppress(RecursionError):  # tests can leave folders in folders in folders
+        shutil.rmtree(path, ignore_errors=True)
+    if not path.exists():
+        _git(root, "worktree", "remove", *FORCE, str(path))
 
 
 class Misfit(RuntimeError):
@@ -1255,6 +1274,8 @@ class Misfit(RuntimeError):
 class Worktree:
     """A working copy for jobs, beside the user's checkout. Jobs edit, fail and get undone in here. The user's
     files, index, stash and branches are never at risk, and uncommitted work is never in the way."""
+
+    patience = math.inf  # seconds that git may take in here
 
     def __init__(self, root, folder: Path, commit: str):
         path = next(p for n in itertools.count(1) if not (p := folder / str(n)).exists())
@@ -1270,7 +1291,8 @@ class Worktree:
     def git(self, *args: str, check: bool = True, at=None, **env) -> str:
         """Names the git folder, instead of following the pointer to it that lies among the job's files."""
         at = at or self.path
-        return git(at, f"--git-dir={self.gitdir}", f"--work-tree={at}", *self.ident, *args, check=check, **env)
+        return git(at, f"--git-dir={self.gitdir}", f"--work-tree={at}", *self.ident, *args, check=check,
+                   patience=self.patience, **env)
 
     def inside(self, path: Path) -> bool:
         """Whether it is where its name says. A disk that ignores case has one place for a link called `lib` and a
@@ -1369,9 +1391,12 @@ class Worktree:
 
 # Environment variables that the tests do not get, going by their names or by a password in their value: they run
 # code that a model has just written.
-PRIVATE = re.compile(r"^(anthropic|claude|laststand)|key|token|secret|passw|passphrase|_pwd|credential|auth(?!or_)"
-                     r"|dsn|webhook|connection_?string|(^|_)pat$", re.I)
-HAS_PASSWORD = re.compile(r"(?<!ssh)://[^/\s@]+@|://[^/\s@]*:[^\s@]+@|\b(password|pwd|accountkey)=", re.I)
+PRIVATE = re.compile(r"^(anthropic|claude|laststand|git_config_(count|key|value|param)|(bw|op)_session|bundle_\w+__)"
+                     r"|key|token|secret|(?<!com)pass(w|phrase|_|$)|_pwd|(^|_)pw$|credential|auth(?!or(_|ity|$))|dsn"
+                     r"|webhook|cookie|jwt|connection_?string|(^|_)pat(_|$)", re.I)
+HAS_PASSWORD = re.compile(r"https?://[^/\s@]+@|://[^/\s@]*:(?!\d+/)[^\s@]+@|bearer "
+                          r"|(password|pwd|key|token|secret|\bsig)=", re.I)
+PATIENCE = 120  # seconds that git gets to clean up after the tests: they can leave something that it waits for
 # What an installation leaves beside the file that says what to install. git does not know it, so a copy lacks it.
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",), "Gemfile": ("vendor", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
@@ -1384,7 +1409,8 @@ BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
 TEST_SETUP_RE = re.compile(
     r"(^|/)(package\.json|composer\.json|(gnu)?makefile|justfile|rakefile|cmakelists\.txt|cargo\.toml|pom\.xml"
     r"|phpunit\.xml(\.dist)?|pyproject\.toml|\.?(tox|pytest)\.(ini|toml)|\.\w+rc(\.\w+)?|\.rspec"
-    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+|([^/]+[._-])?setup\.\w+"
+    r"|(conftest|noxfile|sitecustomize|usercustomize)\.py|(gulp|grunt)file\.\w+"
+    r"|([^/]+[._-])?setup\.(?!(?:md|rst|txt|adoc|html?)$)\w+"
     r"|[^/]+\.(mk|gradle|gradle\.kts|config\.\w+|conf\.\w+|bat|cmd|exe))$", re.I)
 
 
@@ -1395,7 +1421,7 @@ def can_break(path: str) -> bool:
 
 
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
-FAILED_RES = [re.compile(line, re.M) for line in (r"^(?!\s*=).*(?:\bFAIL|\bnot ok\b|[✖✕✗]).*$",
+FAILED_RES = [re.compile(line, re.M) for line in (r"^(?![ \t]*=).*(?:\bFAIL|\bnot ok\b|[✖✕✗]).*$",
                                                   r"^.*(?:Error|\berror|\bERROR)\b.*$")]
 OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the last ones
 FLOOD = 100_000_000  # bytes that they may print
@@ -1407,15 +1433,20 @@ def test_env(root: Path, folder: Path) -> tuple[dict, list]:
     A project that is installed with `pip install -e` is one that Python finds in the user's checkout, where all is
     well whatever a job has done. So the copy comes first."""
     left_out = sorted(name for name, value in os.environ.items() if PRIVATE.search(name) or HAS_PASSWORD.search(value))
-    env = {name: value for name, value in os.environ.items() if name not in left_out}
-    env.pop("NoDefaultCurrentDirectoryInExePath", None)  # it is for us: `cmd` is to find `gradlew` as the user knows it
+    ours = "NODEFAULTCURRENTDIRECTORYINEXEPATH"  # and not theirs: `cmd` is to find `gradlew` as the user knows it
+    env = {name: value for name, value in os.environ.items() if name not in left_out and name.upper() != ours}
     path = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]  # never a program from the current folder
     for venv in (root / ".venv", root / "venv"):
-        if (venv / "pyvenv.cfg").is_file():
+        # One that is part of the repository could bring programs of its own for whatever the command starts.
+        if (venv / "pyvenv.cfg").is_file() and not git(root, "ls-files", "--", f":(icase){venv.name}"):
             path.insert(0, str(venv / ("Scripts" if WINDOWS else "bin")))
             env["VIRTUAL_ENV"] = str(venv)
             break
-    python = [str(folder / "src"), str(folder), *filter(None, [env.get("PYTHONPATH")])]
+    # Python does not even start if it finds the `types` of the project before its own.
+    python = [str(place) for place in (folder / "src", folder)
+              if not any((place / f"{name}.py").exists() or (place / name / "__init__.py").exists()
+                         for name in sys.stdlib_module_names)]
+    python += filter(None, [env.get("PYTHONPATH")])
     return {**env, "PATH": os.pathsep.join(path), "PYTHONPATH": os.pathsep.join(python),
             "PYTHONDONTWRITEBYTECODE": "1",  # the virtual environment is the user's, and stays as it is
             "CI": "true"}, left_out  # some tools wait for further changes after the tests, unless they see this
@@ -1436,30 +1467,54 @@ class Trial:
 class Bench:
     """A copy of the repository in which the tests of the user run, on one commit after the other."""
 
-    def __init__(self, command: str, root: Path, copy: Worktree):
-        self.command, self.root, self.copy = command, root, copy
-        self.env, self.left_out = test_env(root, copy.folder)
+    def __init__(self, command: str, root: Path, place: Path, commit: str):
+        self.command, self.root, self.place = command, root, place
+        self.move(commit)
+
+    def move(self, commit: str) -> None:
+        """Into a new copy."""
+        self.copy = Worktree(self.root, self.place, commit)
+        self.env, self.left_out = test_env(self.root, self.copy.folder)
         self.spoilt = True  # the dependencies have to be copied, again if need be
+        self.lost = False  # this copy cannot be used any more
 
     def furnish(self) -> None:
         """Copy the installed dependencies from the checkout. A link would be quicker, but the command may install or
         generate something, and through a link that would change the user's files."""
-        top = Path(git(self.root, "rev-parse", "--show-toplevel", check=True))
+        top = Path(git(self.root, "rev-parse", "--show-toplevel", check=True)).resolve()
         manifests = git(top, "ls-files", "-z", "--", *(f":(glob)**/{name}" for name in DEPENDENCIES), check=True)
         for manifest in map(Path, filter(None, manifests.split("\0"))):
             for name in DEPENDENCIES[manifest.name]:
                 source, target = top / manifest.parent / name, self.copy.path / manifest.parent / name
-                if source.is_dir() and not target.exists() and self.copy.inside(target.parent):
+                if (source.is_dir() and source.resolve().is_relative_to(top)
+                        and not target.exists() and self.copy.inside(target.parent)):
                     shutil.copytree(source, target, symlinks=True, ignore=junctions, copy_function=unless_interrupted)
 
+    def tidy(self, commit: str) -> None:
+        """What the tests have left behind must not help or harm other work, unless they have passed with it. Where
+        they had to be ended, something can still be at work: a container outlives the program that has started it.
+        And `git reset` cannot undo all that they can do."""
+        try:
+            if self.lost:
+                raise RuntimeError("the tests were ended in there")
+            self.copy.reset(commit, () if self.spoilt else KEPT)
+        except RuntimeError:
+            if HURRY:
+                raise
+            old = self.copy
+            self.move(commit)
+            drop_worktree(self.root, old.path)
+            self.copy.reset(commit)
+
     def run(self, commit: str, limit: float, live: Live, broken: tuple = (), tell=None) -> Trial:
-        """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
-        # What the tests have left behind must not help or harm other work, unless they have passed with it.
-        self.copy.reset(commit, () if self.spoilt else KEPT)
+        """Run the tests on a commit, or on one with these files broken: paths as git names them. `tell` gets a line
+        about it once a minute."""
+        self.copy.patience = min(PATIENCE, limit)
+        self.tidy(commit)
         if self.spoilt:
             self.furnish()
         self.spoilt = not broken
-        for path in broken:
+        for path in map(self.copy.path.joinpath, broken):
             if self.copy.has(path):
                 path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
         began = time.monotonic()
@@ -1486,6 +1541,7 @@ class Bench:
             out.seek(max(0, out.seek(0, os.SEEK_END) - OUTPUT_LIMIT))
             said = printable(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.read().decode("utf-8", "replace")))
         why = live.stopped
+        self.lost = bool(why)
         if p.returncode and not why:
             why = next((one_line(line[0])[:150] for r in FAILED_RES if (line := r.search(said))),
                        f"exit code {p.returncode}")
@@ -1495,11 +1551,11 @@ class Bench:
 
     def installed_in(self) -> str:
         """The virtual environment of the user's into which the command has installed this copy, or ""."""
-        venv, work = self.env.get("VIRTUAL_ENV", ""), self.copy.path.parent
-        mark = f"{work.parent.name[-8:]}/{work.name}/"  # the part of its address that is written the same everywhere
+        venv = self.env.get("VIRTUAL_ENV", "")
+        mark = f"{self.place.parent.name[-8:]}/{self.place.name}/"  # written the same everywhere, unlike the rest of it
         for packages in ("lib/python*/site-packages", "Lib/site-packages"):
             for origin in Path(venv).glob(f"{packages}/*.dist-info/direct_url.json") if venv else ():
-                if mark in origin.read_text(encoding="utf-8", errors="replace"):
+                if origin.is_file() and mark in origin.read_text(encoding="utf-8", errors="replace"):
                     return venv
         return ""
 
@@ -1790,7 +1846,7 @@ class Run:
         self.say(f"first the tests, on a copy of your last commit: {one_line(self.s.test)}")
         code = [f.path for f in self.s.code if can_break(f.path)]
         try:
-            self.bench = Bench(self.s.test, self.root, Worktree(self.root, self.state / "work", base))
+            self.bench = Bench(self.s.test, self.root, self.state / "bench", base)
             trial = self.bench.run(base, self.test_limit(), Live(testing=True), tell=self.say)
             self.longest = self.latest = trial.seconds
             if trial.why:
@@ -1804,7 +1860,8 @@ class Run:
                 problem = f"the command installs the copy into {venv}"
                 advice = "Install your checkout there again. The command must run the tests, and install nothing. "
             elif code:
-                broken = tuple(self.bench.copy.folder / path for path in code)
+                place = self.bench.copy.folder.relative_to(self.bench.copy.path)
+                broken = tuple((place / path).as_posix() for path in code)
                 trial = self.bench.run(base, self.test_limit(), Live(testing=True), broken, tell=self.say)
                 self.latest += trial.seconds
                 if not trial.why:
@@ -1822,8 +1879,8 @@ class Run:
                      if code else "they pass. laststand knows no source file here, so nobody has checked whether they "
                                   "notice broken code")
             return
-        for line in [line for line in trial.said.splitlines() if line.strip()][-15:]:
-            self.say(f"  | {line}")
+        if said := quoted("\n".join([line for line in trial.said.splitlines() if line.strip()][-15:])):
+            self.say(said)
         self.say(f"{advice}Name another command with --test, or none: then nothing checks what the jobs change.")
         self.no_more(f"needs setup: {problem}", 2)
 
@@ -1844,13 +1901,14 @@ class Run:
         something out of the tests, or changed how they are run. Or they do not look at it at all: then they still pass
         once it is broken."""
         copy = self.bench.copy
-        changes = copy.git("diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, job.commit).split("\0")
+        changes = git(self.root, "diff-tree", "-r", "--no-renames", "--numstat", "-z", self.tip, job.commit,
+                      check=True).split("\0")
         changed = [(path, gone != "0") for _, gone, path in (change.split("\t", 2) for change in changes if change)]
         if judges := [path for path, gone in changed if gone and is_test_path(path) or TEST_SETUP_RE.search(path)]:
             return f", but look at its changes to {some(judges)}: they decide what the tests say"
         code = [path for path, _ in changed if can_break(path)]
         code = [path for path in code if not is_test_path(path)] or code
-        if broken := tuple(copy.path / path for path in code if copy.has(copy.path / path)):
+        if broken := tuple(path for path in code if copy.has(copy.path / path)):
             job.live = Live(testing=True)
             if not self.ended():
                 again = self.bench.run(job.commit, self.test_limit(), job.live, broken)
@@ -1949,7 +2007,8 @@ class Run:
                 self.budget.spent += job.cap
                 self.drop(job)
         self.pool.shutdown()
-        drop_worktrees(self.root, self.state / "work", self.spared)  # also those of runs that were killed
+        for path in {*self.state.glob("work/*"), *self.state.glob("bench/*")}.difference(self.spared):
+            drop_worktree(self.root, path)  # also those of runs that were killed
 
     def save(self, stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
@@ -2009,13 +2068,18 @@ def legend(r: dict) -> str:
     return said
 
 
+def as_text(text: str) -> str:
+    """For the report, where nothing that a test has printed may turn into a link, a picture or HTML."""
+    return text.replace("<", "&lt;").replace("](", "]&#40;")
+
+
 def render_report(r: dict, budget: Budget) -> str:
     used = r["spent"] / r["budget"] if r["budget"] else 0
     lines = [f"# laststand report {r['stamp']}", "", f"**{counts(r['jobs'])}.**{legend(r)}", "",
              f"- repo: `{r['repo']}`", f"- goal: {r['goal'] or '(none - repo health)'}",
              f"- mode: {r['mode']}",
              f"- spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({used:.0%})",
-             f"- value delivered: {r['value']}", f"- stopped because: {r['stop']}"]
+             f"- value delivered: {r['value']}", f"- stopped because: {as_text(r['stop'])}"]
     if r["counting"]:
         lines.insert(8, f"- {r['counting']}")
     if r["branch"]:
@@ -2025,9 +2089,9 @@ def render_report(r: dict, budget: Budget) -> str:
     for i, j in enumerate(r["jobs"], 1):
         cells = (i, j["title"], j["model"], human(j["est_tokens"]), human(j["tokens"]), f"{j['usd']:.3f}", j["status"],
                  j["output"])
-        lines.append(f"| {' | '.join(str(cell).replace('|', '&#124;') for cell in cells)} |")
+        lines.append(f"| {' | '.join(as_text(str(cell)).replace('|', '&#124;') for cell in cells)} |")
     if r["skipped"]:
-        lines += ["", "Not done: " + "; ".join(r["skipped"])]
+        lines += ["", "Not done: " + as_text("; ".join(r["skipped"]))]
     lines += ["", ESTIMATES[0].upper() + ESTIMATES[1:] + "."]
     return "\n".join(lines) + "\n"
 
@@ -2066,7 +2130,14 @@ def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity:
     for t in tasks:
         if t.proposed_by:  # nobody has read this prompt yet: show all of it before it can be approved
             print(f"\nproposed by {t.proposed_by} [{'edit' if t.write else 'read'}] {t.title}")
-            print("\n".join(f"  | {line}" for line in t.prompt.splitlines() if line.strip()))
+            print(quoted(t.prompt))
+
+
+def one_command(text: str) -> str:
+    """What the plan shows on one line has to be all of it."""
+    if printable(text) != text or "\n" in text:
+        raise argparse.ArgumentTypeError("it has to fit on one line, without characters that nobody can see")
+    return text
 
 
 def positive(text: str) -> int:
@@ -2098,7 +2169,7 @@ def main(argv=None) -> int:
                        help="one more job that writes a report (repeatable)")
         p.add_argument("-w", "--write-task", action="append", default=[],
                        help="one more job that may edit the repository (repeatable)")
-        p.add_argument("--test", default="", metavar="COMMAND",
+        p.add_argument("--test", type=one_command, default="", metavar="COMMAND",
                        help="the command that runs your tests, such as 'npm test'. It runs in a copy of the "
                             "repository, on the work of each job, and only what passes lands")
         p.add_argument("--smart", action="store_true",

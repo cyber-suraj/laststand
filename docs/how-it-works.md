@@ -150,7 +150,7 @@ the one before, which is why conserve mode does that.
 ### Tested
 
 `--test` names the command that runs your tests, such as `npm test`, `pytest -q` or `make check`. laststand gives it to
-your shell, in a copy of the repository that is only for this.
+your shell, in a copy of the repository that is only for this. It has to fit on one line.
 
 **First the tests have to prove themselves**, before anything is spent. They must pass on your last commit. Then
 laststand breaks every source file in that copy, and they must fail. If they pass all the same, they cannot tell good
@@ -178,8 +178,8 @@ After two failures in a row laststand also runs the tests without any new work. 
 jobs' fault. Maybe a server is down that they need. No other editing job starts then, because its work could not land.
 
 **Verified means two things: your tests pass with this work, and they fail once the code that it has changed is
-broken.** For that, laststand runs them a second time. So at least one of them looks at that code. All other work that
-lands is *unverified*, and its status says why:
+broken.** For that, laststand runs them a second time. So at least one of them looks at that code, or at a part of it if
+the job has changed several files. All other work that lands is *unverified*, and its status says why:
 
 - The tests pass all the same. They never look at that code. Or the job has only written tests, and nothing runs them.
 - laststand cannot tell. The job has changed something else than code, such as a README or a CI workflow, or it has only
@@ -195,19 +195,25 @@ than elsewhere, because broken code already fails to compile, whether a test loo
 installed dependencies are copied there: `node_modules` next to a `package.json`, `vendor` next to a `composer.json`
 or a `Gemfile`, and `.bundle`. What the tests leave behind is removed before the next job, except for folders in
 which tools keep their results to save time, such as `target`, `build` or `node_modules`. Those stay as long as the
-tests pass. If your tests need anything else that git ignores, let the command make it:
-`--test 'cp ~/shop/test.ini . && make test'`.
+tests pass. After tests that had to be stopped, the next ones get a new copy. If your tests need anything else that git
+ignores, let the command make it: `--test 'cp ~/shop/test.ini . && make test'`.
 
-**Python projects** use the virtual environment in `.venv` or `venv` of your checkout, if there is one. They find
-the project in the copy first, even if it is installed with `pip install -e`. The command must not install the
-project itself: that would lead your own environment to the copy, which is deleted at the end. If it does so anyway,
-the run does not start.
+**What it shares with your checkout.** The copy is a git worktree. So it has the same branches, tags, stashes, settings
+and remotes, and a test that changes those with git changes yours.
+
+**Python projects** use the virtual environment in `.venv` or `venv` of your checkout, if there is one and git does not
+track it. It is the same one and not a copy, so what a test installs there stays. Python finds the project in the copy
+first, even if it is installed with `pip install -e`. The command must not install the project itself: that would lead
+your own environment to the copy, which is deleted at the end. If it does so anyway, the run does not start. And if the
+project has a module at the top that is named like one of Python's own, such as `types.py`, Python looks there last, as
+it does without laststand.
 
 **Variables.** The command gets your environment, without variables that look like secrets: those with a name such as
 `..._TOKEN`, `..._KEY` or `..._PASSWORD`, those with a password in their value, as in
 `postgres://me:password@localhost`, and all that begin with `ANTHROPIC`, `CLAUDE` or `LASTSTAND`. If the tests need
-one, let the command read it from a file: `--test '. ~/shop/test.env && npm test'`. Do not write it into the command,
-which is part of the plan and the report. `CI=true` is set, because some test runners wait for more changes otherwise.
+one, let the command read it from a file: `--test '. ~/shop/test.env && npm test'`. Do not write it into the command.
+That is part of the plan and the report, and each editing job is told about it, so it also goes to Anthropic. `CI=true`
+is set, because some test runners wait for more changes otherwise.
 
 **It is not a sandbox.** The tests run what a model has just written, with your rights and your network. If that is too
 much for a repository, let the command start a container which gets nothing but the copy:
@@ -216,9 +222,13 @@ much for a repository, let the command start a container which gets nothing but 
 laststand run -b 2M --test 'docker run --rm --init --network none -u "$(id -u):$(id -g)" -v "$PWD":/src -w /src node:22 npm test'
 ```
 
-`-u` lets laststand delete what the tests leave behind, and without `--init` the container would go on if the tests are
-stopped. On Windows the shell is `cmd`, links between packages in `node_modules` are not copied, and a program that the
-tests leave running is not ended.
+`-u` lets laststand delete what the tests leave behind. `--init` lets it stop them. Tests that ignore this go on in
+their container until they are done, but nothing uses that copy any more. git does not work in there, because the
+history of your repository is not part of the copy. If the program that starts the container is written in Python, as
+`podman-compose` is, put `env -u PYTHONPATH` in front: it would load modules from the copy otherwise.
+
+On Windows the shell is `cmd`, links between packages in `node_modules` are not copied, and a program that the tests
+leave running is not ended.
 
 ## Sessions
 

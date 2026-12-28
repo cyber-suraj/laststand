@@ -46,10 +46,12 @@ credits you unless you prefer not to be named.
 - Prompts go to Claude Code on standard input, never as arguments.
 - With `--test`, exactly the command that you have named is run, after the question that names it. `scan`, `plan` and
   a mock run never start it, and no model does. It works in a copy of the repository, with copies of the installed
-  dependencies, and without a terminal. Environment variables that look like secrets, by their name or by a password
-  in their value, are kept from it, and so are all that begin with `ANTHROPIC` or `CLAUDE`. When it has ended, or taken
-  too long, whatever it has started is ended too (not on Windows). All of this limits accidents. **It is not a
-  sandbox**: see [How it works](docs/how-it-works.md#tested) for a command that uses a container.
+  dependencies, and without a terminal. That copy shares the `.git` folder with your checkout, as every worktree does,
+  and Python uses your own virtual environment. Environment variables that look like secrets, by their name or by a
+  password in their value, are kept from it, and so are all that begin with `ANTHROPIC` or `CLAUDE`. When it has ended,
+  or taken too long, what it has started is ended too. Containers and programs that have made themselves independent go
+  on, and on Windows all others do as well. All of this limits accidents. **It is not a sandbox**: see
+  [How it works](docs/how-it-works.md#tested) for a command that uses a container.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
   that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. laststand takes no program
   from the current directory, where Windows would look first. Your `--test` command can, as it could in your terminal.
