@@ -60,7 +60,7 @@ uv tool install laststand
 ```sh
 cd your-repository
 laststand scan                                  # free: what could be done here
-laststand plan -b 2M -g "tests and bug fixes"   # free: what 2M tokens would buy
+laststand plan -b 2M -g "tests and bug fixes"   # free without --smart: what 2M tokens would buy
 laststand run  -b 2M -g "tests and bug fixes"   # shows the plan, asks, then spends
 ```
 

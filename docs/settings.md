@@ -70,8 +70,8 @@ What you type counts most. Then comes your table for the mode that runs, such as
 repository, then your own `[settings]`, and last what is built in.
 
 But a repository can only ask for less. If it wants 40 commits, there are still no more than there would be without it.
-Its `only` picks from the kinds in yours, and an empty list changes nothing. If you want another kind of job there, name
-it with `--only`.
+Its `only` picks from the kinds in yours, and an empty list changes nothing. If the two have no kind in common,
+laststand stops and tells you. If you want another kind of job there, name it with `--only`.
 
 `exclude`, `skip` and `code` add up instead. What one file puts off limits, nothing else can allow again. There is one
 exception: with `--only` or `--skip` you have named the jobs yourself, so the lists in both files do not count.

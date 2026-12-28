@@ -3311,6 +3311,9 @@ def settings(typed: dict, root: Path) -> argparse.Namespace:
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
         counts.update(only=[], skip=[])
+    if found["only"] == ["-"]:  # less() has found nothing
+        raise RuntimeError(f"{their_file} and {own_file()} each want only some kinds of jobs, and none is in both. "
+                           "Name those that you want with --only")
     MODES[mode] = {option: found[option] for option in ("reserve", "jobs", "thrifty")}
     CODE_EXT.update(found["code"])
     models = [*found["models"], *([found["smart-model"]] if found["smart"] else [])]
@@ -3433,7 +3436,7 @@ def command(args, root: Path) -> int:
     for pattern in s.unused[:5]:
         print(f'note: no file here matches "{short(pattern.text)}" ({pattern.source})')
     if len(s.unused) > 5:
-        print(f"note: {len(s.unused) - 5} other patterns match nothing here either")
+        print(f"note: the same goes for {len(s.unused) - 5} more of these patterns")
     past = Past(s, again=args.again)
     if args.cmd == "scan":
         tasks = build_tasks(s, past=past)

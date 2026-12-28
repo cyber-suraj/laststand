@@ -122,7 +122,6 @@ ONE = "tests-1a2b3c"
     (["docs", "ci"], ["docs", "tests"], ["docs"], ["ci", "tests", ONE]),
     (["docs", "tests"], ["ci", ONE], [ONE], ["docs", "ci", "tests-000000"]),
     (["ci", ONE], ["docs", "tests"], [ONE], ["docs", "ci", "tests-000000"]),
-    (["ci"], ["docs"], [], ["ci", "docs", "tests", ONE]),
 ])
 def test_a_repository_can_only_leave_out_some_of_the_jobs_that_you_want(repo, decided, yours, repository, wanted,
                                                                          unwanted):
@@ -136,11 +135,17 @@ def test_a_repository_can_only_leave_out_some_of_the_jobs_that_you_want(repo, de
     assert decided("scan", repo, "--only", "ci").only == ["ci"]  # what you type still counts more
 
 
-def test_if_nobody_wants_the_same_nothing_is_left(repo, capsys):
-    ours('[settings]\nonly = ["ci"]\n')
-    theirs(repo, '[settings]\nonly = ["docs"]\n')
-    assert laststand.main(["plan", str(repo), "-b", "1M"]) == 1
-    assert "only, skip and exclude leave nothing to do here" in capsys.readouterr().out
+@pytest.mark.parametrize("yours, repository", [("ci", "docs"), ("tests-000000", ONE)])
+def test_if_they_have_no_job_in_common_you_have_to_decide(repo, decided, capsys, yours, repository):
+    ours(f'[settings]\nonly = ["{yours}"]\n')
+    theirs(repo, f'[settings]\nonly = ["{repository}"]\n')
+    assert laststand.main(["scan", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("error: laststand.toml and ") and "none is in both" in err and "--only" in err
+    assert decided("scan", repo, "--only", "docs").only == ["docs"]
+    assert decided("scan", repo, "--skip", "docs").only == []
+    ours(f'[settings]\nonly = ["{yours}"]\n[mode.burn]\nonly = ["todo"]\n')
+    assert decided("scan", repo).only == ["todo"]
 
 
 def test_your_settings_count_more_than_what_a_mode_comes_with(repo, decided):
@@ -396,7 +401,7 @@ def test_no_number_for_a_model_ends_in_a_crash(repo, capsys, name):
 
 
 @pytest.mark.parametrize("option", [
-    ["-b", "9" * 400], ["-b", "$" + "9" * 400], ["-b", "1M", "--deadline", "9" * 400],
+    ["-b", "9" * 400], ["-b", "$" + "9" * 400], ["-b", "9" * 16], ["-b", "1M", "--deadline", "9" * 400],
     ["-b", "1M", "--task-timeout", "9999999h"], ["-b", "1M", "--max-commits", "9" * 400],
 ])
 def test_what_is_typed_can_be_too_much_as_well(repo, capsys, option):
@@ -429,7 +434,10 @@ def test_a_long_list_of_typing_errors_is_not_a_long_plan(shop, capsys):
     assert laststand.main(["scan", str(shop)]) == 0
     notes = [line for line in capsys.readouterr().out.splitlines() if line.startswith("note:")]
     assert len(notes) == 6 and max(map(len, notes)) < 130
-    assert notes[-1] == "note: 95 other patterns match nothing here either"
+    assert notes[-1] == "note: the same goes for 95 more of these patterns"
+    theirs(shop, f"[settings]\nexclude = {many[:6]}\n")
+    assert laststand.main(["scan", str(shop)]) == 0
+    assert "note: the same goes for 1 more of these patterns\n" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
