@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" width="820" alt="laststand: spend your expiring AI tokens well. A budget bar is packed with jobs of different sizes. Two jobs that do not fit stay outside.">
+  <img src="https://raw.githubusercontent.com/d3vn0mi/laststand/main/docs/assets/banner.svg" width="820" alt="laststand: spend your expiring AI tokens well. A budget bar is packed with jobs of different sizes. Two jobs that do not fit stay outside.">
 </p>
 
 # laststand
@@ -22,11 +22,11 @@ commit per job, and a report.
 
 **Status:** 0.1. It works on one repository at a time and runs one job after the other. Nothing checks
 the work yet, so read it before you merge. The next release brings parallel jobs, and a gate that lets
-only tested work through: see the [roadmap](ROADMAP.md).
+only tested work through: see the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/d3vn0mi/laststand/blob/main/LICENSE)
+[![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](https://github.com/d3vn0mi/laststand/blob/main/pyproject.toml)
 
 [Install](#install) ·
 [Quick start](#quick-start) ·
@@ -129,8 +129,9 @@ stopped it, `2` it did not start, `130` you interrupted it.
    estimates with the real spend, and optimises again for what is left.
 6. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
 
-[How it works](docs/how-it-works.md) has the numbers and formulas, and [Decisions](docs/decisions.md) says
-why it is built this way.
+[How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
+and formulas, and [Decisions](https://github.com/d3vn0mi/laststand/blob/main/docs/decisions.md)
+says why it is built this way.
 
 ## Safety
 
@@ -169,7 +170,8 @@ What it does not do: it cannot tell you that a change is right. Read the branch 
 before you push it. A CI workflow that a job has changed may run as soon as it is on GitHub, with the
 rights of your repository.
 
-[SECURITY.md](SECURITY.md) lists what counts as a vulnerability, and how to report one.
+[SECURITY.md](https://github.com/d3vn0mi/laststand/blob/main/SECURITY.md) lists what counts as a
+vulnerability, and how to report one.
 
 ## Who pays
 
@@ -195,9 +197,9 @@ half as much as Opus, Haiku a fortieth.
 - Nothing runs your tests on the result.
 - What a job is worth is a rough score to rank jobs, not a measurement.
 - The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
-  [Accessibility](docs/accessibility.md).
+  [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).
 
-Each of these has a place on the [roadmap](ROADMAP.md).
+Each of these has a place on the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md).
 
 ## Neighbours
 
@@ -234,13 +236,15 @@ write.
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome, and so are new kinds of jobs. [CONTRIBUTING.md](CONTRIBUTING.md)
-shows how to set up a clone and how to test a change without spending a token. Questions fit in
+Bug reports, ideas and pull requests are welcome, and so are new kinds of jobs.
+[CONTRIBUTING.md](https://github.com/d3vn0mi/laststand/blob/main/CONTRIBUTING.md) shows how to set up a
+clone and how to test a change without spending a token. Questions fit in
 [Discussions](https://github.com/d3vn0mi/laststand/discussions). Everyone who takes part follows the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+[Code of Conduct](https://github.com/d3vn0mi/laststand/blob/main/CODE_OF_CONDUCT.md).
 
 ## Author
 
-laststand is written by **[d3vn0mi](https://github.com/d3vn0mi)** and released under the [MIT licence](LICENSE).
+laststand is written by **[d3vn0mi](https://github.com/d3vn0mi)** and released under the
+[MIT licence](https://github.com/d3vn0mi/laststand/blob/main/LICENSE).
 
 It is an independent project: Anthropic did not make it, and does not endorse or support it.
