@@ -971,21 +971,27 @@ def preflight() -> tuple[str, str]:
     return "the account behind the token in your environment", ""
 
 
+def extra_args() -> list:
+    """What LASTSTAND_CLAUDE_ARGS adds to every session."""
+    text = os.environ.get("LASTSTAND_CLAUDE_ARGS", "")
+    try:
+        return shlex.split(text.replace("\\", "\\\\") if WINDOWS else text)  # it would eat the backslashes of a path
+    except ValueError as e:
+        raise ValueError(f"LASTSTAND_CLAUDE_ARGS: {e}") from None
+
+
 def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
                tools: str | None = None, live: Live | None = None) -> Result:
     """Run one isolated session, and follow it. It ends by itself, after `timeout` seconds, or at a cap:
     after each response the CLI checks `max_usd`, and `live` its own cap in tokens."""
     if tools is None:
         tools = EDIT_TOOLS if write else READ_TOOLS
-    extra = os.environ.get("LASTSTAND_CLAUDE_ARGS", "")
-    if WINDOWS:
-        extra = extra.replace("\\", "\\\\")  # shlex would eat the backslashes of a path
     args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
             "--max-budget-usd", f"{max(0.0001, max_usd):.4f}",
             "--restricted", "--strict-mcp-config", "--no-session-persistence",
             "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
-            *shlex.split(extra)]
+            *extra_args()]
     live = live or Live()
     # A group of its own: Ctrl-C in the terminal reaches laststand, which then ends the session itself.
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
@@ -1328,6 +1334,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                 break
     except KeyboardInterrupt:
         stop, code = "interrupted", 130
+    except RuntimeError as e:  # git refuses to go on
+        stop, code = f"stopped: {e}", 1
     except Exception as e:  # clean up and write the report first; re-raised below
         crash, stop, code = e, f"crashed: {type(e).__name__}: {e}", 1
     finally:
@@ -1427,7 +1435,8 @@ def main(argv=None) -> int:
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
         p.add_argument("--smart-model", default="haiku", help="the model for --smart (default: haiku)")
         if name == "run":
-            p.add_argument("--deadline", help="start no job that would not finish within this time (45m, 2h)")
+            p.add_argument("--deadline", help="be done after this long (45m, 2h): no job starts that would need "
+                                              "longer, and one that still runs is stopped")
             p.add_argument("--task-timeout", default="15m", help="stop a single job after this long (default: 15m)")
             p.add_argument("--executor", choices=["claude", "mock"], default="claude",
                            help="mock: go through the whole run without spending or changing anything")
@@ -1477,6 +1486,7 @@ def command(args, root: Path) -> int:
         budget = parse_budget(args.budget)
         deadline_s = parse_duration(args.deadline) if getattr(args, "deadline", None) is not None else None
         task_timeout = parse_duration(getattr(args, "task_timeout", "15m"))
+        extra_args()
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

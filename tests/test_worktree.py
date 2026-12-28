@@ -277,3 +277,20 @@ def test_git_that_fails_is_not_taken_for_a_clean_checkout(repo, capsys):
     (repo / ".git" / "index").write_bytes(b"garbage")
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 2
     assert "error: git status failed" in capsys.readouterr().err
+
+
+def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, capsys):
+    """A lock that nobody will ever remove: git refuses to go on in this copy."""
+    def job(prompt, cwd, model, write, *_, **__):
+        if write and not (Path(cwd) / "made.py").exists():
+            (Path(cwd) / "made.py").write_text("x = 1\n")
+        elif not write:
+            Path(sh(cwd, "rev-parse", "--absolute-git-dir"), "index.lock").write_text("")
+        return Result(True, 1000, 0.01, "t")
+    monkeypatch.setattr(laststand, "run_claude", job)
+    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "make it", "-t", "read it", "-y"]) == 1
+    out = capsys.readouterr().out
+    [r] = records(repo)
+    assert "| stopped: git reset failed: " in out and r["stop"].startswith("stopped: git reset failed: ")
+    assert f"changes on branch {r['branch']}" in out and "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert "\nreport: " in out and clean(repo)

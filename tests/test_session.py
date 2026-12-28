@@ -144,6 +144,12 @@ def test_the_cli_is_the_one_on_the_path(fake_claude, monkeypatch, tmp_path):
     assert r.ok and r.tokens == 11_849, r
 
 
+def test_extra_arguments_that_make_no_sense_are_refused_before_anything_runs(plain, monkeypatch, capsys):
+    monkeypatch.setenv("LASTSTAND_CLAUDE_ARGS", "--append-system-prompt 'it is")
+    assert laststand.main(["run", str(plain), "-b", "2M", "-y"]) == 2  # run_claude would raise
+    assert capsys.readouterr().err == "error: LASTSTAND_CLAUDE_ARGS: No closing quotation\n"
+
+
 def test_a_missing_cli_is_an_outage(monkeypatch, tmp_path):
     monkeypatch.setattr(laststand, "claude_cli", REAL_CLAUDE_CLI)
     monkeypatch.setattr(laststand, "claude_command", REAL_CLAUDE_COMMAND)
