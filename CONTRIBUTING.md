@@ -45,9 +45,20 @@ optimise, start Claude Code, work in a copy, run the tests, run the plan, settin
 [How it works](docs/how-it-works.md) explains the model behind it, and [Decisions](docs/decisions.md) the choices that
 are easy to question.
 
-**A new kind of job** needs a table in `CATALOG` (its prompt, what it is worth and what it costs) and the rule in
-`build_tasks` that finds its targets. From 0.2 on it will be a few lines of TOML, so an issue with the prompt and
-the targets is enough for now: use the *Job request* form.
+## Share a kind of job
+
+A kind of job is a few lines of TOML, so this is a good first contribution:
+
+1. Write it in your own `~/.laststand/config.toml`, until `laststand scan` shows the jobs that you want. See
+   [Your own kinds of jobs](docs/jobs.md).
+2. Put it into a file of its own in [examples](examples), with a comment that says what it does and what it needs.
+3. Add it to `EXAMPLES` in `tests/test_jobs.py`, with what its command would print and the jobs that come of that. The
+   tests do not need the real program, they have a stand-in.
+4. Add a line to the table in `docs/jobs.md`.
+
+If you only have the idea, use the *Job request* form. That is also the place for a kind that everybody should get
+without asking for it. Those are rare: each needs a table in `CATALOG`, and a rule in `build_tasks` that finds its
+targets.
 
 ## Changes
 

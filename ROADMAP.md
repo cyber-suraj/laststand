@@ -5,10 +5,9 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 ## 0.2: a run you can walk away from
 
-1. **Your own kinds of jobs.** `laststand.toml` describes them: a prompt, and a command that lists the targets.
-2. **A budget you can see.** `laststand` alone shows who pays, how much of the limit is used, when it
+1. **A budget you can see.** `laststand` alone shows who pays, how much of the limit is used, when it
    resets, and the command to run. Burn mode names the limit it will use up.
-3. **Output for everyone.** One full line per job, totals first, `--json`, and a command to run at the end.
+2. **Output for everyone.** One full line per job, totals first, `--json`, and a command to run at the end.
 
 ## Noted for later
 

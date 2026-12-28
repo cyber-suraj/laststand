@@ -31,6 +31,8 @@ credits you unless you prefer not to be named.
   own git configuration.
 - **You know what it means to run your tests.** They run code from the repository, and code that a model has written
   just before, with your rights. With `--no-test`, neither ever runs.
+- **You know what the commands do that you give to laststand**, in your own settings or by agreeing to those of a
+  repository. Many tools start code that they find there.
 - **You would run `git status` in that repository.** laststand does, and git then runs the filters that a
   repository can have in its settings: see [below](#what-does-not).
 
@@ -56,9 +58,16 @@ credits you unless you prefer not to be named.
   too long, what it has started is ended too. Containers and programs that have made themselves independent go on, and
   on Windows all others do as well. All of this limits accidents. **It is not a sandbox**: see [How it
   works](docs/how-it-works.md#tested) for a command that uses a container.
-- The `laststand.toml` of a repository can only say which files are off limits, which of the jobs that you want are
-  welcome, which file types count as source, and that a run may make fewer commits. It cannot name a command, a model or
-  a budget. The plan says what it has set, and with `--no-config` it is not read.
+- By itself, the `laststand.toml` of a repository can only say which files are off limits, which of the jobs that you
+  want are welcome, which file types count as source, and that a run may make fewer commits. It can never name a model
+  or a budget. The plan says what it has set, and with `--no-config` it is not read.
+- For a goal, a command that runs the tests, and [jobs of its own](docs/jobs.md), it needs your yes. laststand shows
+  you all of them in full, each line with a mark in front, and the commands last. Your answer only goes for this
+  repository and exactly this text. Without a terminal nobody is asked: these parts do not count then, and `run --yes`
+  ends.
+- Commands that [list what there is to do](docs/jobs.md#commands) run in the same kind of copy as the tests, also for
+  `scan` and `plan`, and get no secrets either. Beware: one in your `config.toml` runs in every repository, also in a
+  stranger's.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
   that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. laststand takes no program
   from the current directory, where Windows would look first. The command that runs your tests can, as it could in
@@ -72,8 +81,8 @@ credits you unless you prefer not to be named.
 ## What counts as a vulnerability
 
 - Code from a repository, or written by a model, that runs on your machine during `scan`, `plan` or `run`, other than
-  through the command that runs the tests.
-- A test command that runs before you have agreed, or that is not the one you were shown.
+  through a command that you have named or agreed to. Code that a model has written may only run through the tests.
+- A command, a goal or a job of a repository that counts before you have agreed, or that is not what you were shown.
 - A run that changes your files, index, stash, hooks, settings or an existing branch.
 - A job that reads or writes outside its working folder, or reads a file that is denied by name.
 - A job that runs although the plan did not show it, or whose prompt differs from the one shown.
@@ -88,6 +97,8 @@ credits you unless you prefer not to be named.
 - Text in a repository that talks a model into a bad report or a bad edit within these limits.
 - What the code of the repository, or of a model, does once your tests run it. That includes making the
   tests pass: *verified* means that they did, and that they look at it, but not that the work is right or harmless.
+- What else a command starts that you have named or agreed to, such as a script in the repository. That can change
+  without a new question.
 - A `laststand.toml` that keeps a run from looking at some files. The plan says so.
 - A secret in a file whose name does not give it away, or in an environment variable that looks like any other.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.

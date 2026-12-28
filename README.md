@@ -147,7 +147,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
 | `--no-config` | Read none of the two files below. |
-| `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. |
+| `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. The same goes for what the `laststand.toml` of a repository [asks for](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#what-a-repository-can-only-ask-for): agree to that once without `--yes`. |
 
 **You need not type them each time.** `laststand.toml` in a repository says what is worth doing there, for everybody
 who works on it:
@@ -160,7 +160,24 @@ skip = ["ci"]
 
 `~/.laststand/config.toml` is for you, in all repositories. It can also set what you spend, add models, and give a name
 to a set of options: `laststand run --mode friday`. A repository has no say in these.
-[Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md) lists all of them.
+[Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md) lists all of them, and `laststand init`
+writes a `laststand.toml` to begin with.
+
+**Bring your own kinds of jobs.** All that a pattern or a command can list can be a job. This makes one of each file in
+which ruff has found something:
+
+```toml
+[job.lint-fix]
+each = "ruff check -q --output-format concise . | cut -d: -f1 | sort -u"
+title = "Fix lint findings in {1}"
+prompt = "Fix every ruff finding in `{1}`. Do not change behaviour."
+write = true
+```
+
+They are priced, chosen, tested and reviewed like all others. If they come with a repository, laststand shows them to
+you, and asks before they count.
+[Your own kinds of jobs](https://github.com/d3vn0mi/laststand/blob/main/docs/jobs.md) has all keys, and examples to
+copy.
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
 stopped it, `2` it did not start, for example because your tests fail already, `130` you interrupted it.
@@ -170,7 +187,7 @@ stopped it, `2` it did not start, for example because your tests fail already, `
 1. **Scan.** It reads the repository on your machine, without a model: file sizes, how often files
    change, TODO markers, source files without tests, a missing README or CI, dependency manifests.
 2. **Build jobs.** Write tests, resolve TODOs, hunt bugs, simplify, write the README or a CI workflow,
-   audit security and dependencies, review recent changes, map the architecture, and your own jobs.
+   audit security and dependencies, review recent changes, map the architecture, and what you have added yourself.
    What earlier runs have done is left out.
 3. **Price them.** The cost of a job comes from the size of what it works on. What it is worth comes from
    its kind, from what the scan found, from your goal, and from what has become of such jobs here so far.
@@ -209,6 +226,9 @@ the plan names, and only after you have said yes. It works in a copy, and variab
 it. That helps against accidents. It is no sandbox: code that means harm can read your files and send them away. If you
 would not run such a pull request on your machine, use `--no-test`, or a command that
 [starts a container](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+
+The only other commands are those that list the targets of your own kinds of jobs. They run for `scan` and `plan` as
+well. One that stands in your `config.toml` runs in every repository, so in a stranger's add `--no-config`.
 
 Your own work is out of reach of the jobs:
 

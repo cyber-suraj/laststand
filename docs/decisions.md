@@ -164,3 +164,24 @@ wrong when we tried. So each one stands in the `.gitignore` of its own folder th
 The files are TOML, because Python can read that without another package, and because it has comments. A mistake in one
 of them stops laststand. Most programs warn and go on, which is right for a colour. Here it could be the line that keeps
 a job away from something.
+
+## 14. A repository can bring jobs, but they wait for a yes (2026-12-28)
+
+A team should be able to share its jobs, and the file for that is the one it shares already. But a job is a prompt that
+spends your budget, and often a command that runs on your computer. If `laststand scan` in a fresh clone just ran it,
+looking at a repository would be as dangerous as installing it.
+
+So laststand asks, and shows everything: a summary could leave out the one word that matters. It remembers a checksum of
+what you have seen, not the name of the repository. `git pull` could bring another command tomorrow. The price is a
+question after each change to these parts, and people get used to saying yes to questions. That is why nothing else in
+the file asks one.
+
+It stays a promise about the text, not about what the text does. `make lint` runs whatever the `Makefile` says that day.
+To look into every file that a command could start is not possible, so the question says that instead.
+
+There is no switch that agrees unseen, not even for CI. It would end up in every script. Whoever runs a machine on which
+nobody can answer can make the file their own there, and has decided the same with open eyes.
+
+A command prints a list, and laststand does the rest. It could print prompts, prices or whole jobs instead. But then
+each such program would have to know how laststand works, and nobody could tell from the file what will be asked of the
+model. With a list, any tool that can name a file will do, and most of them exist already.

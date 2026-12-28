@@ -41,6 +41,7 @@ The costs were fitted to real jobs with Haiku 5.5 on 2026-12-28, 20 in all. They
 [Learning](#learning).
 
 [Settings](settings.md) can put files off limits, leave out kinds of jobs, and add file types that count as source.
+They can also change the numbers in this table, and describe [kinds of your own](jobs.md).
 
 There are at most five jobs of a kind at first, fewer for `bughunt` and `refactor`. In burn mode the scan
 goes further down the list until there is enough work for the whole budget.
@@ -61,6 +62,9 @@ failed or were parked are offered again, and so is everything that you ask for w
 `--smart` proposes is not compared with earlier runs either. The review of recent commits only covers those that have
 arrived since the last one, up to ten, and not those of the run itself, which has reviewed them. A file with a new name
 is a new file.
+
+A job of [your own kinds](jobs.md) looks at the file that its line names. If it names none, the job is done for good,
+until the line says something else. One without a line is about the whole repository.
 
 `laststand scan` lists what is not offered, with the reason. `plan` and `run` say how much that is. `--again` offers
 everything.
@@ -125,7 +129,8 @@ Your own jobs come first, then the job with the best worth per cost. Up to four 
 for what is left. This can move a job, skip it or change its model. It can never add a job that you did not see.
 
 With a deadline, no job starts that would probably end after it. The time comes from the tokens per second of
-earlier jobs, see [Learning](#learning).
+earlier jobs, see [Learning](#learning). The clock starts when you say yes to the plan. With `--yes` it starts at once,
+so it covers all that comes before the first job as well.
 
 | What happens | What is booked |
 |---|---|
@@ -293,6 +298,9 @@ one, let the command read it from a file: `--test '. ~/shop/test.env && npm test
 That is part of the plan and the report, and each editing job is told about it, so it also goes to Anthropic. `CI=true`
 is set, because some test runners wait for more changes otherwise.
 
+**Commands that list jobs** get such a copy, too, and the same variables: see [Your own kinds of
+jobs](jobs.md#commands).
+
 **It is not a sandbox.** The tests run what a model has just written, with your rights and your network. If that is too
 much for a repository, let the command start a container which gets nothing but the copy:
 
@@ -368,6 +376,8 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `out/<timestamp>-left-<n>/` | Files of it that git does not take |
 | `out/<timestamp>-<job>-tests.txt` | What the tests have printed about it: the last 200,000 characters |
 | `out/<timestamp>-<job>/` | Files that a job wrote and git does not take |
+| `agreed` | [What you have agreed to](settings.md#what-a-repository-can-only-ask-for), as checksums |
 | `work/` | The copies that jobs work in, during a run |
+| `bench/` | The copy that your commands run in |
 
 Reports can quote your code. They stay there until you delete them.

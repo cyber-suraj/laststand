@@ -3,6 +3,11 @@ description: A kind of job laststand should offer, such as "fix lint findings" o
 title: "job: "
 labels: ["job"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        You can also [describe it yourself](https://github.com/d3vn0mi/laststand/blob/main/docs/jobs.md) in a few lines of TOML, and use it at once. If others could need it as well, a pull request that adds it to [examples](https://github.com/d3vn0mi/laststand/tree/main/examples) is very welcome.
+
   - type: textarea
     id: prompt
     attributes:

@@ -30,6 +30,14 @@ settled.
 - **Files can be off limits.** No job is offered for what `--exclude` names, in the same way as a `.gitignore`. Work
   that has changed such a file all the same does not land.
 - `--only` and `--skip` choose the kinds of jobs, or single ones by their ids.
+- **Your own kinds of jobs.** `[job.NAME]` in a settings file describes one: a prompt, and a pattern or a command that
+  says what there is to do. A linter, `git log` or an issue tracker can supply jobs that way. They are priced, tested
+  and reviewed like all others. There are six [examples](https://github.com/d3vn0mi/laststand/tree/main/examples) to
+  copy, and [a page on it](https://github.com/d3vn0mi/laststand/blob/main/docs/jobs.md). Beware: the commands run each
+  time that laststand looks for jobs, also for `scan` and `plan`.
+- **A repository can bring its own jobs, goal and test command.** None of that counts before you have seen all of it and
+  agreed. laststand asks again when it changes.
+- `laststand init` writes a `laststand.toml` with an example of everything.
 - **Your own models and modes.** `[model.NAME]` in your settings adds a model with its price, and `[mode.NAME]` gives a
   name to a set of options. A new release of laststand is not needed for either.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
@@ -49,6 +57,8 @@ settled.
   without them. Your tests would run what a model has written, and nobody has agreed to that yet.
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.
+- With `--yes`, the clock for `--deadline` starts at once, and no longer with the first job. So `--smart` counts as
+  well.
 - Every line about a job begins with its number.
 - Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
   example because another job has changed the same lines, is `parked` instead of `failed`.

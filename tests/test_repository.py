@@ -33,16 +33,8 @@ def test_readme_documents_every_option(capsys):
     assert options and {o for o in options if o not in table} == set()
 
 
-def test_documented_costs_and_worths_are_the_ones_in_the_code():
-    page = (ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8")
-    rows = {k: rest for k, rest in re.findall(r"^\| `(\w+)` \|(.*)\|$", page, re.M)}
-    assert set(rows) == set(laststand.KINDS)
-    for name, kind in laststand.KINDS.items():
-        cells = [cell.strip().replace(",", "") for cell in rows[name].split("|")]
-        assert [float(x) for x in cells[-3:]] == [kind.value, kind.tokens, kind.per_token], name
-
-
 SETTINGS_PAGE = (ROOT / "docs" / "settings.md").read_text(encoding="utf-8")
+JOBS_PAGE = (ROOT / "docs" / "jobs.md").read_text(encoding="utf-8")
 
 
 def table(page, heading):
@@ -51,12 +43,21 @@ def table(page, heading):
     return {name: [cell.strip() for cell in rest.split(" | ")] for name, rest in rows}
 
 
+def test_documented_costs_and_worths_are_the_ones_in_the_code():
+    rows = table((ROOT / "docs" / "how-it-works.md").read_text(encoding="utf-8"), "Jobs")
+    assert set(rows) == set(laststand.KINDS)
+    for name, kind in laststand.KINDS.items():
+        numbers = [float(cell.replace(",", "")) for cell in rows[name][-3:]]
+        assert numbers == [kind.value, kind.tokens, kind.per_token], name
+
+
 def test_every_setting_is_documented_with_what_it_is_by_default():
     rows, built_in = table(SETTINGS_PAGE, "All settings"), laststand.BUILT_IN["settings"]
     assert set(rows) == set(laststand.SETTINGS)
-    assert [name for name in rows if rows[name][1] != "no"] == list(laststand.FOR_REPOSITORIES)
+    assert [name for name in rows if rows[name][1] in ("yes", "fewer")] == list(laststand.FOR_REPOSITORIES)
     assert {name for name in rows if rows[name][1] == "yes"} == set(laststand.ADD_UP)  # others only narrow
-    assert {rows[name][1] for name in rows} == {"yes", "no", "fewer"}
+    assert [name for name in rows if rows[name][1] == "if you agree"] == list(laststand.ON_REQUEST)
+    assert {rows[name][1] for name in rows} == {"yes", "no", "fewer", "if you agree"}
     for name, (*_, unless) in rows.items():
         if unless.startswith("`"):
             assert tomllib.loads(f"it = {unless.strip('`')}")["it"] == built_in[name], name
@@ -72,15 +73,39 @@ def test_every_mode_is_documented_with_its_settings():
         assert tomllib.loads(said) == laststand.MODES[name], name
 
 
-@pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE)
+def test_every_key_of_a_job_is_documented_with_what_it_is_by_default():
+    rows = table(JOBS_PAGE, "All keys")
+    assert list(rows) == list(laststand.JOB)
+    for name, (_, unless) in rows.items():
+        if unless.startswith("`"):
+            value = tomllib.loads(f"it = {unless.split('`')[1]}")["it"]
+            kinds = [laststand.make_kind("", "x", {"prompt": "x", "write": write}) for write in (True, False)]
+            assert value == getattr(kinds[name != "per-token"], name.replace("-", "_")), name
+
+
+def test_every_example_of_a_job_is_on_the_page():
+    listed = re.findall(r"^\| \[([\w-]+)\]\(\.\./examples/\1\.toml\) \|", JOBS_PAGE, re.M)
+    assert sorted(listed) == sorted(file.stem for file in (ROOT / "examples").iterdir())
+
+
+def test_the_page_shows_what_a_repository_really_asks_for(repo):
+    section = SETTINGS_PAGE.split("\n## What a repository can only ask for\n")[1]
+    example, shown = (section.split(f"\n```{kind}\n")[1].split("\n```\n")[0] for kind in ("toml", "text"))
+    (repo / "laststand.toml").write_text(example, encoding="utf-8")
+    asked = []
+    laststand.settings({"cmd": "plan"}, repo, lambda text: asked.append(text))
+    assert " ".join(asked[0].split()) + " Do you agree to all of this? [y/N]" == " ".join(shown.split())
+
+
+@pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE, JOBS_PAGE)
                                      for block in re.findall(r"^```toml\n(.*?)^```$", page, re.M | re.S)])
 def test_the_examples_of_settings_can_be_copied(repo, capsys, example):
-    yours = any(word in example for word in ("[mode.", "[model.", "models ="))
+    yours = any(word in example for word in ("[mode.", "[model.", "[job.", "models ="))
     file = laststand.HOME / "config.toml" if yours else repo / "laststand.toml"
     file.parent.mkdir(exist_ok=True)
     file.write_text(example, encoding="utf-8")
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
-    assert file.name in capsys.readouterr().out or "[settings]" not in example
+    assert file.name in capsys.readouterr().out or "[model." in example  # only one that is in use is named
 
 
 # An address of a file in this repository, for pages that are also read in other places

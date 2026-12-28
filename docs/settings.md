@@ -26,6 +26,9 @@ deadline = "3h"
 reserve = 0.02
 ```
 
+Both can also describe [your own kinds of jobs](jobs.md). `laststand init` writes a `laststand.toml` with an example of
+everything, for you to pick from.
+
 The plan names each file that has a say, and what it sets:
 
 ```
@@ -48,8 +51,8 @@ They go by the names of the options, without the dashes in front.
 | `reserve` | the part of the budget that is never planned, such as `0.05` | no | what the mode says |
 | `thrifty` | `true`: buy only what is good value, as conserve mode does | no | what the mode says |
 | `task-timeout` | a duration, for a single job | no | `"15m"` |
-| `goal` | a text | no | `""` |
-| `test` | the command that runs the tests, or `false` for none | no | laststand looks for it |
+| `goal` | a text | if you agree | `""` |
+| `test` | the command that runs the tests, or `false` for none | if you agree | laststand looks for it |
 | `smart` | `true`: a model scores the jobs against your goal. It costs a little, with `plan` as well | no | `false` |
 | `smart-model` | the model for that | no | `"haiku"` |
 | `max-commits` | how many commits a run may make | fewer | `15` |
@@ -61,7 +64,7 @@ They go by the names of the options, without the dashes in front.
 laststand never breaks files of a type that `code` has added, so work on them is
 [only ever *unverified*](how-it-works.md#tested). Perl and the scripts of other shells are the exception.
 
-What you spend is not for a repository to say. If its file sets something else than the last five, laststand stops and
+What you spend is not for a repository to say. If its file sets something that has a "no" here, laststand stops and
 tells you. `--yes`, `--again`, `--why`, `--executor`, `--task` and `--write-task` can only be typed.
 
 ## Which one counts
@@ -78,6 +81,65 @@ exception: with `--only` or `--skip` you have named the jobs yourself, so the li
 
 A repository has one file. If you run laststand for a folder further down, the closest `laststand.toml` above it
 counts, and the others do not.
+
+If both files have a table for the same kind of job, the one of the repository counts, as a whole. Only for a
+[kind that is built in](jobs.md#changing-what-is-built-in), each key counts by itself.
+
+## What a repository can only ask for
+
+A `goal`, a `test` and [kinds of jobs](jobs.md) say what your budget is spent on, and their commands run on your
+computer. A repository can have all of that in its file:
+
+```toml
+[settings]
+test = "make check"
+
+[job.lint-fix]
+each = "ruff check -q --output-format concise . | cut -d: -f1 | sort -u"
+title = "Fix lint findings in {1}"
+prompt = "Fix every ruff finding in `{1}`. Do not change behaviour."
+write = true
+```
+
+But none of it counts before you have read it and said yes. `scan`, `plan` and `run` all ask:
+
+```text
+laststand.toml asks for what only you can decide. It counts once you agree to it.
+
+[job.lint-fix]: jobs that edit files
+  | title = "Fix lint findings in {1}"
+the prompt:
+  | Fix every ruff finding in `{1}`. Do not change behaviour.
+
+Commands. They run with your rights, in a copy of the repository. They can start files of it, and those can change
+without a new question.
+
+test
+  | make check
+
+each in [job.lint-fix]
+  | ruff check -q --output-format concise . | cut -d: -f1 | sort -u
+
+Do you agree to all of this? [y/N]
+```
+
+laststand remembers a yes, for this repository and for exactly these parts. When one of them changes, it asks again. It
+does not when something else in the file changes, such as `exclude` or a comment. **Nor does it when a file changes that
+a command starts**, such as the `Makefile` here. So look at changes to those as you would before you run them yourself.
+
+If you say no, or if there is no terminal to ask in, laststand goes on without these parts and says so. The rest of the
+file counts all the same. Only `run --yes` ends then, with exit code 2, because nobody would notice that something is
+missing. So agree once in a terminal before you let a timer start it.
+
+To take a yes back, delete the file `agreed` in the [folder of this repository](how-it-works.md#files). `--no-config`
+goes without both files for once.
+
+A machine that nobody sits at, such as a CI server, cannot agree. If you trust what is in the file, and those who can
+change it, make it your own there:
+
+```sh
+mkdir -p ~/.laststand && mv laststand.toml ~/.laststand/config.toml
+```
 
 ## Off limits
 
