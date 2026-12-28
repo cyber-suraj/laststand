@@ -74,9 +74,12 @@ the budget.
 
 ## Running
 
-Your own jobs come first, then the job with the best worth per cost. After each job its real cost is booked,
-the estimates are corrected, and the rest is chosen again for what is left. This can move a job, skip it or
-change its model. It can never add a job that you did not see.
+Your own jobs come first, then the job with the best worth per cost. Up to four run at a time, or as many as
+`--jobs` says. After each job its real cost is booked, the estimates are corrected, and the rest is chosen again
+for what is left. This can move a job, skip it or change its model. It can never add a job that you did not see.
+
+With a deadline, no job starts that would probably end after it. The time comes from the tokens per second of
+earlier jobs, see [Learning](#learning).
 
 | What happens | What is booked |
 |---|---|
@@ -86,19 +89,27 @@ change its model. It can never add a job that you did not see.
 | Paid usage beyond your plan begins | What it really used, and the run stops. A job that was done anyway still counts |
 | An outage, a usage limit, a rejected login | What it really used, mostly nothing, and the run stops |
 
-The cap of a job is four times its estimate, or what is left above the reserve if that is less. laststand reads the events of the
-session while it runs. They carry the exact usage of every response, so a token budget is passed by one response
-at most. Dollar budgets are left to Claude Code, which checks them after each response too.
+The cap of a job is between two and four times its estimate, or what is left above the reserve if that is less.
+All caps of the jobs at work together never exceed what is left above the reserve. So towards the end a job may
+have to wait until others have given back what they did not need.
+
+laststand reads the events of the sessions while they run. They carry the exact usage of every response, so a job
+passes its cap in a token budget by one response at most. Dollar caps are left to Claude Code, which checks them
+after each response too.
 
 To stop a session, laststand interrupts it, which makes Claude Code report its totals and end. If it has not ended
 ten seconds later, it is killed. Windows has no way to interrupt another program like that, so there it is killed
-at once, and the usage seen so far is booked at list price.
+at once, and the usage seen so far is booked at list price. A session whose last response is complete is not
+interrupted: it is paid for, and gets those ten seconds to hand over its result.
+
+Ctrl-C stops all sessions in this way, keeps what they have done so far, and writes the report. If something hangs
+meanwhile, a second Ctrl-C breaks it off.
 
 ### In a copy
 
-Jobs never work in your checkout. A run makes one git worktree of your last commit in `~/.laststand`, and before
-each job it is reset to the newest commit of the run, without a trace of the job before. There is one run at a time
-per repository; a second one is refused.
+Jobs never work in your checkout. A run makes a git worktree of your last commit in `~/.laststand`, one for each job
+that runs at the same time. Before each job it is reset to the newest commit of the run, without a trace of the job
+before. There is one run at a time per repository; a second one is refused.
 
 - What an editing job has changed is committed in there. The branch `laststand/<timestamp>` is created with the
   first commit and moves along with each new one.
@@ -110,10 +121,25 @@ per repository; a second one is refused.
 - A sparse checkout is sparse in the copy as well. In a partial clone git is not allowed to fetch what is missing, so
   the review of recent commits covers less, or is not offered.
 
-At the end the worktree is removed. If laststand itself is killed, or on Windows the window is closed, it cannot
-clean up any more. The session it had started goes on until it is done, or until Claude Code stops it at its cap
-in dollars. Your checkout is still untouched, and finished jobs are on the branch. A later run removes what was left
-behind, and with it the changes of the job that was cut off.
+At the end the worktrees are removed. If laststand itself is killed, or on Windows the window is closed, it cannot
+clean up any more. The sessions it had started go on until they are done, or until Claude Code stops them at their
+caps in dollars. Your checkout is still untouched, and finished jobs are on the branch. A later run removes what was
+left behind, and with it the changes of the jobs that were cut off.
+
+### Side by side
+
+Two jobs that may edit never work on the same file at the same time. The built-in jobs are about one file each, and
+wait until another one on that file has ended. A job of yours that may edit, or one that `--smart` has proposed, could
+change any file, so no other editing job runs beside it. While a repository has no tests at all, only one job at a time
+writes some, because the first one decides how they are set up. Jobs that only read never have to wait for these.
+
+Still, a job can change more than the file it is about. When it is done, laststand puts its changes together with what
+others have committed meanwhile, file by file and line by line, as `git merge` would. If two of them have changed the
+same lines, the second one fails. Its changes are saved as a patch, and the run goes on.
+
+More jobs at a time are not always faster. Each one is a process of Claude Code that takes about 200 MB of memory,
+and together they reach the limits of your plan sooner. With one job at a time, each is planned with the real cost of
+the one before, which is why conserve mode does that.
 
 ## Sessions
 
@@ -130,13 +156,15 @@ isolation, so choose them with care.
 ## Learning
 
 Each real job adds a line to `~/.laststand/history.jsonl` (`LASTSTAND_HOME` moves it): its kind, its model, the
-estimate, the real tokens and dollars. No names, paths or prompts are kept. The next plan uses it twice:
+estimate, the real tokens, dollars and seconds. No names, paths or prompts are kept. The next plan uses it for:
 
 - **Size.** The median of real tokens over estimated tokens, for jobs of the same kind, or of all kinds if
   there is none yet. It stays between a quarter and four times the starting point. A failed job counts only if it
   had already used more than its estimate.
 - **Price.** The median dollars per token for each model. Before the first job it comes from list prices of
   2026-12-27.
+- **Time.** The median tokens per second for each model, or for all if there is no job with that one yet. Before the
+  first job it is 500, which is cautious: Haiku mostly does two to five times that.
 
 Delete the file to start over.
 
@@ -154,6 +182,6 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `out/<timestamp>-<job>.md` | What a job answered |
 | `out/<timestamp>-<job>.patch` | What a failed or interrupted job had changed |
 | `out/<timestamp>-<job>/` | Files that a job wrote and git does not take |
-| `work/` | The copy that jobs work in, during a run |
+| `work/` | The copies that jobs work in, during a run |
 
 Reports can quote your code. They stay there until you delete them.

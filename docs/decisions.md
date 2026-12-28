@@ -60,3 +60,15 @@ They used to be in a folder `.laststand` in the checkout, hidden from git. But a
 a folder along, with links in it that lead somewhere else, and a job could rewrite the report of the job before.
 Reports also quote code, and one careless `git add` would have published them. In `~/.laststand` they are harder
 to find, so every run ends with the path of its report.
+
+## 8. laststand puts the work of its jobs together itself (2026-12-28)
+
+Jobs that run at the same time end up on a newer commit than the one they started from. Running one job after the
+other would avoid that, but then a deadline leaves most of a budget unused: five cents took four minutes instead of
+two. `git merge` and `git cherry-pick` would do the work, but they run the merge drivers and hooks that a repository
+can name in its settings, with your rights.
+
+So laststand asks git for the three versions of every file that two jobs have changed, merges their lines with
+`git merge-file`, and writes the commit. Nothing that the repository names is started. The price is that it is simpler
+than a real merge: it does not follow renamed files, and any doubt is a conflict. That costs one job, whose changes
+are kept as a patch, and laststand avoids most of it by never giving two jobs the same file.

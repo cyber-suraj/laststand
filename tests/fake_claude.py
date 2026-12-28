@@ -12,7 +12,8 @@ FAKE_CLAUDE says how it behaves:
   hang     a complete answer, but the process does not end
   refuse   an error on stderr, before it reads the prompt
 
-A session that may edit leaves half.py behind. FAKE_CLAUDE_LOG names a file for its arguments and prompt.
+A session that may edit leaves half.py behind. FAKE_CLAUDE_LOG names a file that gets a line with its arguments
+and prompt, and another one when it has nothing more to say.
 """
 import json
 import os
@@ -51,8 +52,15 @@ def interrupted(*_):
         os._exit(0)
 
 
+def note(**what):
+    if log := os.environ.get("FAKE_CLAUDE_LOG"):
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(what) + "\n")
+
+
 def wait():
     """Say nothing more, for a minute or until whoever started it is gone."""
+    note(waiting=True)
     parent = os.getppid()
     for _ in range(300):
         if os.getppid() != parent:
@@ -67,8 +75,7 @@ sys.stdin.reconfigure(encoding="utf-8")  # as the real one does, whatever the sy
 prompt = sys.stdin.read()
 if "acceptEdits" in sys.argv:
     Path("half.py").write_text("x = 1\n", encoding="utf-8")
-if log := os.environ.get("FAKE_CLAUDE_LOG"):
-    Path(log).write_text(json.dumps({"args": sys.argv[1:], "prompt": prompt}), encoding="utf-8")
+note(args=sys.argv[1:], prompt=prompt)
 if how == "replay":
     for line in (Path(__file__).parent / "fixtures" / "session.jsonl").read_text(encoding="utf-8").splitlines():
         print(line, flush=True)

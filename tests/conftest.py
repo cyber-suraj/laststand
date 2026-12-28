@@ -3,6 +3,7 @@ import json
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -104,8 +105,20 @@ def fake_claude(monkeypatch, tmp_path):
         monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
         monkeypatch.setattr(laststand, "run_claude", REAL_RUN_CLAUDE)
         monkeypatch.setattr(laststand, "claude_command", lambda: FAKE_CLAUDE)
-        return lambda: json.loads(log.read_text(encoding="utf-8"))
+        return lambda: [e for line in log.read_text("utf-8").splitlines() if "args" in (e := json.loads(line))][-1]
     return behave
+
+
+@pytest.fixture
+def trap(tmp_path):
+    """A shell command that leaves a mark, and a question: has anything run it since the last time?"""
+    mark = tmp_path / "sprung"
+
+    def sprung():
+        hit = mark.exists()
+        mark.unlink(missing_ok=True)
+        return hit
+    return f"echo x > '{mark.as_posix()}'", sprung
 
 
 def clean(root):
@@ -131,6 +144,22 @@ def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
     if write:
         (Path(cwd) / "w.py").write_text("x = 1\n")
     return Result(True, tokens=40_000, usd=0.2, text="t")
+
+
+def until(condition):
+    """Wait for something that another thread or process does."""
+    for _ in range(2000):
+        if condition():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def ctrl_c(live):
+    """What a session goes through when the user presses Ctrl-C. This one cannot say any more what it has used."""
+    signal.raise_signal(signal.SIGINT)
+    assert until(lambda: live.stopped)
+    return Result(False, error=live.stopped, known=False)
 
 
 def patch_of(run, job):

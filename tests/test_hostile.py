@@ -23,18 +23,6 @@ from conftest import (
 from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, printable, scan
 
 
-@pytest.fixture
-def trap(tmp_path):
-    """A shell command that leaves a mark, and a question: has anything run it since the last time?"""
-    mark = tmp_path / "sprung"
-
-    def sprung():
-        hit = mark.exists()
-        mark.unlink(missing_ok=True)
-        return hit
-    return f"echo x > '{mark.as_posix()}'", sprung
-
-
 def use_it(repo, calib, monkeypatch):
     """Plan and run in a repository, first without and then with uncommitted changes."""
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
@@ -289,7 +277,7 @@ def test_a_link_in_the_place_of_a_folder_leads_nowhere(leads_out, repo, tmp_path
         copy.reset(base)
     assert sorted(leads_out.rglob("*")) == before
     write(copy.path, "setup.ps1", "not UTF-16")  # git refuses it, and with it all that has changed
-    assert "setup.ps1)" in copy.keep(base, tmp_path / "out")
+    assert "setup.ps1)" in copy.keep(tmp_path / "out", landed=False)
     assert [f.name for f in (tmp_path / "out").rglob("*")] == ["setup.ps1"]
 
 

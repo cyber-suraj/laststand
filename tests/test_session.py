@@ -25,6 +25,7 @@ from conftest import (
     records,
     report,
     sh,
+    until,
     write,
 )
 from laststand import WINDOWS, Live, Result, build_tasks, execute, parse_budget, scan
@@ -65,13 +66,26 @@ def test_an_event_we_do_not_know_is_ignored(line):
     assert live.read(line) is None and live.tokens == 0 and not live.stopped
 
 
-@pytest.mark.parametrize("reason, stopped", [("tool_use", True), ("end_turn", False)])
-def test_a_cap_never_cuts_off_a_session_that_is_finished_anyway(reason, stopped):
-    live = Live(max_tokens=900)
+@pytest.mark.parametrize("reason, signals", [("tool_use", ["SIGINT"]), ("end_turn", [])])
+def test_a_cap_never_cuts_off_a_session_that_is_finished_anyway(monkeypatch, reason, signals):
+    live, sent = Live(max_tokens=900), []
+    monkeypatch.setattr(live, "_signal", sent.append)
     for event in ({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 2}}},
                   {"type": "message_delta", "delta": {"stop_reason": reason}, "usage": {"output_tokens": 1000}}):
         live.read(json.dumps({"type": "stream_event", "event": event}))
-    assert bool(live.stopped) is stopped
+    assert sent == signals
+
+
+def test_a_session_that_only_has_to_hand_over_its_result_gets_a_moment_for_that(monkeypatch):
+    """And no more: it can hang even then."""
+    monkeypatch.setattr(laststand, "GRACE", 0.2)
+    live, sent = Live(), []
+    monkeypatch.setattr(live, "_signal", sent.append)
+    for event in ({"type": "message_start", "message": {"id": "a", "usage": {"input_tokens": 2}}},
+                  {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}):
+        live.read(json.dumps({"type": "stream_event", "event": event}))
+    live.stop("interrupted")
+    assert sent == [] and until(lambda: sent == ["SIGKILL"])
 
 
 # ------------------------------------------------------------ starting a session
@@ -214,15 +228,16 @@ def test_a_finished_session_that_does_not_end_is_put_to_an_end(fake_claude, monk
 
 def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo):
     fake_claude("overage")
-    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "3"]) == 1
     [run] = records(repo)
-    assert len(run["jobs"]) == 1 and run["stop"] == "stopped: " + laststand.OVERAGE
-    assert 0 < run["spent"] < 3 * 5010 and clean(repo)
+    assert run["stop"] == "stopped: " + laststand.OVERAGE and clean(repo) and only_checkout(repo)
+    assert len(run["jobs"]) <= 3 and all(j["status"].startswith("failed: " + laststand.OVERAGE) for j in run["jobs"])
+    assert 0 < run["spent"] < 3 * 3 * 5010
 
 
 def test_paid_usage_that_begins_with_the_last_response_ends_the_run_but_spares_the_work(fake_claude, repo):
     fake_claude("over")
-    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "write it", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-w", "write it", "-y", "-j", "1"]) == 1
     [run] = records(repo)
     assert [j["status"] for j in run["jobs"]] == ["ok (committed)"]
     assert run["stop"] == "stopped: " + laststand.OVERAGE
@@ -248,9 +263,9 @@ def test_a_limit_that_the_planning_call_runs_into_ends_the_run(fake_claude, monk
 def test_a_limit_that_was_reached_before_costs_nothing(fake_claude, monkeypatch, repo):
     monkeypatch.setattr(laststand, "GRACE", 0.5)
     fake_claude("rejected")
-    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "3"]) == 1
     [run] = records(repo)
-    assert run["stop"] == "stopped: " + laststand.LIMIT and run["spent"] == 0 and len(run["jobs"]) == 1
+    assert run["stop"] == "stopped: " + laststand.LIMIT and run["spent"] == 0 and len(run["jobs"]) <= 3
 
 
 def test_nothing_is_killed_after_a_session_has_ended(fake_claude, monkeypatch, tmp_path):
@@ -276,11 +291,12 @@ def test_a_limit_ends_a_session_that_goes_on_after_its_answer(last):
     limit = {"type": "rate_limit_event", "rate_limit_info": {"isUsingOverage": True}}
     first, second = ({"event": {"type": "message_start", "message": {"id": n, "usage": {}}}} for n in (1, 2))
     answer = {"event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {}}}
-    live, why = Live(), []
-    for event in (first, answer, *((second, limit) if last == "the limit" else (limit, second))):
+    live, sent, by = Live(), [], []
+    live._signal = sent.append
+    for event in (first, answer, *((second, limit) if last == "the limit" else (limit, second)), second):
         live.read(json.dumps({"type": "stream_event", **event}))
-        why.append(live.stopped)
-    assert why == ["", "", "", laststand.OVERAGE]
+        by.append(len(sent))
+    assert by == [0, 0, 0, 1, 1] and live.stopped == laststand.OVERAGE  # one interrupt: it still has to report
 
 
 @pytest.mark.skipif(not WINDOWS, reason="only Windows looks for a program in the current folder first")
@@ -342,7 +358,7 @@ def test_a_long_job_says_once_in_a_while_how_far_it_is(fake_claude, monkeypatch,
     said, s = [], scan(plain)
     execute(s, security_job(s), parse_budget("2M"), calib, "", ["opus"], task_timeout=3,
             say=lambda *a: said.append(" ".join(a)))
-    assert "  0 min, 3.0k tok so far" in said, said
+    assert "  [1] 0 min, 3.0k tok so far" in said, said
 
 
 # ------------------------------------------------------------ signals and the lock
@@ -353,28 +369,27 @@ sys.path.insert(0, {root!r})
 import laststand
 laststand.claude_command = lambda: {fake!r}
 laststand.preflight = lambda: ("a test", "")
-sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y"]))
+sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y", "-j", "3"]))
 """
 
 
 def start_run(repo, tmp_path, **popen):
-    """A real `laststand run` in its own process, in the middle of its first job."""
+    """A real `laststand run` in its own process, in the middle of its first three jobs."""
     log = tmp_path / "started.json"
     code = RUNNER.format(root=str(Path(laststand.__file__).parent), fake=FAKE_CLAUDE, repo=str(repo))
     env = dict(laststand.os.environ, LASTSTAND_HOME=str(tmp_path / "home"), FAKE_CLAUDE="stuck",
                FAKE_CLAUDE_LOG=str(log))
     p = subprocess.Popen([sys.executable, "-c", code], env=env, stderr=subprocess.PIPE, encoding="utf-8", **popen)
-    for _ in range(300):
-        if log.exists() or p.poll() is not None:
-            break
-        time.sleep(0.05)
-    assert log.exists(), p.communicate()
-    time.sleep(0.5)  # let its three responses arrive
+    def waiting():
+        return log.read_text().count("waiting") if log.exists() else 0
+    until(lambda: waiting() == 3 or p.poll() is not None)
+    assert waiting() == 3, p.communicate()
+    time.sleep(0.5)  # let laststand read what they have said
     return p
 
 
 @pytest.mark.parametrize("name", ["SIGBREAK"] if WINDOWS else ["SIGTERM", "SIGHUP", "SIGINT"])
-def test_a_signal_ends_the_session_keeps_its_changes_and_writes_the_report(repo, tmp_path, name):
+def test_a_signal_ends_all_sessions_keeps_their_changes_and_writes_the_report(repo, tmp_path, name):
     group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {}
     p = start_run(repo, tmp_path, stdout=subprocess.PIPE, **group)
     p.stdout.close()  # the terminal is gone: printing fails from now on
@@ -386,10 +401,11 @@ def test_a_signal_ends_the_session_keeps_its_changes_and_writes_the_report(repo,
     p.wait(30)
     assert p.returncode == 130, p.stderr.read()
     [run] = records(repo)
-    [job] = run["jobs"]
-    assert run["stop"] == "interrupted" and job["status"].startswith("failed: interrupted (its changes: out/")
-    assert job["tokens"] == 3 * 1002  # what it really used, not the estimate
-    assert "half.py" in patch_of(run, job) and "interrupted" in report(repo)
+    assert run["stop"] == "interrupted" and "interrupted" in report(repo)
+    assert [j["tokens"] for j in run["jobs"]] == [3 * 1002] * 3  # what they really used, not the estimate
+    editing = [j for j in run["jobs"] if laststand.KINDS[j["kind"]].write]
+    assert editing and all("half.py" in patch_of(run, j) for j in editing)
+    assert all(j["status"].startswith("failed: interrupted (its changes: out/") for j in editing)
     assert sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main" and clean(repo) and only_checkout(repo)
 
 
@@ -405,21 +421,32 @@ def test_nohup_keeps_its_promise(repo, tmp_path):
     assert p.returncode == 130
 
 
-def test_an_interrupt_while_a_session_is_being_started_does_not_wait_for_it(fake_claude, monkeypatch, tmp_path):
-    fake_claude("stuck")
-    submit, started = laststand.ThreadPoolExecutor.submit, []
+@pytest.fixture
+def unlucky(monkeypatch):
+    """Two signals just after a session has been started, before anybody knows it."""
+    submit = laststand.ThreadPoolExecutor.submit
 
-    def unlucky(self, fn):
-        job = submit(self, fn)
-        started.append(job)
-        if len(started) == 1:
-            raise KeyboardInterrupt
-        return job
-    monkeypatch.setattr(laststand.ThreadPoolExecutor, "submit", unlucky)
-    live, began = Live(), time.monotonic()
-    r, interrupted = laststand.attend(
-        lambda: REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 60, live=live), live, print)
-    assert interrupted and not r.ok and r.error == "interrupted" and time.monotonic() - began < 15
+    def interrupted(self, *args, **kwargs):
+        submit(self, *args, **kwargs)
+        signal.raise_signal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+    monkeypatch.setattr(laststand.ThreadPoolExecutor, "submit", interrupted)
+
+
+def test_an_interrupt_while_the_planning_call_is_being_started_does_not_wait_for_it(fake_claude, unlucky, repo, capsys):
+    fake_claude("stuck")
+    began = time.monotonic()
+    assert laststand.main(["run", str(repo), "-b", "2M", "--smart", "-y"]) == 130
+    assert time.monotonic() - began < 15 and "no job was started" in capsys.readouterr().out
+
+
+def test_an_interrupt_while_a_job_is_being_started_does_not_wait_for_it(fake_claude, unlucky, repo):
+    fake_claude("stuck")
+    began = time.monotonic()
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 130
+    [run] = records(repo)
+    assert [j["status"] for j in run["jobs"]] == ["interrupted (spend unknown, its cap is booked)"]
+    assert run["spent"] > 0 and time.monotonic() - began < 15 and only_checkout(repo)
 
 
 def test_an_interrupt_during_the_planning_call_ends_that_session_too(fake_claude, monkeypatch, repo, capsys):

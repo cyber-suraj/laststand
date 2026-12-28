@@ -9,7 +9,7 @@ import pytest
 
 import laststand
 from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, answer_auth,
-                      clean, make_files, patch_of, records, report, sh, todo_jobs, writer_stub)
+                      clean, kept_files, make_files, patch_of, records, report, sh, todo_jobs, writer_stub)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                        goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
@@ -805,7 +805,11 @@ def test_a_job_that_edits_a_tracked_hook_cannot_get_it_executed(repo, calib, mon
 
 
 def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(repo, calib, monkeypatch):
-    sh(repo, "config", "commit.cleanup", "bogus")  # git commit refuses to run, everything else works
+    (repo / ".gitattributes").write_text("w.py filter=gone\n")  # such as Git LFS, on a machine that does not have it
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "filter")
+    sh(repo, "config", "filter.gone.clean", "no-such-program")
+    sh(repo, "config", "filter.gone.required", "true")
     calls = []
 
     def stub(prompt, cwd, model, write, max_usd, timeout, **_):
@@ -817,9 +821,9 @@ def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(rep
     s = scan(repo)
     r = execute(s, build_tasks(s), parse_budget("5M"), calib, "", ["opus"], **QUIET)
     assert calls.count(True) == 1 and calls.count(False) >= 1  # report jobs still run
-    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git commit failed")]
-    assert len(failed) == 1 and "cleanup mode bogus" in failed[0]["status"] and "jobs were dropped" in r["stop"]
-    assert "w.py" in patch_of(r, failed[0])
+    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git add failed")]
+    assert len(failed) == 1 and "'gone' failed" in failed[0]["status"] and "jobs were dropped" in r["stop"]
+    assert kept_files(r, failed[0]) == {"w.py": "x = 1\n"}
     assert r["branch"] == "" and sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main"
     assert sh(repo, "status", "--porcelain") == ""
 
@@ -901,7 +905,7 @@ def test_an_outage_stops_the_queue_books_nothing_and_exits_nonzero(repo, monkeyp
         calls.append(a)
         return read_result(API_ERRORS[name])
     monkeypatch.setattr(laststand, "run_claude", stub)
-    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "1"]) == 1
     [run] = records(repo)
     assert len(calls) == 1 and run["spent"] == 0 and len(run["jobs"]) == 1
     assert run["jobs"][0]["title"] not in run["skipped"] and len(run["skipped"]) > 3  # the rest is still to do
@@ -937,11 +941,6 @@ def test_exit_code_says_whether_anything_was_delivered(repo, calib, monkeypatch)
     monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(False, 1000, 0.01, error="error_max_turns"))
     r = execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
     assert r["exit"] == 1 and len(r["jobs"]) > 1  # an ordinary failure does not stop the queue
-
-    def interrupt(*a, **k):
-        raise KeyboardInterrupt
-    monkeypatch.setattr(laststand, "run_claude", interrupt)
-    assert execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["exit"] == 130
 
 
 # ------------------------------------------------------------ who pays
