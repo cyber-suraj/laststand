@@ -2091,12 +2091,16 @@ DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",),
                 "Gemfile": ("vendor/bundle", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
 KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
-# No job is about these, but tests can be.
-MORE_CODE = {".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".ex", ".exs", ".dart"}
-# What goes into a file to break it. PHP would only print it if it did not begin like that. And a shell goes on after an
-# error in a script that it loads: without the variables from there, `rm -r "$folder/"` can mean the whole disk.
-BROKEN = {".sh": "exit 1 # laststand broke this file on purpose\n",
-          "": "<?php laststand broke this file on purpose ((\n"}
+# What goes into a file to break it. Whatever loads it has to end then: without the variables from there,
+# `rm -r "$folder/"` can mean the whole disk. Shells go on after an error in there, and Perl can, but not after `exit`.
+# PHP would only print that. fish, csh and PowerShell go on in any case. So a type only belongs in here if somebody
+# knows what happens then, and no other file is ever broken.
+BROKEN = {**dict.fromkeys((".sh", ".bash", ".zsh", ".ksh", ".pl", ".pm"),
+                          "exit 1 # laststand broke this file on purpose\n"),
+          **dict.fromkeys((".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
+                           ".go", ".rs", ".java", ".kt", ".scala", ".rb", ".php", ".c", ".cc", ".cpp", ".h", ".hpp",
+                           ".cs", ".swift", ".dart", ".lua", ".ex", ".exs"),
+                          "<?php laststand broke this file on purpose ((\n")}
 # Files that commonly decide how the tests are run, or which program runs them.
 TEST_SETUP_RE = re.compile(
     r"(^|/)(package\.json|composer\.json|(gnu)?makefile|justfile|rakefile|cmakelists\.txt|cargo\.toml|pom\.xml"
@@ -2108,13 +2112,13 @@ TEST_SETUP_RE = re.compile(
 
 def is_code(path: str) -> bool:
     """Whether a job, or a test, can be about this file."""
-    return Path(path).suffix.lower() in CODE_EXT | MORE_CODE
+    return Path(path).suffix.lower() in CODE_EXT | BROKEN.keys()
 
 
 def can_break(path: str) -> bool:
-    """Whether tests that look at this file must fail once it is broken. Settings do not count: without those, tests
-    fail that never look at the code."""
-    return is_code(path) and not TEST_SETUP_RE.search(path)
+    """Whether laststand can break this file, and tests that look at it must fail then. Settings do not count: without
+    those, tests fail that never look at the code."""
+    return Path(path).suffix.lower() in BROKEN and not TEST_SETUP_RE.search(path)
 
 
 # The line that says what has failed. The second one is for tests that have no better one than an error message.
@@ -2242,7 +2246,7 @@ class Bench:
             self.furnish()
         self.spoilt = not broken
         for path in map(self.copy.path.joinpath, self.there(broken)):
-            path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
+            path.write_text(BROKEN[path.suffix.lower()], encoding="utf-8")
 
     def run(self, commit: str, live: Live, broken: tuple = (), tell=None) -> Trial:
         """Run the tests on a commit, or on one with these files broken. `tell` gets a line about it once a minute."""
@@ -2708,8 +2712,8 @@ class Run:
                       "an installed copy of the project, or at nothing at all? ")
         if not problem:
             self.say(f"they pass, in {self.longest:.0f}s, and fail once the code is broken. So they can judge the jobs"
-                     if code else "they pass. laststand knows no source file here, so nobody has checked whether they "
-                                  "notice broken code")
+                     if code else "they pass. There is no source file here that laststand could break, so nobody has "
+                                  "checked whether they notice broken code")
             return
         if said := quoted("\n".join([line for line in trial.said.splitlines() if line.strip()][-15:])):
             self.say(said)

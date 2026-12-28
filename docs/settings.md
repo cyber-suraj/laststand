@@ -58,6 +58,9 @@ They go by the names of the options, without the dashes in front.
 | `exclude` | a list of [patterns](#off-limits) | yes | none |
 | `code` | a list of file types that count as source, besides those that do anyway | yes | none |
 
+laststand never breaks files of a type that `code` has added, so work on them is
+[only ever *unverified*](how-it-works.md#tested). Perl and the scripts of other shells are the exception.
+
 A repository has no say in what you spend. If its file sets something else than the last five, laststand stops and
 tells you. `--yes`, `--again`, `--why`, `--executor`, `--task` and `--write-task` can only be typed.
 

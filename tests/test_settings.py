@@ -651,6 +651,6 @@ def test_other_file_types_can_count_as_source(repo, capsys, tmp_path):
     theirs(repo, '[settings]\ncode = [".vue", "zig"]\n')
     assert laststand.main(["scan", str(repo)]) == 0
     assert "Write tests for src/Cart.vue" in capsys.readouterr().out
-    assert laststand.can_break("a.zig") and not laststand.can_break("a.nim")
+    assert laststand.is_code("a.zig") and not laststand.is_code("a.nim")
     assert laststand.main(["scan", str(repo), "--no-config"]) == 0
-    assert not laststand.can_break("a.zig")
+    assert not laststand.is_code("a.zig")

@@ -1,6 +1,7 @@
 """The gate: what the jobs have made lands only if the user's tests pass with all of it together."""
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -107,7 +108,8 @@ def test_where_no_source_file_is_known_the_run_says_that_nobody_has_checked_the_
     Team(monkeypatch, work=lambda folder, *_: write(folder, "lib/new.nim"))
     said, say = heard()
     r = run(root, calib, edits("a"), test=f'{PYTHON} -c "pass"', say=say)
-    assert verdicts(r) == {"edit 1": "unverified"} and "knows no source file here" in "\n".join(said)
+    assert verdicts(r) == {"edit 1": "unverified"}
+    assert "no source file here that laststand could break" in "\n".join(said)
     assert statuses(r)["edit 1"].endswith("tests pass, but laststand cannot tell whether they look at lib/new.nim)")
 
 
@@ -212,16 +214,51 @@ def test_tests_that_do_not_end_before_any_job_stop_the_run(tested, calib, monkey
 
 
 @pytest.mark.skipif(WINDOWS, reason="a shell script")
-def test_a_shell_script_stops_where_it_loads_a_broken_one(tested, calib, monkeypatch, tmp_path):
+@pytest.mark.parametrize("ending", [".sh", ".bash", ".ksh", ".zsh"])
+@pytest.mark.parametrize("shell", ["sh", "bash", "zsh", "ksh"])
+def test_a_shell_script_stops_where_it_loads_a_broken_one(tested, calib, monkeypatch, tmp_path, shell, ending):
     """After a syntax error it would go on without the variables from there. Then `rm -r "$folder/"` can be anything."""
-    write(tested, "src/common.sh", "folder=here\n")
-    write(tested, "tests/run.sh", f'. src/common.sh\necho "[$folder]" >> {tmp_path}/folders\n')
+    if not shutil.which(shell):
+        pytest.skip(f"no {shell} here")
+    write(tested, f"src/common{ending}", "folder=here\n")
+    write(tested, "tests/run", f'. ./src/common{ending}\necho "[$folder]" >> {tmp_path}/folders\n')
     sh(tested, "add", "-A")
     sh(tested, "commit", "-q", "-m", "shell")
-    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/common.sh", "folder=there\n"))
-    r = run(tested, calib, edits("a"), test="bash tests/run.sh")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, f"src/common{ending}", "folder=there\n"))
+    r = run(tested, calib, edits("a"), test=f"{shell} tests/run")
     assert verdicts(r) == {"edit 1": "verified"}
     assert (tmp_path / "folders").read_text() == "[here]\n[there]\n"
+
+
+@pytest.mark.skipif(WINDOWS or not shutil.which("perl"), reason="needs perl")
+@pytest.mark.parametrize("load", ["do './src/common.pl';", "require './src/common.pl';"])
+def test_perl_stops_as_well(tested, calib, monkeypatch, tmp_path, load):
+    """After `do` it would not even say that something is wrong."""
+    write(tested, "src/common.pl", "$folder = 'here';\n1;\n")
+    write(tested, "tests/run.pl", f"{load}\nopen(my $f, '>>', '{tmp_path}/folders');\nprint $f \"[$folder]\\n\";\n")
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "perl")
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "src/common.pl", "$folder = 'there';\n1;\n"))
+    r = run(tested, calib, edits("a"), test="perl tests/run.pl")
+    assert verdicts(r) == {"edit 1": "verified"}
+    assert (tmp_path / "folders").read_text() == "[here]\n[there]\n"
+
+
+@pytest.mark.parametrize("name", ["lib/env.fish", "lib/env.csh", "lib/env.ps1", "lib/env.cmake", "lib/env.zig"])
+def test_a_file_is_only_broken_if_all_that_loads_it_is_known_to_end(tested, calib, monkeypatch, name):
+    """fish, csh and PowerShell go on, whatever stands in there. Of others nobody knows."""
+    write(tested, name, "folder=here\n")
+    write(tested, "tests/run.py", "import json\nwith open('../seen', 'a') as seen:\n"
+                                  f"    print(json.dumps(open({name!r}).read()), file=seen)\n")
+    sh(tested, "add", "-A")
+    sh(tested, "commit", "-q", "-m", "more")
+    monkeypatch.setattr(laststand, "CODE_EXT", {*laststand.CODE_EXT, Path(name).suffix})
+    assert laststand.is_code(name)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, name, "folder=there\n"))
+    seen = laststand.state_dir(tested) / "bench/seen"
+    r = run(tested, calib, edits("a"), test=f'{PYTHON} tests/run.py && {SUITE}')
+    assert statuses(r)["edit 1"].endswith(f"laststand cannot tell whether they look at {name})")
+    assert {json.loads(line) for line in seen.read_text("utf-8").splitlines()} == {"folder=here\n", "folder=there\n"}
 
 
 @pytest.fixture

@@ -232,8 +232,10 @@ without that, any tests would fail. laststand does not know what a Makefile star
 tests have failed, nobody notices.
 
 For your tests this is as if somebody had made a typing error in every file. Most just fail. A careless script could go
-on, and delete `"$folder"/*` although nobody has set `$folder`. So laststand breaks shell scripts in a way that also
-ends the script which loads them. `set -eu` at the beginning of your own ones helps in all the other cases.
+on, and delete `"$folder"/*` although nobody has set `$folder`. So laststand breaks scripts for `sh`, bash, zsh, ksh and
+Perl in a way that also ends the script which loads them. Scripts for fish, csh or PowerShell go on whatever stands in
+there, so it never breaks those, nor files of any other type that it does not know. Work on such files is only ever
+*unverified*. `set -eu` at the beginning of your own scripts helps in all the other cases.
 
 **Then each editing job is put to the test**, one after the other: its work on top of all that has landed before. So
 the tests always see everything together. Two jobs can each pass them alone, and fail them together.
