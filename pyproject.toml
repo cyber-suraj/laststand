@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "laststand"
+description = "Spend your expiring AI tokens well: plans and runs the most valuable jobs a token budget can buy"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "d3vn0mi" }]
+dynamic = ["version"]
+
+[project.scripts]
+laststand = "laststand:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.14"]
+
+[tool.setuptools]
+py-modules = ["laststand"]
+
+[tool.setuptools.dynamic]
+version = { attr = "laststand.VERSION" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]

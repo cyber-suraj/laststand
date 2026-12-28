@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+"""laststand - emergency token spender.
+
+You have a token (or dollar) budget that is about to expire or run out.
+laststand scans a repo for free, builds candidate jobs, estimates what each one
+costs and how much it is worth for your goal, solves a knapsack to pick the
+best set, then drives `claude -p` to do the work on a throwaway git branch,
+re-planning after every job using the real spend.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import statistics
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+VERSION = "0.1.0"
+STATE_DIR = ".laststand"
+HOME = Path(os.environ.get("LASTSTAND_HOME") or Path.home() / ".laststand")
+
+# Priors only. usd_per_mtok is the blended $ per 1M *billable* tokens of an agent
+# session, taken as ~2.5x the list input price (sessions are mostly 1h cache
+# writes at 2x plus output at 5x). List input prices on 2026-12-27: Haiku 5.5
+# $0.10, Sonnet 5.6 $2, Opus 5.6 $4 per MTok. Rates observed in real runs replace
+# these (see Calibration). quality scales the value a job delivers.
+MODELS = {
+    "haiku": {"usd_per_mtok": 0.25, "quality": 0.60},
+    "sonnet": {"usd_per_mtok": 5.0, "quality": 0.85},
+    "opus": {"usd_per_mtok": 10.0, "quality": 1.00},
+}
+
+
+@dataclass(frozen=True)
+class Kind:
+    value: float       # base worth of one job of this kind
+    difficulty: float  # how much a weaker model hurts: value * quality ** difficulty
+    write: bool        # edits the repo (else: read-only report)
+    overhead: int      # fixed token cost of one agent session
+    mult: float        # extra tokens per token of target material
+    kw: str = ""       # goal word prefixes that boost this kind
+
+
+# Overheads assume a normal Claude Code session (system prompt, tools, plugins).
+# They are only a starting point: Calibration corrects them after the first job.
+KINDS = {
+    "tests": Kind(value=60, difficulty=1.0, write=True, overhead=45_000, mult=8.0,
+                  kw="test coverage tdd regression qa quality ship"),
+    "todo": Kind(value=45, difficulty=1.0, write=True, overhead=40_000, mult=6.0,
+                 kw="todo fixme debt cleanup backlog finish"),
+    "bughunt": Kind(value=70, difficulty=2.0, write=True, overhead=45_000, mult=8.0,
+                    kw="bug fix stab reliab crash correct ship quality"),
+    "refactor": Kind(value=30, difficulty=2.0, write=True, overhead=45_000, mult=7.0,
+                     kw="refactor simplif cleanup debt maintain readab"),
+    "docs": Kind(value=40, difficulty=0.5, write=True, overhead=50_000, mult=1.5,
+                 kw="doc readme onboard explain"),
+    "ci": Kind(value=35, difficulty=0.5, write=True, overhead=35_000, mult=0.5,
+               kw="ci pipeline automat release ship"),
+    "security": Kind(value=65, difficulty=2.0, write=False, overhead=50_000, mult=2.5,
+                     kw="secur audit vuln harden pentest owasp"),
+    "deps": Kind(value=30, difficulty=1.0, write=False, overhead=35_000, mult=3.0,
+                 kw="depend deps upgrade outdated supply"),
+    "review": Kind(value=55, difficulty=1.5, write=False, overhead=40_000, mult=2.0,
+                   kw="review diff merge ship quality"),
+    "arch": Kind(value=35, difficulty=1.0, write=False, overhead=50_000, mult=1.5,
+                 kw="architect design overview onboard doc map"),
+    "custom": Kind(value=80, difficulty=1.0, write=False, overhead=45_000, mult=1.0),
+}
+
+RESERVE = {"burn": 0.05, "conserve": 0.20}  # fraction of the budget never planned
+DECAY = 0.85  # diminishing returns for the n-th job of the same kind
+
+RULES_WRITE = (
+    "\n\nRules: stay strictly within this task. Be economical: read only what you need. "
+    "Do not run git commit/push and do not switch branches. Do not add any AI or tool "
+    "attribution to files. Finish with a short summary: what you did, files touched, "
+    "anything left undone."
+)
+RULES_READ = (
+    "\n\nRules: this is a read-only task - do not modify any file. Be economical: read "
+    "only what you need. Your final message IS the deliverable: a complete, well-structured "
+    "markdown report."
+)
+PROMPTS = {
+    "tests": "Write focused, runnable tests for `{path}`. Follow the repo's existing test "
+             "framework and layout (create a sensible one if none exists). Cover main paths "
+             "and edge cases. Do not change production code unless a test exposes a real bug "
+             "(then fix it minimally).",
+    "todo": "Resolve the TODO/FIXME/HACK markers in `{path}`. Implement each one properly, or "
+            "if it is out of scope leave it and say why. Remove the markers you resolve.",
+    "bughunt": "Hunt for real bugs in `{path}`: logic errors, unhandled edge cases, resource "
+               "leaks, races. Fix each confirmed bug minimally and add a regression test where "
+               "a test setup exists. Do not refactor.",
+    "refactor": "Simplify `{path}` without changing behavior: shorten long functions, remove "
+                "duplication and dead code, clarify names. Keep the public interface intact.",
+    "docs": "Write or improve README.md for this repository: what it is, install, usage with "
+            "real examples taken from the code, configuration, development. Verify every claim "
+            "against the code.",
+    "ci": "Add a minimal CI workflow (.github/workflows/ci.yml) that installs dependencies and "
+          "runs the lint/test commands that actually exist in this repository.",
+    "security": "Perform a security audit of this repository: injection, authn/authz, secrets, "
+                "unsafe deserialization, path traversal, SSRF, dependency risk. Report findings "
+                "ranked by severity with file:line, impact and a concrete fix.",
+    "deps": "Audit the dependency manifests ({path}): outdated or risky packages, unpinned "
+            "versions, unused dependencies. Produce a prioritized upgrade plan.",
+    "review": "Code-review {path}. Report correctness bugs, risky changes and missing tests, "
+              "ranked by severity with file:line and a suggested fix.",
+    "arch": "Map this repository's architecture: main components, data flow, entry points, "
+            "external dependencies and the 5 riskiest areas. Produce an onboarding-quality "
+            "document.",
+}
+
+SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build", "target", "vendor",
+             "third_party", "site-packages", "coverage"}
+CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java", ".rb", ".php", ".c",
+            ".cc", ".cpp", ".h", ".hpp", ".cs", ".kt", ".swift", ".scala", ".sh", ".lua"}
+MANIFESTS = ["package.json", "requirements.txt", "pyproject.toml", "go.mod", "Cargo.toml",
+             "Gemfile", "pom.xml", "build.gradle", "composer.json"]
+TODO_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b")
+TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "testing"}
+TEST_FILE_RE = re.compile(
+    r"^(tests?\.[a-z0-9]+|test_.*|conftest\.py|.*_tests?\.[a-z0-9]+|.*[._-](test|spec)\.[a-z0-9]+)$", re.I)
+TEST_CAMEL_RE = re.compile(r"^.*[a-z0-9](Test|Tests|Spec)\.[A-Za-z0-9]+$")  # FooTest.java
+
+
+# ----------------------------------------------------------------- helpers
+
+def human(n: float) -> str:
+    for unit, d in (("M", 1e6), ("k", 1e3)):
+        if abs(n) >= d:
+            return f"{n / d:.1f}{unit}"
+    return f"{n:.0f}"
+
+
+@dataclass
+class Budget:
+    unit: str  # "tokens" | "usd"
+    total: float
+    spent: float = 0.0
+
+    @property
+    def left(self) -> float:
+        return max(0.0, self.total - self.spent)
+
+    def fmt(self, x: float) -> str:
+        if self.unit != "usd":
+            return f"{human(x)} tok"
+        return f"${x:,.2f}" if x >= 1 else f"${x:.3f}"
+
+
+def parse_budget(text: str) -> Budget:
+    """'2M', '500k', '1500000' -> tokens; '$5', '5usd' -> dollars."""
+    s = text.strip().lower().replace(",", "").replace("_", "")
+    m = re.fullmatch(r"(\$)?\s*(\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?", s)
+    if not m:
+        raise ValueError(f"cannot parse budget {text!r} (try 2M, 500k, $5)")
+    n = float(m[2]) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
+    if n <= 0:
+        raise ValueError("budget must be positive")
+    return Budget("usd" if (m[1] or m[4] == "usd") else "tokens", n)
+
+
+def parse_duration(text: str) -> float:
+    """'90s', '45m', '2h' -> seconds (bare number = minutes)."""
+    m = re.fullmatch(r"(\d*\.?\d+)\s*([smh])?", text.strip().lower())
+    if not m:
+        raise ValueError(f"cannot parse duration {text!r} (try 45m, 2h, 90s)")
+    seconds = float(m[1]) * {"s": 1, "m": 60, "h": 3600, None: 60}[m[2]]
+    if seconds <= 0:
+        raise ValueError("duration must be positive")
+    return seconds
+
+
+def _git(root, *args: str):
+    """Raw git call. None when git itself cannot be run."""
+    try:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                              text=True, errors="replace")
+    except OSError:
+        return None
+
+
+def git(root, *args: str, check: bool = False) -> str:
+    """Stripped stdout of a git command, '' on failure (or RuntimeError with check)."""
+    p = _git(root, *args)
+    if p is None or p.returncode:
+        if check:
+            raise RuntimeError(f"git {' '.join(args)} failed: {p.stderr.strip() if p else 'git not found'}")
+        return ""
+    return p.stdout.strip()
+
+
+def dirty_paths(root) -> list[str]:
+    """Changed/untracked paths of the whole repo, ignoring laststand's own state dir."""
+    p = _git(root, "status", "--porcelain", "-z")
+    if p is None or p.returncode:
+        return []
+    out, entries, i = [], p.stdout.split("\0"), 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC" or entry[1] in "RC":  # rename/copy: next NUL field is the old path
+            i += 1
+        if STATE_DIR not in entry[3:].split("/"):
+            out.append(entry[3:])
+    return out
+
+
+# ----------------------------------------------------------------- scan (0 tokens)
+
+@dataclass
+class FileInfo:
+    path: str
+    size: int
+    loc: int
+    todos: int
+    is_test: bool
+    churn: int = 0
+
+
+@dataclass
+class RepoScan:
+    root: str
+    files: list = field(default_factory=list)
+    is_git: bool = False
+    dirty: bool = False
+    branch: str = ""  # short branch name, or the commit when detached
+    head: str = ""    # full ref HEAD pointed at (or the commit): what we must return to
+    readme_bytes: int = 0
+    has_ci: bool = False
+    manifests: list = field(default_factory=list)
+    truncated: bool = False
+
+    @property
+    def code(self):
+        return [f for f in self.files if not f.is_test]
+
+    @property
+    def tests(self):
+        return [f for f in self.files if f.is_test]
+
+    @property
+    def tokens(self) -> int:
+        return sum(f.size for f in self.files) // 4
+
+
+def is_test_path(rel: str) -> bool:
+    """A test lives in a test directory or follows a test file naming convention."""
+    *dirs, name = rel.split("/")
+    return (any(d.lower() in TEST_DIRS for d in dirs)
+            or bool(TEST_FILE_RE.match(name) or TEST_CAMEL_RE.match(name)))
+
+
+def _head_id(root) -> str:
+    """Where HEAD points: the full ref name, or the commit when detached."""
+    return git(root, "symbolic-ref", "-q", "HEAD") or git(root, "rev-parse", "HEAD")
+
+
+def _git_can_protect(root) -> bool:
+    """True when git tracks this directory, so a commit or a stash can undo a job.
+    False outside git, and inside a parent repo that ignores this directory."""
+    if git(root, "rev-parse", "--is-inside-work-tree") != "true":
+        return False
+    p = _git(root, "check-ignore", "-q", ".")
+    return not (p is not None and p.returncode == 0)
+
+
+def _candidate_files(root: Path, via_git: bool):
+    """Files worth looking at. Where git protects the tree we ask git, so ignored
+    files (which a commit or stash could not restore) never become job targets."""
+    if via_git:
+        p = _git(root, "ls-files", "-co", "--exclude-standard", "-z")
+        listed = p.stdout.split("\0") if p is not None and p.returncode == 0 else []
+        for rel in sorted(set(listed)):
+            dirs = rel.split("/")[:-1]
+            if rel and not any(d in SKIP_DIRS or d.startswith(".") for d in dirs):
+                yield root / rel
+        return
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in SKIP_DIRS and not d.startswith("."))
+        for fn in sorted(fns):
+            yield Path(dp) / fn
+
+
+def scan(root, max_files: int = 4000) -> RepoScan:
+    root = Path(root).resolve()
+    s = RepoScan(str(root))
+    protected = _git_can_protect(root)
+    for p in _candidate_files(root, protected):
+        if p.suffix.lower() not in CODE_EXT or p.is_symlink():
+            continue
+        try:
+            size = p.stat().st_size
+            if size == 0 or size > 400_000:
+                continue
+            text = p.read_text(errors="ignore")
+        except OSError:
+            continue
+        rel = p.relative_to(root).as_posix()
+        s.files.append(FileInfo(rel, size, text.count("\n") + 1,
+                                len(TODO_RE.findall(text)), is_test_path(rel)))
+        if len(s.files) >= max_files:
+            s.truncated = True
+            break
+    for name in ("README.md", "README.rst", "README.txt", "README", "readme.md"):
+        if (root / name).is_file():
+            s.readme_bytes = (root / name).stat().st_size
+            break
+    s.has_ci = any((root / p).exists() for p in
+                   (".github/workflows", ".gitlab-ci.yml", ".circleci", "Jenkinsfile"))
+    s.manifests = [m for m in MANIFESTS if (root / m).is_file()]
+    if protected and git(root, "rev-parse", "--verify", "HEAD"):
+        s.is_git = True
+        s.head = _head_id(root)
+        s.branch = s.head[len("refs/heads/"):] if s.head.startswith("refs/heads/") else s.head
+        s.dirty = bool(dirty_paths(root))
+        churn: dict = {}
+        log = git(root, "log", "--since=180.days", "--name-only", "--pretty=format:", "--relative")
+        for line in log.splitlines():
+            if line:
+                churn[line] = churn.get(line, 0) + 1
+        for f in s.files:
+            f.churn = churn.get(f.path, 0)
+    return s
+
+
+# ----------------------------------------------------------------- candidate jobs
+
+@dataclass
+class Option:
+    model: str
+    cost: float  # in budget units (tokens or USD)
+    tokens: int
+    usd: float
+    value: float
+
+    @property
+    def roi(self) -> float:
+        return self.value / self.cost if self.cost > 0 else 0.0
+
+
+@dataclass
+class Task:
+    id: str
+    kind: str
+    title: str
+    prompt: str
+    target_tokens: int = 0
+    signal: float = 1.0
+    write: bool = False
+    score: float | None = None  # 0-100 from the LLM oracle; replaces the keyword goal match
+    est_override: int | None = None
+    value: float = 0.0
+    options: list = field(default_factory=list)
+    pinned: bool = False  # asked for by the user with --task / --write-task
+
+
+def _has_test(f: FileInfo, tests: list) -> bool:
+    stem = re.escape(Path(f.path).stem.lower())
+    pat = re.compile(rf"(^|[_.\-]){stem}([_.\-]|$)")
+    return any(pat.search(Path(t.path).stem.lower()) for t in tests)
+
+
+def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5) -> list:
+    tasks: list = []
+
+    def add(kind, key, title, target_tokens, signal=1.0, prompt=None, write=None, path="", pinned=False):
+        k = KINDS[kind]
+        is_write = k.write if write is None else write
+        body = prompt if prompt is not None else PROMPTS[kind].format(path=path or key)
+        tid = f"{kind}-{hashlib.sha1(f'{kind}:{key}'.encode()).hexdigest()[:6]}"
+        tasks.append(Task(tid, kind, title, body + (RULES_WRITE if is_write else RULES_READ),
+                          int(target_tokens), round(signal, 3), is_write, pinned=pinned))
+
+    code = s.code
+
+    def heat(f):
+        return (1 + math.log1p(f.churn)) * math.log1p(f.loc)
+
+    top = max((heat(f) for f in code), default=1.0) or 1.0
+
+    def sig(f):
+        return 0.6 + heat(f) / top  # 0.6 .. 1.6
+
+    hot = sorted(code, key=heat, reverse=True)
+    for f in [f for f in hot if f.loc >= 20 and not _has_test(f, s.tests)][:per_kind]:
+        add("tests", f.path, f"Write tests for {f.path}", f.size / 4, sig(f))
+    for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos)[:per_kind]:
+        add("todo", f.path, f"Resolve {f.todos} TODO/FIXME in {f.path}", f.size / 4,
+            0.6 + min(1.0, f.todos / 5))
+    for f in [f for f in hot if f.loc >= 50][:max(3, per_kind * 3 // 5)]:
+        add("bughunt", f.path, f"Bug hunt in {f.path}", f.size / 4, sig(f))
+    for f in sorted((f for f in code if f.loc >= 300), key=lambda f: -f.loc)[:max(2, per_kind * 2 // 5)]:
+        add("refactor", f.path, f"Simplify {f.path} ({f.loc} loc)", f.size / 4,
+            0.6 + min(1.0, f.loc / 1000))
+    if code:
+        thin = s.readme_bytes < 600
+        add("docs", "readme", "Write README" if thin else "Refresh README",
+            min(s.tokens, 60_000), 1.6 if thin else 0.6)
+        if not s.has_ci:
+            add("ci", "ci", "Add CI workflow", min(s.tokens, 20_000), 1.2)
+        add("security", "audit", "Security audit report", min(s.tokens, 150_000),
+            1.3 if s.manifests else 1.0)
+        if len(code) >= 5:
+            add("arch", "arch", "Architecture map", min(s.tokens, 120_000))
+    if s.manifests:
+        add("deps", "deps", "Dependency audit", 4_000 * len(s.manifests),
+            path=", ".join(s.manifests))
+    if s.is_git:
+        # Report jobs cannot run git, so the diff travels inside the prompt.
+        if s.dirty:
+            what, key, signal = "uncommitted changes", "dirty", 1.5
+            diff = git(s.root, "diff", "--no-color", "HEAD")
+        else:
+            what, key, signal = "last 10 commits", "recent", 0.9
+            diff = git(s.root, "log", "-p", "-10", "--no-color")
+        diff = diff[:200_000]
+        if diff.strip():
+            add("review", key, f"Review {what}", len(diff) / 4, signal,
+                prompt=PROMPTS["review"].format(path=f"the {what} of this repo, shown below")
+                + "\n\n```diff\n" + diff + "\n```")
+    for text, write in [(t, False) for t in custom] + [(t, True) for t in custom_write]:
+        add("custom", text, text if len(text) <= 60 else text[:57] + "...", 20_000,
+            prompt=text, write=write, pinned=True)
+    return tasks
+
+
+# ----------------------------------------------------------------- calibration
+
+def _num(x) -> float:
+    """History is a user-editable file: anything that is not a number counts as 0."""
+    ok = isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    return float(x) if ok else 0.0
+
+
+class Calibration:
+    """Learns from past real runs: how wrong token estimates are per job kind,
+    and the real $/token per model."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else HOME / "history.jsonl"
+        self.rows: list = []
+        try:
+            lines = self.path.read_text(errors="ignore").splitlines() if self.path.is_file() else []
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                self.rows.append(row)
+
+    def ratio(self, kind: str) -> float:
+        """actual / uncalibrated estimate. Falls back to the ratio seen across all
+        kinds, so one real job already corrects every estimate on this machine."""
+        seen = [(_num(r.get("tokens")) / _num(r.get("est")), r.get("kind")) for r in self.rows
+                if r.get("ok") and _num(r.get("est")) > 0 and _num(r.get("tokens")) > 0]
+        xs = [x for x, k in seen if k == kind] or [x for x, _ in seen]
+        return min(4.0, max(0.25, statistics.median(xs[-20:]))) if xs else 1.0
+
+    def usd_per_token(self, model: str) -> float:
+        prior = MODELS.get(model, MODELS["sonnet"])["usd_per_mtok"] / 1e6
+        xs = [_num(r.get("usd")) / _num(r.get("tokens")) for r in self.rows
+              if r.get("model") == model and _num(r.get("usd")) > 0 and _num(r.get("tokens")) > 0]
+        if not xs:
+            return prior
+        return min(prior * 50, max(prior / 50, statistics.median(xs[-20:])))  # sanity band
+
+    def record(self, **row) -> None:
+        self.rows.append(row)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a") as fh:
+                fh.write(json.dumps(row) + "\n")
+        except OSError:
+            pass
+
+
+# ----------------------------------------------------------------- pricing + optimizer
+
+def base_tokens(t: Task) -> int:
+    """Estimate before calibration: session overhead + multiplier x target size."""
+    k = KINDS[t.kind]
+    return int(t.est_override or (k.overhead + k.mult * t.target_tokens))
+
+
+def estimate_tokens(t: Task, calib: Calibration) -> int:
+    return max(1000, int(base_tokens(t) * calib.ratio(t.kind)))
+
+
+def goal_affinity(goal: str, kind: str) -> float:
+    """1.0 (no match) .. 3.0: goal words that start with a kind keyword boost that kind."""
+    words = re.findall(r"[a-z]+", (goal or "").lower())
+    kws = KINDS[kind].kw.split()
+    hits = sum(1 for kw in kws if any(w == kw or (len(kw) >= 3 and w.startswith(kw)) for w in words))
+    return 1.0 + min(hits, 2)
+
+
+def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibration,
+          done_per_kind: dict | None = None) -> None:
+    """Fill task.value and task.options (one option per allowed model)."""
+    for t in tasks:
+        # An oracle score sits on the same 0..3 scale as the keyword match it replaces.
+        affinity = 3.0 * t.score / 100 if t.score is not None else goal_affinity(goal, t.kind)
+        t.value = KINDS[t.kind].value * t.signal * affinity
+    rank = dict(done_per_kind or {})
+    for t in sorted(tasks, key=lambda t: -t.value):
+        if t.kind != "custom":
+            t.value *= DECAY ** rank.get(t.kind, 0)
+            rank[t.kind] = rank.get(t.kind, 0) + 1
+    for t in tasks:
+        tok = estimate_tokens(t, calib)
+        t.options = []
+        for m in models:
+            usd = tok * calib.usd_per_token(m)
+            val = t.value * MODELS[m]["quality"] ** KINDS[t.kind].difficulty
+            t.options.append(Option(m, usd if budget.unit == "usd" else float(tok), tok, usd, val))
+
+
+def _best_roi(t: Task) -> float:
+    return max((o.roi for o in t.options if o.value > 0), default=0.0)
+
+
+def roi_floor(tasks: list, mode: str) -> float:
+    """conserve: the median over jobs of each job's best value-per-cost. burn: 0."""
+    best = [r for r in map(_best_roi, tasks) if r > 0]
+    return statistics.median(best) if mode == "conserve" and best else 0.0
+
+
+def shortlist(tasks: list, mode: str) -> list:
+    """Jobs the mode allows. burn: all of them. conserve: the top half by best
+    value-per-cost, plus every job the user asked for explicitly."""
+    floor = roi_floor(tasks, mode)
+    return [t for t in tasks if t.pinned or _best_roi(t) >= floor]
+
+
+def knapsack(tasks: list, capacity: float, floor: float = 0.0, buckets: int = 2000) -> list:
+    """Multiple-choice 0/1 knapsack. Pick at most one (model) option per task so
+    that total value is maximal and total cost <= capacity.
+    Returns [(task, option)] ordered best value-per-cost first."""
+    if capacity <= 0 or not tasks:
+        return []
+    step = capacity / buckets
+
+    def weight(o: Option) -> int:
+        return max(1, math.ceil(o.cost / step - 1e-9))  # round up: never overshoot
+
+    best = [0.0] * (buckets + 1)
+    choices = []
+    for t in tasks:
+        new, ch = best[:], [-1] * (buckets + 1)
+        for oi, o in enumerate(t.options):
+            if o.value <= 0 or o.roi < floor:
+                continue
+            w = weight(o)
+            for b in range(w, buckets + 1):
+                v = best[b - w] + o.value
+                if v > new[b]:
+                    new[b], ch[b] = v, oi
+        best = new
+        choices.append(ch)
+    picks, b = [], buckets
+    for t, ch in zip(reversed(tasks), reversed(choices), strict=True):
+        if ch[b] >= 0:
+            o = t.options[ch[b]]
+            picks.append((t, o))
+            b -= weight(o)
+    return sorted(picks, key=lambda p: -p[1].roi)
+
+
+# ----------------------------------------------------------------- executors
+
+@dataclass
+class Result:
+    ok: bool
+    tokens: int = 0
+    usd: float = 0.0
+    text: str = ""
+    seconds: float = 0.0
+    error: str = ""
+    known: bool = True  # False when spend could not be measured
+
+
+def billable(usage: dict) -> int:
+    """Billable-token approximation: cache reads count at 10%."""
+    def g(*keys):
+        return next((int(usage[k]) for k in keys if usage.get(k)), 0)
+    return (g("input_tokens", "inputTokens") + g("output_tokens", "outputTokens")
+            + g("cache_creation_input_tokens", "cacheCreationInputTokens")
+            + g("cache_read_input_tokens", "cacheReadInputTokens") // 10)
+
+
+def parse_claude_json(stdout: str) -> Result:
+    data = json.loads(stdout)
+    if isinstance(data, list):  # --verbose prints an event array; the result is last
+        data = next(d for d in reversed(data) if isinstance(d, dict) and d.get("type") == "result")
+    per_model = data.get("modelUsage") or {}
+    tokens = sum(billable(u) for u in per_model.values() if isinstance(u, dict)) or billable(data.get("usage") or {})
+    ok = not data.get("is_error") and data.get("subtype", "success") == "success"
+    return Result(ok, tokens, float(data.get("total_cost_usd") or 0.0), str(data.get("result") or ""),
+                  error="" if ok else str(data.get("subtype") or "error"))
+
+
+def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeout: float,
+               allow_bash: bool = False) -> Result:
+    if write:
+        tools = ["Read", "Glob", "Grep", "Edit", "Write"] + (["Bash"] if allow_bash else [])
+        perms = ["--permission-mode", "acceptEdits", "--allowedTools", ",".join(tools)]
+        if not allow_bash:
+            perms += ["--disallowedTools", "Bash"]
+    else:
+        perms = ["--allowedTools", "Read,Glob,Grep",
+                 "--disallowedTools", "Edit,Write,NotebookEdit,Bash"]
+    # The prompt goes in on stdin: no argv length limit, and text that looks like
+    # a flag ("--foo") can never be parsed as a CLI option.
+    cmd = ["claude", "-p", "--output-format", "json", "--model", model,
+           "--max-budget-usd", f"{max(0.01, max_usd):.4f}", *perms,
+           *shlex.split(os.environ.get("LASTSTAND_CLAUDE_ARGS", ""))]
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=str(cwd), input=prompt, capture_output=True, text=True,
+                           errors="replace", timeout=max(5.0, timeout))
+    except subprocess.TimeoutExpired:
+        return Result(False, seconds=time.time() - t0, error="timeout", known=False)
+    except OSError:
+        return Result(False, error="claude CLI not found on PATH", known=False)
+    try:
+        r = parse_claude_json(p.stdout)
+    except (ValueError, StopIteration, AttributeError, TypeError):
+        tail = (p.stderr or p.stdout or "").strip()[-300:]
+        return Result(False, seconds=time.time() - t0, error=f"unparseable output: {tail}", known=False)
+    r.seconds = time.time() - t0
+    return r
+
+
+def run_mock(task: Task, opt: Option) -> Result:
+    """Deterministic fake: spends 0.6x-1.4x of the estimate, touches nothing."""
+    h = int(hashlib.sha1(task.id.encode()).hexdigest()[:4], 16) / 0xFFFF
+    tok = int(opt.tokens * (0.6 + 0.8 * h))
+    return Result(True, tok, tok * (opt.usd / opt.tokens if opt.tokens else 0.0), f"[mock] {task.title}")
+
+
+# ----------------------------------------------------------------- LLM oracle (--smart)
+
+def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Calibration,
+                model: str, runner=run_claude, allow_write: bool = True) -> str:
+    """One cheap call that scores every job against the goal and may propose
+    extra jobs. Its spend is charged to the budget. Nothing is applied unless the
+    whole answer is valid. Returns a status note."""
+    files = "\n".join(f"{f.path} loc={f.loc} todos={f.todos} churn={f.churn}"
+                      for f in sorted(s.code, key=lambda f: -f.loc)[:60])
+    jobs = "\n".join(f"{t.id} | {t.kind} | {t.title}" for t in tasks)
+    prompt = (
+        "You are a planning oracle for a token-budget optimizer. Do NOT use any tools.\n"
+        f"USER GOAL: {goal or 'maximize overall health and shippability of this repo'}\n"
+        f"REPO: {len(s.code)} source files, {len(s.tests)} test files, README {s.readme_bytes} bytes, "
+        f"CI {'yes' if s.has_ci else 'no'}, manifests {s.manifests}\n"
+        f"LARGEST FILES:\n{files}\n\nCANDIDATE JOBS (id | kind | title):\n{jobs}\n\n"
+        "Score each job 0-100 by how much it advances the USER GOAL (0 = irrelevant). "
+        "Optionally add up to 4 extra jobs the goal needs that are missing.\n"
+        'Reply with ONLY this JSON: {"scores": {"<job id>": <int>}, "extra": [{"title": "<short>", '
+        '"prompt": "<full instructions>", "write": <true if it must edit files>, "score": <int>, '
+        '"est_tokens": <int>}]}'
+    )
+    rate = calib.usd_per_token(model)
+    total_usd = budget.total if budget.unit == "usd" else budget.total * rate
+    left_usd = budget.left if budget.unit == "usd" else budget.left * rate
+    cap_usd = min(max(0.05, 0.03 * total_usd), 0.25 * left_usd)  # never a big slice of what is left
+    if cap_usd < 0.01:
+        return "oracle skipped: the budget is too small to pay for it; using heuristic values"
+    r = runner(prompt, s.root, model, False, cap_usd, 180)
+    budget.spent += r.usd if budget.unit == "usd" else r.tokens
+    try:
+        data = json.loads(r.text[r.text.index("{"): r.text.rindex("}") + 1])
+        raw = data.get("scores") or {}
+        scores = {t.id: min(100.0, max(0.0, float(raw[t.id]))) for t in tasks if t.id in raw}
+        extras = []
+        for e in (data.get("extra") or [])[:4]:
+            write = bool(e.get("write"))
+            if write and not allow_write:  # same guard as the built-in editing jobs
+                continue
+            title = str(e["title"])[:60]
+            est = max(10_000, min(2_000_000, int(e.get("est_tokens") or 60_000)))
+            extras.append(Task(f"custom-{hashlib.sha1(title.encode()).hexdigest()[:6]}", "custom", title,
+                               str(e["prompt"]) + (RULES_WRITE if write else RULES_READ), write=write,
+                               score=min(100.0, max(0.0, float(e.get("score", 50)))), est_override=est))
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+        return f"oracle failed ({r.error or 'bad JSON'}); using heuristic values"
+    for t in tasks:
+        if t.id in scores:
+            t.score = scores[t.id]
+    tasks.extend(extras)
+    return (f"oracle({model}) scored {len(scores)} jobs, proposed {len(extras)} extra, "
+            f"cost {budget.fmt(budget.spent)}")
+
+
+# ----------------------------------------------------------------- execution loop
+
+def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
+            mode: str = "burn", executor: str = "claude", deadline: float | None = None,
+            task_timeout: float = 900, allow_bash: bool = False, say=print,
+            unsafe_writes: bool = False) -> dict:
+    """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan."""
+    root = Path(s.root)
+    state = root / STATE_DIR
+    (state / "out").mkdir(parents=True, exist_ok=True)
+    first = stamp = time.strftime("%Y%m%d-%H%M%S")
+    n = 1
+    while (state / f"run-{stamp}.json").exists():  # second run within the same second
+        n += 1
+        stamp = f"{first}-{n}"
+    mock = executor == "mock"
+    clean = s.is_git and not s.dirty  # we can see what a job changed, and undo it
+    if not (mock or clean or unsafe_writes):  # never edit a tree we cannot protect
+        tasks = [t for t in tasks if not t.write]
+    watch = clean and not mock
+    gitmode = watch and any(t.write for t in tasks)
+    ident: list = []
+    base = git(root, "rev-parse", "HEAD") if s.is_git else ""  # where the user's work stood
+    if s.is_git:
+        rel = git(root, "rev-parse", "--git-path", "info/exclude")
+        try:  # keep our state dir out of `git status` and out of stashes
+            exclude = root / rel
+            if rel and f"{STATE_DIR}/" not in (exclude.read_text() if exclude.is_file() else ""):
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                with exclude.open("a") as fh:
+                    fh.write(f"\n{STATE_DIR}/\n")
+        except OSError:
+            pass
+        if not (git(root, "config", "user.email") and git(root, "config", "user.name")):
+            ident = ["-c", "user.name=laststand", "-c", "user.email=laststand@localhost"]
+    work = ""
+    if gitmode:
+        for name in (f"laststand/{stamp}", f"laststand-{stamp}", f"laststand-{stamp}-{os.getpid()}"):
+            git(root, "checkout", "-q", "-b", name)
+            if _head_id(root) == f"refs/heads/{name}":
+                work = name
+                break
+        if not work:
+            raise RuntimeError("could not create a work branch for the editing jobs")
+    work_ref = f"refs/heads/{work}"
+
+    def park(label: str) -> bool:
+        """Move every stray change into a stash. True when the tree is clean again."""
+        git(root, *ident, "stash", "push", "-u", "-q", "-m", label)
+        return not dirty_paths(root)
+
+    price(tasks, goal, budget, models, calib)
+    pending = {t.id: t for t in shortlist(tasks, mode)}  # fixed once: re-plans cannot widen it
+    held_back = [t.title for t in tasks if t.id not in pending]
+    done_per_kind: dict = {}
+    log: list = []
+    durations: list = []
+    notes: list = []
+    stop, crash, unpaid = "all jobs done", None, 0.0
+    reserve = budget.total * RESERVE[mode]
+    try:
+        while pending:
+            if deadline is not None:
+                need = statistics.median(durations) if durations else 30.0
+                if deadline - time.time() < need:  # a job cut off mid-way is pure waste
+                    stop = "deadline reached"
+                    break
+            todo = list(pending.values())
+            price(todo, goal, budget, models, calib, done_per_kind)
+            picks = knapsack(todo, budget.left - reserve)
+            if not picks:
+                stop = "nothing left that fits the remaining budget"
+                break
+            task, opt = picks[0]
+            del pending[task.id]
+            say(f"> [{len(log) + 1}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
+                f"{budget.fmt(budget.left)} left)")
+            entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model,
+                         est_tokens=opt.tokens, tokens=0, usd=0.0, value=round(opt.value, 1),
+                         status="running", output="", seconds=0.0)
+            log.append(entry)
+            unpaid = opt.cost  # charged if the job never gets to report its spend
+            head = git(root, "rev-parse", "HEAD") if watch else ""
+            if mock:
+                res = run_mock(task, opt)
+            else:
+                rate = calib.usd_per_token(opt.model)
+                left_usd = budget.left if budget.unit == "usd" else budget.left * rate
+                timeout = min(task_timeout, deadline - time.time()) if deadline is not None else task_timeout
+                res = run_claude(task.prompt, root, opt.model, task.write,
+                                 min(4 * opt.usd, left_usd), timeout, allow_bash)
+            if res.known:
+                spent = res.usd if budget.unit == "usd" else float(res.tokens)
+            else:  # timeout/crash: spend unknown, charge the estimate to stay safe
+                spent = opt.cost
+            if mock and spent > budget.left:  # the real CLI is capped per job: mirror that
+                scale = budget.left / spent
+                res.tokens, res.usd, spent = int(res.tokens * scale), res.usd * scale, budget.left
+            budget.spent += spent
+            unpaid = 0.0
+            entry.update(tokens=res.tokens, usd=round(res.usd, 4), seconds=round(res.seconds, 1))
+            if not mock and res.known:
+                if res.ok:
+                    durations.append(res.seconds)
+                if res.tokens > 0:
+                    calib.record(ts=stamp, kind=task.kind, model=opt.model, est=base_tokens(task),
+                                 tokens=res.tokens, usd=res.usd, ok=res.ok)
+            status, stuck = ("ok" if res.ok else f"failed: {res.error}"), False
+            if res.text:
+                out = state / "out" / f"{stamp}-{task.id}.md"
+                out.write_text(f"# {task.title}\n\n{res.text}\n")
+                entry["output"] = out.relative_to(root).as_posix()
+            if watch:
+                changed = bool(dirty_paths(root))
+                if work and _head_id(root) != work_ref:  # the job switched branches: commit nothing
+                    parked = park(f"laststand-parked-{task.id}") if changed else True
+                    git(root, "checkout", "-q", work)
+                    stuck = not parked or _head_id(root) != work_ref
+                    status = "failed: job left the work branch" + (
+                        " (changes parked in git stash)" if changed and parked else "")
+                elif task.write:
+                    if res.ok and changed:
+                        git(root, "add", "-A", ":/")
+                        git(root, *ident, "commit", "-q", "-m", f"laststand: {task.title}")
+                    moved = git(root, "rev-parse", "HEAD") != head  # also true if the agent committed
+                    if not dirty_paths(root):
+                        status += " (committed)" if moved else " (no changes)"
+                    else:  # failed job or refused commit: park the changes, recoverable
+                        if res.ok and not moved:  # e.g. a pre-commit hook said no
+                            status = "failed: commit rejected"
+                            gone = [t for t in pending.values() if t.write]
+                            for t in gone:
+                                del pending[t.id]
+                            held_back += [t.title for t in gone]
+                            notes.append("this repo rejects commits (hook?): remaining editing jobs dropped")
+                        stuck = not park(f"laststand-parked-{task.id}")
+                        status += " (could not park changes)" if stuck else " (changes parked in git stash)"
+                elif changed:  # a report job must never edit the repo
+                    stuck = not park(f"laststand-unexpected-{task.id}")
+                    status = "failed: read-only job changed files" + (
+                        " (could not park them)" if stuck else " (parked in git stash)")
+            entry["status"] = status
+            done_per_kind[task.kind] = done_per_kind.get(task.kind, 0) + 1
+            say(f"  {status}: {human(res.tokens)} tok, ${res.usd:.3f}, {res.seconds:.0f}s")
+            if stuck:
+                stop = "could not park a job's stray changes; stopped to protect the repo"
+                break
+    except KeyboardInterrupt:
+        stop = "interrupted"
+    except Exception as e:  # restore the repo and write the report first; re-raised below
+        crash, stop = e, f"crashed: {type(e).__name__}: {e}"
+    finally:
+        budget.spent += unpaid
+        for j in log:
+            if j["status"] == "running":
+                j["status"] = "interrupted" + (" (spend unknown: estimate charged)" if unpaid else "")
+        if watch and dirty_paths(root):
+            label = f"laststand-interrupted-{stamp}"
+            stop += (f" | partial changes parked in git stash ({label})" if park(label)
+                     else " | WARNING: could not park partial changes")
+        if work:
+            if not dirty_paths(root):
+                git(root, "checkout", "-q", s.branch)
+            if _head_id(root) != s.head:
+                stop += f" | WARNING: could not return to {s.branch}; HEAD is at {_head_id(root)}"
+            elif git(root, "rev-list", "--count", f"{base}..{work_ref}") == "0":
+                git(root, "branch", "-q", "-d", work)  # nothing landed on it
+                work = ""
+        if watch and s.head.startswith("refs/") and git(root, "rev-parse", s.head) != base:
+            stop += f" | WARNING: {s.branch} itself moved during the run (it was at {base[:10]})"
+        for note in notes:
+            stop += " | " + note
+    summary = dict(stamp=stamp, repo=str(root), goal=goal, mode=mode, unit=budget.unit,
+                   budget=budget.total, spent=round(budget.spent, 4), stop=stop, branch=work,
+                   value=round(sum(j["value"] for j in log if j["status"].startswith("ok")), 1),
+                   jobs=log, skipped=[t.title for t in pending.values()] + held_back)
+    (state / f"run-{stamp}.json").write_text(json.dumps(summary, indent=2))
+    (state / f"report-{stamp}.md").write_text(render_report(summary, budget))
+    summary["report"] = f"{STATE_DIR}/report-{stamp}.md"
+    if crash is not None:
+        raise crash
+    return summary
+
+
+def render_report(r: dict, budget: Budget) -> str:
+    used = r["spent"] / r["budget"] if r["budget"] else 0
+    lines = [f"# laststand report {r['stamp']}", "",
+             f"- repo: `{r['repo']}`", f"- goal: {r['goal'] or '(none - repo health)'}",
+             f"- mode: {r['mode']}",
+             f"- spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({used:.0%})",
+             f"- value delivered: {r['value']}", f"- stopped because: {r['stop']}"]
+    if r["branch"]:
+        lines.append(f"- changes: branch `{r['branch']}` (review: `git diff HEAD...{r['branch']}`)")
+    lines += ["", "| # | job | model | est tok | actual tok | $ | status | output |",
+              "|---|-----|-------|---------|------------|---|--------|--------|"]
+    for i, j in enumerate(r["jobs"], 1):
+        lines.append(f"| {i} | {j['title']} | {j['model']} | {human(j['est_tokens'])} | "
+                     f"{human(j['tokens'])} | {j['usd']:.3f} | {j['status']} | {j['output']} |")
+    if r["skipped"]:
+        lines += ["", "Not done: " + "; ".join(r["skipped"])]
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------- CLI
+
+def show_plan(picks: list, tasks: list, budget: Budget, capacity: float) -> None:
+    per = "value/$" if budget.unit == "usd" else "value/100k"
+    scale = 1 if budget.unit == "usd" else 1e5
+    print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{'est $':>8}{'value':>7}{per:>12}")
+    for i, (t, o) in enumerate(picks, 1):
+        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}{o.usd:>8.3f}"
+              f"{o.value:>7.0f}{o.roi * scale:>12.1f}")
+    used = sum(o.cost for _, o in picks)
+    chosen = {t.id for t, _ in picks}
+    left_out = [t.title for t in tasks if t.id not in chosen]
+    print(f"\nplan: {len(picks)} of {len(tasks)} jobs | uses {budget.fmt(used)} of "
+          f"{budget.fmt(capacity)} spendable ({used / capacity if capacity > 0 else 0:.0%}) | "
+          f"expected value {sum(o.value for _, o in picks):.0f}")
+    if left_out:
+        print("left out: " + "; ".join(left_out[:6]) + (" ..." if len(left_out) > 6 else ""))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="laststand", description=(__doc__ or "").split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("scan", help="free repo scan: show every candidate job")
+    sp.add_argument("repo", nargs="?", default=".")
+    for name, text in (("plan", "show the optimal spend plan (spends nothing unless --smart)"),
+                       ("run", "plan, then execute it with claude -p")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("repo", nargs="?", default=".")
+        p.add_argument("-b", "--budget", required=True, help="tokens (2M, 500k) or dollars ($5, 5usd)")
+        p.add_argument("-g", "--goal", default="", help="what a good outcome looks like, free text")
+        p.add_argument("--mode", choices=list(RESERVE), default="burn",
+                       help="burn: budget expires, use it all. conserve: running low, "
+                            "only the top half of jobs by value per cost")
+        p.add_argument("--models", default="haiku,sonnet,opus", help="allowed model tiers")
+        p.add_argument("-t", "--task", action="append", default=[], help="extra read-only job (repeatable)")
+        p.add_argument("-w", "--write-task", action="append", default=[],
+                       help="extra job that may edit the repo (repeatable)")
+        p.add_argument("--smart", action="store_true", help="let a cheap model score jobs against the goal")
+        p.add_argument("--smart-model", default="haiku")
+        p.add_argument("--lean", action="store_true",
+                       help="run jobs without your user-level settings, plugins and hooks: "
+                            "a several times cheaper session start")
+        p.add_argument("--unsafe-writes", action="store_true",
+                       help="allow repo-editing jobs without a clean git tree (no branch, no commits)")
+        if name == "run":
+            p.add_argument("--deadline", help="stop starting jobs after this long (45m, 2h)")
+            p.add_argument("--task-timeout", default="15m")
+            p.add_argument("--executor", choices=["claude", "mock"], default="claude")
+            p.add_argument("--allow-bash", action="store_true",
+                           help="let editing jobs run shell commands (tests, builds)")
+            p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
+    args = ap.parse_args(argv)
+
+    root = Path(args.repo).resolve()
+    if not root.is_dir():
+        print(f"error: {root} is not a directory", file=sys.stderr)
+        return 2
+    s = scan(root)
+    if args.cmd == "scan":
+        tasks = build_tasks(s)
+        calib = Calibration()
+        print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
+              f"{', git' if s.is_git else ', not git'}{', dirty' if s.dirty else ''}")
+        for t in tasks:
+            print(f"  {t.id:<16} {'edit' if t.write else 'read'}  "
+                  f"~{human(estimate_tokens(t, calib)):>7} tok  {t.title}")
+        return 0
+
+    try:
+        budget = parse_budget(args.budget)
+        deadline_s = parse_duration(args.deadline) if getattr(args, "deadline", None) is not None else None
+        task_timeout = parse_duration(getattr(args, "task_timeout", "15m"))
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if args.lean:  # skip user-level config: far fewer system-prompt tokens per job
+        os.environ["LASTSTAND_CLAUDE_ARGS"] = (
+            os.environ.get("LASTSTAND_CLAUDE_ARGS", "") + " --setting-sources project,local").strip()
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
+    bad = [m for m in models if m not in MODELS]
+    if bad or not models:
+        print(f"error: unknown model tier(s) {bad}; choose from {list(MODELS)}", file=sys.stderr)
+        return 2
+    calib = Calibration()
+    may_write = (s.is_git and not s.dirty) or args.unsafe_writes
+    per_kind, dropped = 5, 0
+    while True:  # burn mode: widen the job pool until it can soak up the whole budget
+        tasks = build_tasks(s, args.task, args.write_task, per_kind)
+        if not may_write:
+            dropped = sum(1 for t in tasks if t.write)
+            tasks = [t for t in tasks if not t.write]
+        price(tasks, args.goal, budget, models, calib)
+        need = sum(min(o.cost for o in t.options) for t in tasks)
+        if args.mode != "burn" or need >= budget.total or per_kind >= 80:
+            break
+        per_kind *= 2
+    if dropped:
+        why = "working tree is dirty" if s.is_git else "not a git repo (or no commits)"
+        print(f"note: {dropped} repo-editing jobs dropped: {why}. "
+              f"Commit/stash first, or pass --unsafe-writes.")
+    if not tasks:
+        print("nothing to do here: no source files found. Add jobs with --task.")
+        return 1
+    if args.smart:
+        runner = run_claude
+        if getattr(args, "executor", "claude") == "mock":
+            def runner(*_a, **_k):
+                return Result(False, error="mock executor has no oracle")
+        print("note: " + smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
+                                     allow_write=may_write))
+        if not may_write:  # belt and braces: the oracle must not smuggle editing jobs in
+            tasks = [t for t in tasks if not t.write]
+    elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
+        print("note: goal matched no built-in job kind; values are generic. Try --smart.")
+    price(tasks, args.goal, budget, models, calib)
+    capacity = budget.left - budget.total * RESERVE[args.mode]
+    picks = knapsack(shortlist(tasks, args.mode), capacity)
+    print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
+          f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}\n")
+    show_plan(picks, tasks, budget, capacity)
+    used = sum(o.cost for _, o in picks)
+    if args.mode == "burn" and picks and used < 0.8 * capacity:
+        print(f"note: only {used / capacity:.0%} of the budget has work to go to. "
+              f"Add jobs with --task / --write-task, or let --smart propose some.")
+    if args.cmd == "plan" or not picks:
+        return 0 if picks else 1
+
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
+            return 2
+        if input(f"\nSpend up to {budget.fmt(capacity)} now? [y/N] ").strip().lower() != "y":
+            return 1
+    print()
+    try:
+        r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
+                    deadline=time.time() + deadline_s if deadline_s is not None else None,
+                    task_timeout=task_timeout, allow_bash=args.allow_bash,
+                    unsafe_writes=args.unsafe_writes)
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    ok = sum(1 for j in r["jobs"] if j["status"].startswith("ok"))
+    print(f"\ndone: {ok}/{len(r['jobs'])} jobs ok | spent {budget.fmt(r['spent'])} of "
+          f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
+    if r["branch"]:
+        print(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
+    print(f"report: {root / r['report']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
