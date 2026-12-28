@@ -96,7 +96,8 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
 - No job gets a shell. An editing job can read, search and edit files, nothing
   else, so it cannot run your tests either: review its commits before you merge.
 - File tools are confined to the repository, and `.env*`, `*.pem` and `*.key`
-  files are denied even there and left out of the diff a review job gets. The repository's own hooks and MCP servers are
+  files are denied even there and left out of the diff a review job gets. The
+  match is by name: a secret in `settings.py` is as readable as the rest of it. The repository's own hooks and MCP servers are
   never started.
 - Jobs that `--smart` proposes are written by a model: their full prompt is shown
   in the plan before you approve it, and the model that writes them has no tools.
@@ -112,8 +113,10 @@ the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`, whichever it has
 - If a job switches branches, nothing it did is committed: its changes are
   parked and the job is failed. If your own branch moved during the run, the
   report says so and names the commit it was at.
-- If the repo rejects a commit (pre-commit hook, signing), the job is failed,
-  its changes are parked, and the remaining editing jobs are dropped.
+- Commits skip your git hooks and commit signing: a hook could reject an unattended
+  run, or be a file a job has just edited. Your hooks and CI run when you merge.
+- If git refuses to commit, the job is failed, its changes are parked, and the
+  remaining editing jobs are dropped.
 - Ctrl-C or a crash: the running job is charged its estimate, its partial
   changes are parked in a named stash, your branch is restored and the report
   is still written.

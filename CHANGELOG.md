@@ -27,9 +27,13 @@ settled.
 - An API outage, a usage limit, a missing CLI or a rejected login stops the run at once, books no spend
   that did not happen, and says why. It used to fail every remaining job and charge each one's estimate.
 - `laststand run` exits non-zero when nothing was delivered or the run was cut short.
+- Commits no longer go through the repository's hooks or commit signing. One rejecting hook used to drop
+  every editing job. Your hooks and CI run when you merge the work branch.
 
 ### Security
 
+- A job could edit a tracked hook, such as one in `.husky/`, that laststand's own commit then executed.
+  No git command laststand runs starts a hook any more.
 - `.env*`, `*.pem` and `*.key` files never reach a model: jobs cannot read them, and they are left out of
   the diff a review job gets.
 - Jobs that `--smart` proposes are shown with their full prompt before you approve them, and the model
@@ -41,11 +45,10 @@ settled.
 ### Removed
 
 - `--lean`. Every session is lean now.
-
 - `--allow-bash`. No job gets a shell: an unattended agent with one can do anything your account can.
   Running a repository's own test command comes back in 0.2 as a verify step that laststand itself
   runs.
 - `--unsafe-writes`. Editing jobs run only where git can undo them. Editing on top of uncommitted work
   comes back in 0.2 through one git worktree per job.
 
-Both flags existed only in the unpublished 0.1.0, so they were removed without a deprecation period.
+All three existed only in the unpublished 0.1.0, so they were removed without a deprecation period.

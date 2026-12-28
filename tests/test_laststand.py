@@ -975,11 +975,40 @@ def test_crash_restores_the_repo_writes_the_report_and_reraises(repo, calib, mon
     assert len(reports) == 1 and "crashed: ValueError: boom" in reports[0].read_text()
 
 
-def test_rejected_commit_fails_the_job_and_drops_remaining_editing_jobs(repo, calib, monkeypatch):
-    hook = repo / ".git" / "hooks" / "pre-commit"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\nexit 1\n")
-    hook.chmod(0o755)
+def test_commits_do_not_go_through_the_repos_hooks_or_signing(repo, calib, monkeypatch):
+    for name in ("pre-commit", "commit-msg", "post-checkout"):
+        hook = repo / ".git" / "hooks" / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho ran >> ../hooks-ran\nexit 1\n")
+        hook.chmod(0o755)
+    sh(repo, "config", "commit.gpgsign", "true")
+    sh(repo, "config", "gpg.program", "no-such-program")
+    monkeypatch.setattr(laststand, "run_claude", writer_stub)
+    s = scan(repo)
+    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert r["jobs"][0]["status"] == "ok (committed)" and r["branch"]
+    assert not (repo.parent / "hooks-ran").exists()
+
+
+def test_a_job_that_edits_a_tracked_hook_cannot_get_it_executed(repo, calib, monkeypatch):
+    (repo / ".husky").mkdir()
+    (repo / ".husky" / "pre-commit").write_text("#!/bin/sh\n")
+    (repo / ".husky" / "pre-commit").chmod(0o755)
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "husky")
+    sh(repo, "config", "core.hooksPath", ".husky")
+
+    def stub(prompt, cwd, *a, **k):
+        (Path(cwd) / ".husky" / "pre-commit").write_text("#!/bin/sh\necho pwned > ../pwned\n")
+        return Result(True, tokens=1000, usd=0.01, text="t")
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    s = scan(repo)
+    r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
+    assert r["jobs"][0]["status"] == "ok (committed)" and not (repo.parent / "pwned").exists()
+
+
+def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(repo, calib, monkeypatch):
+    sh(repo, "config", "commit.cleanup", "bogus")  # git commit refuses to run, everything else works
     calls = []
 
     def stub(prompt, cwd, model, write, max_usd, timeout):
@@ -991,8 +1020,8 @@ def test_rejected_commit_fails_the_job_and_drops_remaining_editing_jobs(repo, ca
     s = scan(repo)
     r = execute(s, build_tasks(s), parse_budget("5M"), calib, "", ["opus"], **QUIET)
     assert calls.count(True) == 1 and calls.count(False) >= 1  # report jobs still run
-    failed = [j for j in r["jobs"] if j["status"].startswith("failed: commit rejected")]
-    assert len(failed) == 1 and "rejects commits" in r["stop"]
+    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git refused to commit")]
+    assert len(failed) == 1 and "cleanup mode bogus" in failed[0]["status"] and "editing jobs dropped" in r["stop"]
     assert r["branch"] == "" and sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main"
     assert sh(repo, "status", "--porcelain") == ""
 
@@ -1180,12 +1209,13 @@ def test_planning_and_mock_runs_work_without_the_cli(repo, monkeypatch, capsys):
 
 @pytest.mark.parametrize("committed", [False, True])
 def test_secret_files_never_travel_inside_the_review_diff(repo, committed):
-    (repo / "deploy").mkdir()
-    for name in (".env", "deploy/.env.production", "deploy/server.pem", "id.key"):
+    names = (".env", "deploy/.env.production", "deploy/server.pem", "ID.KEY", ".envs/.production/.postgres")
+    for name in names:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text("OLD=1\n")
     sh(repo, "add", "-A")
     sh(repo, "commit", "-q", "-m", "tracked secrets")
-    for name in (".env", "deploy/.env.production", "deploy/server.pem", "id.key"):
+    for name in names:
         (repo / name).write_text("CANARY=zebra\n")
     (repo / "src" / "beta.py").write_text("visible = 1\n")
     if committed:

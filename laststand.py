@@ -84,11 +84,11 @@ DECAY = 0.85  # diminishing returns for the n-th job of the same kind
 # file tools confined to the repo, and no tool that runs commands.
 READ_TOOLS = "Read,Glob,Grep"
 EDIT_TOOLS = READ_TOOLS + ",Edit,Write"
-# Files that never reach a model: denied to the tools (a Read rule also covers Glob and
-# Grep) and left out of the diffs laststand puts into prompts.
+# Names that never reach a model: denied to the tools (a Read rule also covers Glob, Grep
+# and everything below a matching folder) and left out of the diffs put into prompts.
 SECRETS = ("**/.env*", "**/*.pem", "**/*.key")
 SECRET_RULES = ",".join(f"Read({glob})" for glob in SECRETS)
-NO_SECRETS = ("--", ".", *(f":(exclude,glob){glob}" for glob in SECRETS))
+NO_SECRETS = ("--", ".", *(f":(exclude,glob,icase){glob}{below}" for glob in SECRETS for below in ("", "/**")))
 
 RULES_WRITE = (
     "\n\nRules: stay strictly within this task. Be economical: read only what you need. "
@@ -212,10 +212,13 @@ def find_tool(name: str) -> str | None:
 
 
 def _git(root, *args: str):
-    """Raw git call. None when git itself cannot be run."""
+    """Raw git call. None when git itself cannot be run.
+    Hooks and signing are off: a hook could reject or rewrite a job's commit, or be a file
+    that a job has just edited, and signing can wait for a passphrase nobody will type."""
     exe = find_tool("git")
+    quiet = ("-c", f"core.hooksPath={HOME / 'no-hooks'}", "-c", "commit.gpgsign=false")
     try:
-        return exe and subprocess.run([exe, "-C", str(root), *args], capture_output=True,
+        return exe and subprocess.run([exe, "-C", str(root), *quiet, *args], capture_output=True,
                                       text=True, errors="replace")
     except OSError:
         return None
@@ -915,20 +918,22 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                     status = "failed: job left the work branch" + (
                         " (changes parked in git stash)" if changed and parked else "")
                 elif task.write:
+                    why = ""
                     if res.ok and changed:
                         git(root, "add", "-A", ":/")
-                        git(root, *ident, "commit", "-q", "-m", f"laststand: {task.title}")
+                        c = _git(root, *ident, "commit", "-q", "-m", f"laststand: {task.title}")
+                        why = " ".join(c.stderr.split())[:200] if c else "git not found"
                     moved = git(root, "rev-parse", "HEAD") != head  # also true if the agent committed
                     if not dirty_paths(root):
                         status += " (committed)" if moved else " (no changes)"
                     else:  # failed job or refused commit: park the changes, recoverable
-                        if res.ok and not moved:  # e.g. a pre-commit hook said no
-                            status = "failed: commit rejected"
+                        if res.ok and not moved:
+                            status = f"failed: git refused to commit: {why}"
                             gone = [t for t in pending.values() if t.write]
                             for t in gone:
                                 del pending[t.id]
                             held_back += [t.title for t in gone]
-                            notes.append("this repo rejects commits (hook?): remaining editing jobs dropped")
+                            notes.append("git refuses to commit here: remaining editing jobs dropped")
                         stuck = not park(f"laststand-parked-{task.id}")
                         status += " (could not park changes)" if stuck else " (changes parked in git stash)"
                 elif changed:  # a report job must never edit the repo
