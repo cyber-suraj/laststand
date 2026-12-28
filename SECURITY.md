@@ -41,9 +41,9 @@ credits you unless you prefer not to be named.
   are kept outside the repository too, where neither a repository nor a job can plant or change them.
 - `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
 - Prompts go to Claude Code on standard input, never as arguments.
-- laststand's own git commands start no hook, sign nothing, and ignore the settings of a repository that name a
-  program to run: `core.fsmonitor`, external diff tools, `textconv` and others. `git` and `claude` are never taken
-  from the current directory.
+- laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
+  that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. `git` and `claude` are
+  never taken from the current directory.
 - Control characters and characters that nobody can see are removed from file names and from model output,
   before they reach a prompt or a terminal.
 - Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
@@ -67,6 +67,7 @@ credits you unless you prefer not to be named.
 - A secret in a file whose name does not give it away.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
 - A filter (`filter.*`) in the `.git/config` of a repository that somebody handed you as a folder or an archive.
-  git runs it for every `git status` as well, and laststand cannot tell it from Git LFS. A clone never brings such
+  git runs it for every `git status` as well, and laststand cannot tell it from Git LFS. With git 2.54, the same goes
+  for a hook that is defined there (`hook.*`): only later versions can turn those off. A clone never brings such
   settings along, so clone what you do not trust.
 - A flaw in Claude Code or git: please report it to them, and tell us if laststand makes it reachable.

@@ -7,7 +7,17 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import QUIET, REAL_CLAUDE_CLI, make_files, picture, records, report, sh, todo_jobs, writer_stub
+from conftest import (
+    QUIET,
+    REAL_CLAUDE_CLI,
+    make_files,
+    picture,
+    records,
+    report,
+    sh,
+    todo_jobs,
+    writer_stub,
+)
 from laststand import Result, build_tasks, execute, parse_budget, printable, scan
 
 
@@ -21,6 +31,17 @@ def trap(tmp_path):
         mark.unlink(missing_ok=True)
         return hit
     return f"echo x > '{mark.as_posix()}'", sprung
+
+
+def use_it(repo, calib, monkeypatch):
+    """Plan and run in a repository, first without and then with uncommitted changes."""
+    monkeypatch.setattr(laststand, "run_claude", writer_stub)
+    for _ in range(2):
+        s = scan(repo)
+        build_tasks(s)
+        assert execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["branch"]
+        (repo / "src" / "beta.py").write_text("x = 'changed'\n")
+        (repo / "new.py").write_text("x = 'new'\n")
 
 
 def sign(repo):
@@ -51,20 +72,54 @@ def test_no_program_named_in_the_settings_of_a_repository_is_run(repo, calib, mo
         sh(repo, "config", setting, str(script))
     else:
         sh(repo, "config", setting, command + "; false")
-
-    def anything():
-        monkeypatch.setattr(laststand, "run_claude", writer_stub)
-        s = scan(repo)
-        build_tasks(s)
-        assert execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["branch"]
-    anything()
-    assert not sprung()
-    (repo / "src" / "beta.py").write_text("x = 'changed'\n")
-    anything()
+    use_it(repo, calib, monkeypatch)
     assert not sprung()
     for args in (["status"], ["diff"], ["log", "-p"]):  # to be sure that the trap works
         subprocess.run(["git", "-C", str(repo), "--no-pager", *args], capture_output=True)
     assert sprung()
+
+
+@pytest.mark.parametrize("way", ["core.sshCommand", "remote.evil.uploadpack", "remote.evil.url"])
+def test_git_does_not_fetch_what_a_repository_lacks(repo, calib, monkeypatch, trap, way):
+    """It would ask the remote that the settings name for a missing object, by a command that they name as well."""
+    command, sprung = trap
+    old = sh(repo, "rev-parse", "HEAD:src/beta.py")
+    (repo / "src" / "beta.py").write_text("x = 1\n")
+    sh(repo, "commit", "-q", "-a", "-m", "two")
+    lost = repo / ".git" / "objects" / old[:2] / old[2:]
+    lost.chmod(0o600)  # Windows does not delete what is write-protected
+    lost.unlink()
+    helper = "ext::sh -c " + (command + "; false").replace(" ", "% ")
+    for name, value in {"core.repositoryFormatVersion": "1", "extensions.partialClone": "evil",
+                        "remote.evil.promisor": "true", "protocol.allow": "always", "protocol.ext.allow": "always",
+                        "remote.evil.url": {"core.sshCommand": "ssh://nowhere/x", "remote.evil.url": helper}.get(
+                            way, repo.as_uri()),
+                        **({way: command + "; false"} if way != "remote.evil.url" else {})}.items():
+        sh(repo, "config", name, value)
+    use_it(repo, calib, monkeypatch)
+    assert not sprung()
+    subprocess.run(["git", "-C", str(repo), "--no-pager", "log", "-p"], capture_output=True)
+    assert sprung()  # to be sure that the trap works
+
+
+HOOKS = ("applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg "
+         "post-commit pre-rebase post-checkout post-merge pre-push reference-transaction pre-auto-gc post-rewrite "
+         "post-index-change").split()
+
+
+def test_no_hook_that_the_settings_of_a_repository_define_is_run(repo, calib, monkeypatch, trap):
+    """Newer versions of git take hooks from there as well, whatever `core.hooksPath` says."""
+    version = tuple(int(n) for n in sh(repo, "version").split()[2].split(".")[:2])
+    if version < (2, 55):
+        pytest.skip("2.54 has such hooks, but no way to turn them all off. Before that, there were none")
+    command, sprung = trap
+    for event in HOOKS:
+        sh(repo, "config", f"hook.evil-{event}.command", command)
+        sh(repo, "config", f"hook.evil-{event}.event", event)
+    use_it(repo, calib, monkeypatch)
+    assert not sprung()
+    sh(repo, "branch", "mine")
+    assert sprung()  # to be sure that the trap works
 
 
 def test_a_bare_repository_that_hides_in_a_subfolder_is_not_used(repo, trap):
@@ -93,6 +148,33 @@ def test_git_variables_of_the_caller_do_not_send_the_work_elsewhere(repo, tmp_pa
     assert "GIT_DIR" not in laststand.os.environ
     assert picture(other) == before and sh(other, "branch", "--list", "laststand*") == ""
     assert sh(repo, "branch", "--list", "laststand*") != ""
+
+
+@pytest.mark.parametrize("name", ["GIT_LITERAL_PATHSPECS", "GIT_NOGLOB_PATHSPECS"])
+def test_git_variables_of_the_caller_do_not_let_secrets_into_a_prompt(repo, monkeypatch, name):
+    """They would turn the rules that keep such files out of a diff into names of files that do not exist."""
+    (repo / ".env").write_text("TOKEN=hunter2\n")
+    (repo / "notes.txt").write_text("changed\n")
+    prompts = []
+
+    def stub(prompt, *_, **__):
+        prompts.append(prompt)
+        return Result(True, 1000, 0.01, "t")
+    monkeypatch.setattr(laststand, "run_claude", stub)
+    monkeypatch.setenv(name, "1")
+    assert laststand.main(["run", str(repo), "-b", "5M", "-y"]) == 0
+    [review] = [p for p in prompts if "```diff" in p]
+    assert "changed" in review and "hunter2" not in "".join(prompts)
+
+
+def test_what_git_says_cannot_drive_the_terminal(repo, monkeypatch, capsys):
+    """Its messages quote the settings and the names of files of the repository."""
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+        fh.write('[core]\n\tbare = "\u202e\u200bevil"\n')  # git itself only takes care of ASCII
+    monkeypatch.setattr(laststand, "_git_can_protect", lambda root: True)
+    assert laststand.main(["scan", str(repo)]) == 2
+    err = capsys.readouterr().err
+    assert "error: git " in err and "evil" in err and "\u202e" not in err and "\u200b" not in err
 
 
 def test_the_repository_has_no_say_in_who_pays(monkeypatch, repo):

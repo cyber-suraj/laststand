@@ -314,20 +314,32 @@ def find_tool(name: str) -> str | None:
 
 # For every git call. No program that a repository names in its settings may run, nothing may wait for somebody
 # to type a passphrase, and git must not get in the way of the user, who may be using it here at the same time.
+# Hooks are off as well: one could reject or rewrite a job's commit, or be a file that a job has just edited.
+HOOKS = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-checkout", "post-index-change",
+         "reference-transaction", "pre-auto-gc")  # all that the commands used here could set off
 GIT_SETTINGS = {"core.fsmonitor": "false", "safe.bareRepository": "explicit", "log.showSignature": "false",
-                "commit.gpgSign": "false", "maintenance.auto": "false", "core.quotePath": "false"}
+                "commit.gpgSign": "false", "maintenance.auto": "false", "core.quotePath": "false",
+                # A job's work must get into a commit. These two can make git refuse it, or refuse to start over.
+                "core.safecrlf": "false", "submodule.recurse": "false",
+                **{f"hook.{event}.enabled": "false" for event in HOOKS}}  # those in the settings, since git 2.55
+# git must not fetch an object that is missing either: the settings also say by which command it would do that.
+GIT_OFFLINE = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}  # the first since git 2.45
+# Set if a git hook or `git rebase --exec` has started us: they would send all work to that repository, or
+# change what the rules that keep secrets out of a prompt mean.
+GIT_CALLER = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE",
+              "GIT_PREFIX", "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
+              "GIT_ICASE_PATHSPECS")
 # A diff must not go through the user's own viewers either: some of them decrypt.
 PLAIN_DIFF = ("--no-ext-diff", "--no-textconv", "--submodule=short", "--no-color")
 DIFF_LIMIT = 200_000  # characters of a diff that go into a prompt
 
 
 def _git_call(root, args, env) -> dict:
-    """The arguments for subprocess. Hooks are off, too: one could reject or rewrite a job's commit, or be a
-    file that a job has just edited."""
+    """The arguments for subprocess."""
     settings = {**GIT_SETTINGS, "core.hooksPath": HOME / "no-hooks"}
-    return dict(args=[find_tool("git") or "git", "-C", str(root), "--no-optional-locks",
+    return dict(args=[find_tool("git"), "-C", str(root), "--no-optional-locks",
                       *(x for name, value in settings.items() for x in ("-c", f"{name}={value}")), *args],
-                env={**os.environ, **env}, encoding="utf-8", errors="replace")
+                env={**os.environ, **GIT_OFFLINE, **env}, encoding="utf-8", errors="replace")
 
 
 def _git(root, *args: str, **env):
@@ -348,13 +360,17 @@ def git_top(root, limit: int, *args: str, **env) -> str:
     return text
 
 
+def git_failed(name: str, p) -> RuntimeError:
+    """What git said about it, which can quote the settings and the file names of a repository."""
+    return RuntimeError(f"git {name} failed: {' '.join(printable(p.stderr).split())[:300] if p else 'git not found'}")
+
+
 def git(root, *args: str, check: bool = False, **env) -> str:
     """Stripped stdout of a git command, '' on failure (or RuntimeError with check)."""
     p = _git(root, *args, **env)
     if p is None or p.returncode:
         if check:
-            name = next(a for a in args if not a.startswith("-") and "=" not in a)
-            raise RuntimeError(f"git {name} failed: {' '.join(p.stderr.split())[:300] if p else 'git not found'}")
+            raise git_failed(next(a for a in args if not a.startswith("-") and "=" not in a), p)
         return ""
     return p.stdout.strip()
 
@@ -367,16 +383,11 @@ def shows_new_files(root) -> bool:
 
 def dirty_paths(root) -> list[str]:
     """Changed and new files of the whole repository. Submodules do not count: no job gets to see them."""
-    p = _git(root, "status", "--porcelain", "-z", "--ignore-submodules=all",
+    p = _git(root, "status", "--porcelain", "-z", "--no-renames", "--ignore-submodules=all",
              f"--untracked-files={'all' if shows_new_files(root) else 'no'}")
     if p is None or p.returncode:  # not knowing is not the same as clean
-        raise RuntimeError(f"git status failed: {' '.join(p.stderr.split())[:300] if p else 'git not found'}")
-    out, entries = [], iter(p.stdout.split("\0"))
-    for entry in filter(None, entries):
-        out.append(entry[3:])
-        if "R" in entry[:2] or "C" in entry[:2]:  # rename or copy: the next field is the old name
-            out.append(next(entries, ""))
-    return out
+        raise git_failed("status", p)
+    return [entry[3:] for entry in p.stdout.split("\0") if entry]
 
 
 # ----------------------------------------------------------------- scan (0 tokens)
@@ -1467,9 +1478,8 @@ def main(argv=None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
 
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-                 "GIT_NAMESPACE", "GIT_PREFIX"):
-        os.environ.pop(name, None)  # set if a git hook started us, and would send all work to that repository
+    for name in GIT_CALLER:
+        os.environ.pop(name, None)
 
     root = Path(args.repo).resolve()
     if not root.is_dir():

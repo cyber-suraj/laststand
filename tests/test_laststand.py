@@ -852,7 +852,7 @@ def test_project_inside_a_parent_repo_that_ignores_it(tmp_path):
 def test_both_names_of_a_renamed_file_count_as_changed(repo):
     (repo / "src" / "alpha.py").rename(repo / "src" / "moved.py")
     sh(repo, "add", "-N", "src/moved.py")
-    assert laststand.dirty_paths(repo) == ["src/moved.py", "src/alpha.py"]
+    assert sorted(laststand.dirty_paths(repo)) == ["src/alpha.py", "src/moved.py"]
 
 
 @pytest.mark.parametrize("path,expected", [

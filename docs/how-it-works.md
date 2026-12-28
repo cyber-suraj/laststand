@@ -106,6 +106,8 @@ per repository; a second one is refused.
 - Files that the repository ignores are in neither of them. If a job writes one, its status names it.
 - The review job starts from your commit instead of the run's. If you have uncommitted changes, their diff is part
   of its prompt, including new files.
+- A sparse checkout is sparse in the copy as well. In a partial clone git is not allowed to fetch what is missing, so
+  the review of recent commits covers less, or is not offered.
 
 At the end the worktree is removed. If laststand itself is killed, or on Windows the window is closed, it cannot
 clean up any more. The session it had started goes on until it is done, or until Claude Code stops it at its cap
