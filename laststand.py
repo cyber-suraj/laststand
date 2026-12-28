@@ -911,11 +911,11 @@ class Past:
             with contextlib.suppress(Exception):  # it is not a whole one, or not one of ours. The others still count
                 r = json.loads(file.read_text(encoding="utf-8"))
                 r.update(began=int(r["began"]), day=time.strftime("%Y-%m-%d", time.localtime(r["began"])))
-                count[r["folder"]] = count.get(r["folder"], 0) + bool(r["jobs"] and not r["mock"])
-                if (r["jobs"] and not r["mock"] and count[r["folder"]] <= RUNS
-                        and re.fullmatch(r"(laststand[/-][\d-]+)?", r["branch"])
-                        and all(re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip"))):
-                    runs.append(r)
+                if r["jobs"] and not r["mock"]:
+                    count[r["folder"]] = count.get(r["folder"], 0) + 1
+                    if (count[r["folder"]] <= RUNS and re.fullmatch(r"(laststand[/-][\d-]+)?", r["branch"])
+                            and all(re.fullmatch("[0-9a-f]{40,64}", r[name]) for name in ("base", "tip"))):
+                        runs.append(r)
         if not runs:
             return
         refs = git(s.root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes").splitlines()
@@ -939,7 +939,7 @@ class Past:
     def learn(self, r: dict, arrived: dict | None, there: bool) -> None:
         """From the record of a run. `arrived` has all versions of files that commits have left since, in all branches
         but those of laststand: path -> blobs. None: git cannot tell. `there`: the branch of this run still is."""
-        r["versions"] = {path: {blob} for path, blob in r["left"].items()}  # those that the run has left itself
+        r["versions"] = {}  # those that the run has made itself
         for j in r["jobs"]:
             for path, blob in j["files"].items():
                 r["versions"].setdefault(path, set()).add(blob)
@@ -991,7 +991,7 @@ class Past:
                 return f"waits for your review on {run['branch']}"
             if self.little(run, about):
                 return f"done on {run['day']}, and little has changed since"
-        branch = self.waiting.get(self.here + file) if file else ""
+        branch = self.waiting.get(self.here + file)
         return f"{branch} has changed the same file, and waits for your review" if branch else ""
 
     def little(self, run: dict, about: dict) -> bool:

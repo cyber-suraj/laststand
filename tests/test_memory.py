@@ -283,6 +283,14 @@ def test_the_readme_and_the_workflow_wait_like_any_other_file(shop, calib, monke
     assert {t.kind for t in offered(shop)[0].values()} & {"docs", "ci", "security"} == kinds
 
 
+def test_a_readme_can_have_another_name(shop, calib, monkeypatch):
+    sh(shop, "mv", "README.md", "README.rst")
+    commit(shop)
+    Team(monkeypatch, work=lambda folder, *_: write(folder, "README.rst", "from a job of the user's\n"))
+    run(shop, calib, [t for t in build_tasks(scan(shop), custom_write=["do it"]) if t.kind == "custom"])
+    assert "docs" not in {t.kind for t in offered(shop)[0].values()}
+
+
 def review(root):
     [job] = [t for t in offered(root)[0].values() if t.kind == "review"] or [None]
     return job
@@ -328,6 +336,16 @@ def test_what_a_run_has_made_and_reviewed_itself_is_not_new(shop, calib, monkeyp
     sh(shop, "merge", "-q", "--no-edit", r["branch"])
     sh(shop, "branch", "-D", r["branch"])
     assert "mine.txt" in review(shop).prompt and "laststand: Resolve" not in review(shop).prompt
+
+
+def test_new_commits_are_known_even_if_git_has_forgotten_those_of_the_run(shop, calib, monkeypatch):
+    r = do(shop, calib, monkeypatch, "todo", "review")
+    sh(shop, "branch", "-D", r["branch"])
+    sh(shop, "reflog", "expire", "--expire=now", "--all")
+    sh(shop, "gc", "-q", "--prune=now")
+    write(shop, "mine.txt", "new\n")
+    commit(shop)
+    assert review(shop).title == "Review 1 new commit"
 
 
 def test_if_the_history_was_rewritten_the_last_commits_are_reviewed(shop, calib, monkeypatch):
@@ -778,8 +796,18 @@ def test_all_runs_that_count_are_looked_at_from_their_beginning(shop, calib, mon
     sh(shop, "branch", "-D", first["branch"])
     second = do(shop, calib, monkeypatch, "security")
     file = laststand.state_dir(shop) / f"run-{second['stamp']}.json"
-    file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "began": time.time() + 1000}), "utf-8")
+    file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "began": time.time() + 200_000}), "utf-8")
     assert [good for *_, good in Past(scan(shop)).fared] == [True] * 3
+
+
+def test_if_git_has_forgotten_where_a_run_began_nobody_is_judged(shop, calib, monkeypatch):
+    """What was there before the run would pass for something that has come later."""
+    r = do(shop, calib, monkeypatch, "todo")
+    sh(shop, "branch", "-D", r["branch"])
+    assert [good for *_, good in Past(scan(shop)).fared] == [False] * 3
+    file = laststand.state_dir(shop) / f"run-{r['stamp']}.json"
+    file.write_text(json.dumps({**json.loads(file.read_text("utf-8")), "base": "1" * 40}), "utf-8")
+    assert not Past(scan(shop)).fared
 
 
 def test_settings_that_change_how_git_names_files_change_nothing(shop, calib, monkeypatch):
