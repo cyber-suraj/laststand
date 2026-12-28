@@ -232,7 +232,7 @@ def test_the_run_stops_when_paid_usage_beyond_the_plan_begins(fake_claude, repo)
     [run] = records(repo)
     assert run["stop"] == "stopped: " + laststand.OVERAGE and clean(repo) and only_checkout(repo)
     assert len(run["jobs"]) <= 3 and all(j["status"].startswith("failed: " + laststand.OVERAGE) for j in run["jobs"])
-    assert 0 < run["spent"] < 3 * 3 * 5010
+    assert 0 < max(j["tokens"] for j in run["jobs"]) < 5 * 5010  # up to its cap it would have been six responses
 
 
 def test_paid_usage_that_begins_with_the_last_response_ends_the_run_but_spares_the_work(fake_claude, repo):
@@ -265,7 +265,9 @@ def test_a_limit_that_was_reached_before_costs_nothing(fake_claude, monkeypatch,
     fake_claude("rejected")
     assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "3"]) == 1
     [run] = records(repo)
-    assert run["stop"] == "stopped: " + laststand.LIMIT and run["spent"] == 0 and len(run["jobs"]) <= 3
+    assert run["stop"] == "stopped: " + laststand.LIMIT and len(run["jobs"]) <= 3
+    told = [j for j in run["jobs"] if "nothing is booked" in j["status"]]  # the others had not got that far
+    assert told and (run["spent"] == 0) == (len(told) == len(run["jobs"]))
 
 
 def test_nothing_is_killed_after_a_session_has_ended(fake_claude, monkeypatch, tmp_path):

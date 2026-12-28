@@ -14,20 +14,21 @@ from laststand import WINDOWS, Result, Task, build_tasks, execute, parse_budget,
 
 
 class Team:
-    """Plays every session, and notes which ones are at work together. The first `size` of them wait for each
-    other, so that they are for sure. `work(folder, prompt, live)` does a job; None means that it went well."""
+    """Plays every session, and notes which ones are at work together. `size` of them wait for each other, from
+    number `start` on, so that they are for sure: no test may depend on how fast git is.
+    `work(folder, prompt, live)` does a job; None means that it went well."""
 
-    def __init__(self, monkeypatch, size=1, work=None, pause=0.0):
+    def __init__(self, monkeypatch, size=1, work=None, pause=0.0, start=1):
         self.work, self.pause, self.present, self.together = work, pause, set(), []
-        self.lock, self.meeting = threading.Lock(), threading.Barrier(size)
+        self.lock, self.meeting, self.start = threading.Lock(), threading.Barrier(size), start
         monkeypatch.setattr(laststand, "run_claude", self.session)
 
     def session(self, prompt, cwd, model, write, max_usd, timeout, live, **_):
         with self.lock:
             self.present.add(prompt)
             self.together.append(set(self.present))
-            early = len(self.together) <= self.meeting.parties
-        if early:
+            meets = 0 <= len(self.together) - self.start < self.meeting.parties
+        if meets:
             self.meeting.wait(20)
         time.sleep(self.pause)
         try:
@@ -71,7 +72,7 @@ def test_as_many_jobs_are_at_work_as_allowed(repo, calib, monkeypatch, workers):
 
 
 def test_two_editing_jobs_never_work_on_the_same_file(repo, calib, monkeypatch):
-    team, tasks = Team(monkeypatch, pause=0.1), build_tasks(scan(repo))
+    team, tasks = Team(monkeypatch, 2, pause=0.1), build_tasks(scan(repo))
     run(repo, calib, tasks, 4)
     about = {t.prompt: t.file for t in tasks if t.write}
     assert sorted(about.values()).count("src/alpha.py") == 3  # its tests, its TODOs, a bug hunt
@@ -105,7 +106,7 @@ def test_the_first_tests_of_a_repository_are_the_work_of_one_job(repo, calib, mo
         sh(repo, "rm", "-q", "-r", "tests")
         sh(repo, "commit", "-q", "-m", "no tests")
     tasks = [Task(f"tests-{f}", "tests", f, f, 1000, write=True, file=f) for f in "abcd"]
-    team = Team(monkeypatch, 3 if has_tests else 1, pause=0.2)
+    team = Team(monkeypatch, 3, pause=0.2, start=1 if has_tests else 2)
     run(repo, calib, tasks, 3)
     assert len(team.together[1]) == (2 if has_tests else 1) and team.peak == 3
 
@@ -525,7 +526,7 @@ def test_every_line_says_which_job_it_is_about(repo, calib, monkeypatch):
 
     def job(folder, prompt, live):
         live.doing = f"Read {prompt}"
-        time.sleep(1.5)
+        assert until(lambda: any(f"last step: Read {prompt}" in line for line in said))
     Team(monkeypatch, 2, job)
     run(repo, calib, reports(2), 2, say=lambda text="": said.append(text))
     for n in (1, 2):
