@@ -55,8 +55,9 @@ A run does not buy what an earlier one has already done. A job is not offered ag
   line of a manifest has changed. What the run itself has changed does not count.
 
 The second rule also goes for work that you have thrown away, since it would probably come out the same. Jobs that have
-failed or were parked are offered again, and so is everything that you ask for with `--task` or `--write-task`. The
-review of recent commits only covers those that are new.
+failed or were parked are offered again, and so is everything that you ask for with `--task` or `--write-task`. What
+`--smart` proposes is not compared with earlier runs either. The review of recent commits only covers those that are
+new.
 
 `laststand scan` lists what is not offered, with the reason. `plan` and `run` say how much that is. `--again` offers
 everything.
