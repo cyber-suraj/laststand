@@ -26,7 +26,9 @@ Author: **d3vn0mi**
 5. **Execute and re-plan.** Runs the best value-per-cost job first, reads the
    real spend from Claude's JSON result, updates the budget and the estimates,
    and solves the knapsack again for what is left. Stops at the budget, the
-   deadline, or when nothing affordable remains.
+   deadline, or when nothing affordable remains. Only jobs listed in the plan
+   you approved can run; in burn mode that includes a standby list for money
+   left over when jobs cost less than planned.
 6. **Learn.** Every real run is appended to `~/.laststand/history.jsonl`. Later
    plans correct the token estimate per job kind (one real job already
    corrects every kind) and use the real $/token per model instead of the
@@ -57,7 +59,7 @@ laststand run  . -b 300k -t "Research rate-limiting strategies for our API and r
 | `-b, --budget` | `2M`, `500k` = tokens. `$5`, `5usd` = dollars. |
 | `-g, --goal` | Free text. Jobs whose kind matches it are worth up to 3x more. |
 | `--mode burn` | Default. Budget is expiring: use all of it (5% reserve), and widen the job pool until it can soak the budget up. |
-| `--mode conserve` | Running low: 20% reserve, and only the top half of jobs by value per cost (plus every job you asked for explicitly). The shortlist is fixed before the first job. |
+| `--mode conserve` | Running low: 20% reserve, only the jobs and model tiers with above-median value per cost (plus every job you asked for explicitly), and no standby jobs. |
 | `--models` | Allowed tiers, default `haiku,sonnet,opus`. |
 | `-t, --task` | Extra read-only job; the answer is saved as a report. Repeatable. |
 | `-w, --write-task` | Extra job that may edit the repo. Repeatable. |

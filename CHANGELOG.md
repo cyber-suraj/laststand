@@ -21,11 +21,14 @@ settled.
   instead of 37.5k. This needs Claude Code 2.1.248 or later.
 - Editing jobs are told to follow the repository's `CLAUDE.md`, `AGENTS.md` or `CONTRIBUTING.md`.
 - Token estimates start from measurements of isolated sessions.
+- Only jobs listed in the plan you approve can run. In burn mode the plan adds a standby list, used when
+  jobs cost less than planned.
 
 ### Fixed
 
 - An API outage, a usage limit, a missing CLI or a rejected login stops the run at once, books no spend
   that did not happen, and says why. It used to fail every remaining job and charge each one's estimate.
+- `--mode conserve` is frugal again: it ran every job on the most expensive model.
 - `laststand run` exits non-zero when nothing was delivered or the run was cut short.
 - Commits no longer go through the repository's hooks or commit signing. One rejecting hook used to drop
   every editing job. Your hooks and CI run when you merge the work branch.

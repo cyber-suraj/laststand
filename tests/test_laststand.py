@@ -13,7 +13,7 @@ import pytest
 
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                       goal_affinity, knapsack, parse_budget, parse_claude_json, parse_duration,
-                      price, roi_floor, scan)
+                      price, scan)
 
 SAMPLE = {"type": "result", "subtype": "success", "is_error": False, "result": "OK",
           "total_cost_usd": 0.0076,
@@ -165,11 +165,9 @@ def test_knapsack_empty_and_zero_capacity():
     assert [o.cost for _, o in knapsack([t], 10)] == [10.0]
 
 
-def test_knapsack_orders_by_roi_and_respects_floor():
+def test_knapsack_orders_by_value_per_cost():
     a, b = mk(0, [(100, 10)]), mk(1, [(100, 90)])
-    picks = knapsack([a, b], 1000)
-    assert [t.id for t, _ in picks] == ["t1", "t0"]
-    assert [t.id for t, _ in knapsack([a, b], 1000, floor=0.5)] == ["t1"]
+    assert [t.id for t, _ in knapsack([a, b], 1000)] == ["t1", "t0"]
 
 
 def test_knapsack_prefers_better_option_when_it_fits():
@@ -238,16 +236,63 @@ def test_price_score_replaces_goal_match_on_the_same_scale(calib):
     assert t.value == pytest.approx(40 * 3 * 0.12)  # base value x (3 * score / 100)
 
 
-def test_conserve_buys_subset(calib):
+ALL = ["haiku", "sonnet", "opus"]
+
+
+def test_burn_allows_every_job_on_every_tier(calib):
+    ts = [T(k, k) for k in ("tests", "todo", "docs")]
+    price(ts, "", Budget("usd", 5), ALL, calib)
+    assert laststand.allowed_tiers(ts, "burn") == {t.id: set(ALL) for t in ts}
+
+
+def test_conserve_allows_only_good_value_and_cheap_tiers(calib):
     ts = [T(k, k) for k in ("tests", "todo", "bughunt", "refactor", "docs", "ci")]
-    price(ts, "", Budget("tokens", 1e9), ["opus"], calib)
-    assert roi_floor(ts, "burn") == 0.0
-    floor = roi_floor(ts, "conserve")
-    assert floor > 0
-    burn, cons = knapsack(ts, 1e9), knapsack(ts, 1e9, floor)
-    assert len(burn) == 6
-    assert 0 < len(cons) < 6
-    assert all(o.roi >= floor for _, o in cons)
+    price(ts, "", Budget("usd", 5), ALL, calib)
+    allowed = laststand.allowed_tiers(ts, "conserve")
+    assert 0 < len(allowed) < 6
+    assert all(tiers == {"haiku"} for tiers in allowed.values())  # 20x the price never buys 20x the value
+
+
+def test_conserve_keeps_the_best_value_tier_of_a_job_the_user_asked_for(calib):
+    cheap, asked = T("ci", "a", target=100), T("custom", "b", target=900_000)
+    asked.pinned = True
+    price([cheap, asked], "", Budget("usd", 50), ALL, calib)
+    assert laststand.allowed_tiers([cheap, asked], "conserve")["b"] == {"haiku"}
+
+
+def run_mock_main(repo, capsys, *flags):
+    """Plan and mock-run through the command line; returns (jobs shown as approved, jobs that ran)."""
+    for old in (repo / ".laststand").glob("run-*.json"):
+        old.unlink()
+    assert laststand.main(["run", str(repo), "--executor", "mock", "-y", *flags]) == 0
+    out = capsys.readouterr().out
+    run = json.loads(next((repo / ".laststand").glob("run-*.json")).read_text())
+    return out, run
+
+
+def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
+    _, burn = run_mock_main(repo, capsys, "-b", "$20")
+    _, conserve = run_mock_main(repo, capsys, "-b", "$20", "--mode", "conserve")
+    assert {j["model"] for j in burn["jobs"]} == {"opus"}  # plenty of money: quality wins
+    assert {j["model"] for j in conserve["jobs"]} == {"haiku"}
+    assert conserve["spent"] < burn["spent"] / 20 and 0 < len(conserve["jobs"]) < len(burn["jobs"])
+
+
+@pytest.mark.parametrize("budget", ["40k", "60k", "$0.01"])
+def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget):
+    """Jobs turn out ten times cheaper than planned: the money left over may only go to listed jobs."""
+    monkeypatch.setattr(laststand, "run_mock", lambda task, opt: Result(True, opt.tokens // 10, opt.usd / 10, "t"))
+    out, run = run_mock_main(repo, capsys, "-b", budget)
+    planned = out.split("plan:")[0]
+    standby = out.split("standby, only")[1].split("\n\n")[0]
+    ran = [j["title"] for j in run["jobs"]]
+    assert ran and all(title[:45] in planned or title in standby for title in ran)
+    assert any(title in standby for title in ran)  # and the standby list is what keeps the money working
+
+
+def test_conserve_has_no_standby(repo, capsys):
+    out, run = run_mock_main(repo, capsys, "-b", "150k", "--mode", "conserve")
+    assert "standby, only" not in out and all(j["title"][:45] in out.split("plan:")[0] for j in run["jobs"])
 
 
 # ------------------------------------------------------------ scan + tasks
@@ -674,7 +719,7 @@ def test_conserve_never_widens_while_executing(tmp_path, calib):
     tasks = build_tasks(s)
     b = parse_budget("50M")
     price(tasks, "", b, ["opus"], calib)
-    allowed = {t.id for t in laststand.shortlist(tasks, "conserve")}
+    allowed = set(laststand.allowed_tiers(tasks, "conserve"))
     r = execute(s, tasks, b, calib, "", ["opus"], mode="conserve", executor="mock", **QUIET)
     ran = {j["id"] for j in r["jobs"]}
     assert ran and ran <= allowed and len(ran) < len(tasks)
@@ -685,7 +730,8 @@ def test_conserve_always_keeps_jobs_the_user_asked_for(plain, calib):
     s = scan(plain)
     tasks = build_tasks(s, custom=["Research something expensive and low value"])
     price(tasks, "", parse_budget("5M"), ["opus"], calib)
-    assert any(t.kind == "custom" for t in laststand.shortlist(tasks, "conserve"))
+    allowed = laststand.allowed_tiers(tasks, "conserve")
+    assert any(t.kind == "custom" and t.id in allowed for t in tasks)
 
 
 def test_oracle_cannot_smuggle_editing_jobs_into_an_unprotected_tree(plain, monkeypatch):
@@ -943,7 +989,7 @@ def test_conserve_does_not_exempt_oracle_extras(plain, calib):
     tasks = build_tasks(s, custom=["user job"])
     tasks.append(Task("custom-zz", "custom", "Low value extra", "p", score=1.0, est_override=400_000))
     price(tasks, "", parse_budget("2M"), ["haiku"], calib)
-    ids = {t.id for t in laststand.shortlist(tasks, "conserve")}
+    ids = set(laststand.allowed_tiers(tasks, "conserve"))
     assert "custom-zz" not in ids and any(t.pinned and t.id in ids for t in tasks)
 
 

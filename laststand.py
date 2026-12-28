@@ -578,24 +578,29 @@ def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibrati
             t.options.append(Option(m, usd if budget.unit == "usd" else float(tok), tok, usd, val))
 
 
-def _best_roi(t: Task) -> float:
-    return max((o.roi for o in t.options if o.value > 0), default=0.0)
+def allowed_tiers(tasks: list, mode: str) -> dict:
+    """What the mode may buy: job id -> model tiers. Decided once, before the first job, so that
+    re-planning cannot widen it. burn: every tier of every job. conserve: the tiers whose value
+    per cost reaches the median job's best one, and at least one tier for a job the user asked for."""
+    if mode != "conserve":
+        return {t.id: {o.model for o in t.options} for t in tasks}
+    best = {t.id: max(t.options, key=lambda o: o.roi) for t in tasks if t.options}
+    floor = statistics.median([o.roi for o in best.values() if o.roi > 0] or [0.0])
+    allowed = {t.id: {o.model for o in t.options if o.value > 0 and o.roi >= floor} for t in tasks}
+    for t in tasks:
+        if t.pinned and not allowed[t.id] and t.id in best:
+            allowed[t.id] = {best[t.id].model}
+    return {tid: tiers for tid, tiers in allowed.items() if tiers}
 
 
-def roi_floor(tasks: list, mode: str) -> float:
-    """conserve: the median over jobs of each job's best value-per-cost. burn: 0."""
-    best = [r for r in map(_best_roi, tasks) if r > 0]
-    return statistics.median(best) if mode == "conserve" and best else 0.0
+def best_plan(tasks: list, capacity: float, allowed: dict) -> list:
+    """The most valuable set of allowed (job, tier) pairs that fits, best value per cost first."""
+    for t in tasks:
+        t.options = [o for o in t.options if o.model in allowed.get(t.id, ())]
+    return knapsack([t for t in tasks if t.options], capacity)
 
 
-def shortlist(tasks: list, mode: str) -> list:
-    """Jobs the mode allows. burn: all of them. conserve: the top half by best
-    value-per-cost, plus every job the user asked for explicitly."""
-    floor = roi_floor(tasks, mode)
-    return [t for t in tasks if t.pinned or _best_roi(t) >= floor]
-
-
-def knapsack(tasks: list, capacity: float, floor: float = 0.0, buckets: int = 2000) -> list:
+def knapsack(tasks: list, capacity: float, buckets: int = 2000) -> list:
     """Multiple-choice 0/1 knapsack. Pick at most one (model) option per task so
     that total value is maximal and total cost <= capacity.
     Returns [(task, option)] ordered best value-per-cost first."""
@@ -611,7 +616,7 @@ def knapsack(tasks: list, capacity: float, floor: float = 0.0, buckets: int = 20
     for t in tasks:
         new, ch = best[:], [-1] * (buckets + 1)
         for oi, o in enumerate(t.options):
-            if o.value <= 0 or o.roi < floor:
+            if o.value <= 0:
                 continue
             w = weight(o)
             for b in range(w, buckets + 1):
@@ -798,8 +803,9 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 
 def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: str, models: list,
             mode: str = "burn", executor: str = "claude", deadline: float | None = None,
-            task_timeout: float = 900, say=print) -> dict:
-    """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan."""
+            task_timeout: float = 900, say=print, approved: dict | None = None) -> dict:
+    """Receding-horizon loop: plan -> run the best value-per-cost job -> measure -> re-plan.
+    `approved` (job id -> model tiers) is what the user saw and agreed to. Nothing else runs."""
     root = Path(s.root)
     state = root / STATE_DIR
     (state / "out").mkdir(parents=True, exist_ok=True)
@@ -845,7 +851,8 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
         return not dirty_paths(root)
 
     price(tasks, goal, budget, models, calib)
-    pending = {t.id: t for t in shortlist(tasks, mode)}  # fixed once: re-plans cannot widen it
+    allowed = allowed_tiers(tasks, mode) if approved is None else approved
+    pending = {t.id: t for t in tasks if t.id in allowed}
     held_back = [t.title for t in tasks if t.id not in pending]
     done_per_kind: dict = {}
     log: list = []
@@ -862,7 +869,7 @@ def execute(s: RepoScan, tasks: list, budget: Budget, calib: Calibration, goal: 
                     break
             todo = list(pending.values())
             price(todo, goal, budget, models, calib, done_per_kind)
-            picks = knapsack(todo, budget.left - reserve)
+            picks = best_plan(todo, budget.left - reserve, allowed)
             if not picks:
                 stop = "nothing left that fits the remaining budget"
                 break
@@ -1009,7 +1016,7 @@ def render_report(r: dict, budget: Budget) -> str:
 
 # ----------------------------------------------------------------- CLI
 
-def show_plan(picks: list, tasks: list, budget: Budget, capacity: float) -> None:
+def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float) -> None:
     per = "value/$" if budget.unit == "usd" else "value/100k"
     scale = 1 if budget.unit == "usd" else 1e5
     print(f"{'#':>2}  {'job':<46} {'model':<7}{'est tok':>9}{'est $':>8}{'value':>7}{per:>12}")
@@ -1017,13 +1024,20 @@ def show_plan(picks: list, tasks: list, budget: Budget, capacity: float) -> None
         print(f"{i:>2}  {t.title[:45]:<46} {o.model:<7}{human(o.tokens):>9}{o.usd:>8.3f}"
               f"{o.value:>7.0f}{o.roi * scale:>12.1f}")
     used = sum(o.cost for _, o in picks)
-    chosen = {t.id for t, _ in picks}
-    left_out = [t.title for t in tasks if t.id not in chosen]
+    listed = {t.id for t, _ in picks + standby}
+    left_out = [t.title for t in tasks if t.id not in listed]
     print(f"\nplan: {len(picks)} of {len(tasks)} jobs | uses {budget.fmt(used)} of "
           f"{budget.fmt(capacity)} spendable ({used / capacity if capacity > 0 else 0:.0%}) | "
           f"expected value {sum(o.value for _, o in picks):.0f}")
+    if standby:
+        print("\nstandby, only if the jobs above cost less than planned:")
+        for t, o in standby:
+            print(f"  {t.title} ({o.model}, {human(o.tokens)} tok)")
+        print()
     if left_out:
         print("left out: " + "; ".join(left_out[:6]) + (" ..." if len(left_out) > 6 else ""))
+    print("After each job the rest is planned again with the real spend: jobs can move, be skipped or change "
+          "model.\nA job that is not listed here never runs.")
     for t in tasks:
         if t.proposed_by:  # nobody has read this prompt yet: show all of it before it can be approved
             print(f"\nproposed by {t.proposed_by} [{'edit' if t.write else 'read'}] {t.title}\n{t.prompt}")
@@ -1121,11 +1135,15 @@ def main(argv=None) -> int:
         print("note: goal matched no built-in job kind; values are generic. Try --smart.")
     price(tasks, args.goal, budget, models, calib)
     capacity = budget.left - budget.total * RESERVE[args.mode]
-    picks = knapsack(shortlist(tasks, args.mode), capacity)
+    allowed = allowed_tiers(tasks, args.mode)
+    picks = best_plan(tasks, capacity, allowed)
+    chosen = {t.id for t, _ in picks}
+    standby = [] if args.mode == "conserve" else best_plan(
+        [t for t in tasks if t.id not in chosen], capacity, allowed)
     print(f"budget {budget.fmt(budget.total)} | mode {args.mode} | "
           f"reserve {RESERVE[args.mode]:.0%} | goal: {args.goal or '(repo health)'}")
     print(f"paid by: {payer or 'nobody yet: ' + problem}\n")
-    show_plan(picks, tasks, budget, capacity)
+    show_plan(picks, standby, tasks, budget, capacity)
     used = sum(o.cost for _, o in picks)
     if args.mode == "burn" and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. "
@@ -1144,7 +1162,8 @@ def main(argv=None) -> int:
     try:
         r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
                     deadline=time.time() + deadline_s if deadline_s is not None else None,
-                    task_timeout=task_timeout)
+                    task_timeout=task_timeout,
+                    approved={t.id: allowed[t.id] for t, _ in picks + standby})
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
