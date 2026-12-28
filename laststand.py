@@ -1277,6 +1277,10 @@ class Worktree:
         folder called `LIB`. A hostile repository can have both, and then `LIB/x` can be any file of the user's."""
         return path.resolve().is_relative_to(self.path.resolve())
 
+    def has(self, path: Path) -> bool:
+        """Whether this is a file of the copy. A link to one of the user's is not."""
+        return path.is_file() and self.inside(path)
+
     def submodules(self) -> list:
         """Their folders. They are empty here, and git looks into none of them, neither to commit what is new nor to
         clean it up."""
@@ -1354,7 +1358,7 @@ class Worktree:
         names += self.git(*plain, "ls-files", "-mo", "-z").split("\0")  # ignored, or refused just now
         # On a full disk git writes half a patch and says nothing. submodules() then fails, as it has to print a list.
         names += [str(f.relative_to(self.path)) for folder in self.submodules() for f in folder.rglob("*")]
-        files = [Path(name) for name in names if (self.path / name).is_file() and self.inside(self.path / name)]
+        files = [Path(name) for name in names if self.has(self.path / name)]
         for file in files:
             (place / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.path / file, place / file, follow_symlinks=False)
@@ -1456,7 +1460,7 @@ class Bench:
             self.furnish()
         self.spoilt = not broken
         for path in broken:
-            if path.is_file() and self.copy.inside(path):
+            if self.copy.has(path):
                 path.write_text(BROKEN.get(path.suffix.lower(), BROKEN[""]), encoding="utf-8")
         began = time.monotonic()
         with scratch_file() as out:  # not a pipe: a server that a test has left behind would keep that open
@@ -1846,7 +1850,7 @@ class Run:
             return f", but look at its changes to {some(judges)}: they decide what the tests say"
         code = [path for path, _ in changed if can_break(path)]
         code = [path for path in code if not is_test_path(path)] or code
-        if broken := tuple(copy.path / path for path in code if (copy.path / path).is_file()):
+        if broken := tuple(copy.path / path for path in code if copy.has(copy.path / path)):
             job.live = Live(testing=True)
             if not self.ended():
                 again = self.bench.run(job.commit, self.test_limit(), job.live, broken)

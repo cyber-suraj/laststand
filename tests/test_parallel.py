@@ -277,6 +277,7 @@ def test_a_change_that_no_longer_fits_is_kept_as_a_patch(repo, calib, monkeypatc
     assert ok == UNTESTED, statuses(r)
     assert parked.startswith("parked: another job has changed src/alpha.py meanwhile (its changes: out/")
     [job] = [j for j in r["jobs"] if j["status"] == parked]
+    assert job["verdict"] == "parked"
     sh(repo, "apply", "--check", str(next(laststand.state_dir(repo).glob(f"out/*{job['id']}.patch"))))
     assert patch_of(r, job).count("diff --git") == 1 and clean(repo) and only_checkout(repo)
 

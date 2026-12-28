@@ -248,6 +248,15 @@ def test_a_job_that_only_removes_code_is_not_called_verified(tested, calib, monk
     assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/alpha.py)")
 
 
+@pytest.mark.skipif(WINDOWS, reason="needs a symbolic link")
+def test_a_file_of_the_users_is_never_broken_through_a_link(tested, calib, monkeypatch, tmp_path):
+    outside = write(tmp_path / "home", "precious.py", "x = 1\n") or tmp_path / "home/precious.py"
+    Team(monkeypatch, work=lambda folder, *_: (folder / "src/link.py").symlink_to(outside))
+    r = run(tested, calib, edits("a"))
+    assert outside.read_text() == "x = 1\n" and verdicts(r) == {"edit 1": "unverified"}
+    assert statuses(r)["edit 1"].endswith(", but laststand cannot tell whether they look at src/link.py)")
+
+
 def test_tests_that_hang_once_the_code_is_broken_have_noticed_it(tested, calib, monkeypatch):
     monkeypatch.setattr(laststand.Run, "test_limit", lambda self: 2)
     command = suite(tested, "import pathlib, time\nif any('broke this' in f.read_text() for f in pathlib.Path('src')"
@@ -735,7 +744,7 @@ def test_the_money_for_a_job_whose_tests_are_running_is_not_kept_back(tested, ca
         if prompt == "edit 2":
             go.touch()
         write(folder, f"src/{prompt[-1]}.py", "x = 1\n")
-        return Result(True, 1, 0.0, "done")
+        return Result(True, 0, 0.0, "done")  # nothing that the next estimate could learn from
     Team(monkeypatch, work=job)
     [task] = tasks = edits("a")
     price(tasks, "", parse_budget("2M"), ["opus"], calib)
