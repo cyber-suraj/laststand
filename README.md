@@ -97,6 +97,10 @@ changes on branch laststand/20261228-042423  (git diff HEAD...laststand/20261228
 It took 104 seconds. The branch held eight commits: five bugs fixed, 84 tests that all pass, a README and a CI
 workflow. Three more jobs wrote a security audit, a code review and a dependency audit.
 
+Not every run ends that well. In a later one, a job fixed a bug that the new tests of another job had taken for
+granted, so 1 of 81 tests failed, although both jobs were reported as ok. Run your tests on the branch before you
+merge it. The next release does that for you.
+
 | You want to | Run |
 |---|---|
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
