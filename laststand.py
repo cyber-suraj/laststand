@@ -3124,8 +3124,10 @@ def some_patterns(value) -> list:
     if not isinstance(patterns, list):
         raise TypeError
     for pattern in patterns:
-        if not a_text(pattern).strip("/ ") or not pattern.isprintable():
+        if not one_line(a_text(pattern)).strip("./ ") or not pattern.isprintable():
             raise TypeError
+        if ".." in pattern.split("/"):
+            raise ValueError(f'"{short(pattern)}" leads out of the folder that it stands for. No pattern can do that')
         if pattern.startswith("!"):
             raise ValueError(f'"{short(pattern)}" would allow something again, and that is not possible. Name only '
                              "what is off limits")

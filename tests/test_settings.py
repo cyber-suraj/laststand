@@ -279,6 +279,10 @@ def test_files_from_windows_can_be_read(repo, decided):
     ('[settings]\nexclude = [1]', "exclude takes a list of patterns"),
     ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "exclude takes"),
     ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would allow something again'),
+    ('[settings]\nexclude = ["./"]', "exclude takes"), ('[settings]\nexclude = ["."]', "exclude takes"),
+    ('[settings]\nexclude = ["\\u3164"]', "exclude takes"),  # looks empty
+    ('[settings]\nexclude = ["../docs/"]', 'exclude: "../docs/" leads out of the folder'),
+    ('[settings]\nexclude = ["a/.."]', 'exclude: "a/.." leads out of the folder'),
     ('[settings]\ncode = ["Makefile.x"]', "code takes"), ('[settings]\ncode = ["*"]', "code takes"),
     ("[settings]\nyes = true", "yes can only be typed"),
     ("[settings]\nexecutor = 'mock'", "executor can only be typed"),
@@ -404,6 +408,10 @@ def test_no_command_at_all_is_not_the_same_as_none(repo, capsys):
     """An empty variable in a script, perhaps. Whoever wants no tests has to say so."""
     assert laststand.main(["plan", str(repo), "-b", "1M", "--test", ""]) == 2
     assert "error: --test takes a command" in (err := capsys.readouterr().err) and "--no-test" in err
+
+
+def test_two_dots_in_a_name_lead_nowhere(repo, decided):
+    assert [p.text for p in decided("scan", repo, "--exclude", "a..b", "--exclude", "..c").exclude] == ["a..b", "..c"]
 
 
 def test_a_long_list_of_typing_errors_is_not_a_long_plan(shop, capsys):
