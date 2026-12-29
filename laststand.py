@@ -551,7 +551,7 @@ def parse_budget(text: str) -> Budget:
     m = re.fullmatch(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?",
                      text.strip().lower().replace("_", ""))
     if not m or ("," in m[2] and m[3]):
-        raise ValueError(f"cannot read {text!r} as a budget. {HOW_MUCH}")
+        raise ValueError(f"cannot read {short(text)!r} as a budget. {HOW_MUCH}")
     n = float(m[2].replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
     unit = "usd" if (m[1] or m[4] == "usd") else "tokens"
     if n <= 0:
@@ -567,7 +567,7 @@ def parse_duration(text: str) -> float:
     """'90s', '45m', '2h' -> seconds (bare number = minutes)."""
     m = re.fullmatch(r"(\d*\.?\d+)\s*([smh])?", text.strip().lower())
     if not m:
-        raise ValueError(f"cannot parse duration {text!r} (try 45m, 2h, 90s)")
+        raise ValueError(f"cannot parse duration {short(text)!r} (try 45m, 2h, 90s)")
     seconds = float(m[1]) * {"s": 1, "m": 60, "h": 3600, None: 60}[m[2]]
     if seconds <= 0:
         raise ValueError("duration must be positive")

@@ -387,7 +387,7 @@ def test_no_value_ends_in_a_crash(repo, capsys, monkeypatch, name):
         said, err = capsys.readouterr()
         if code == 2:
             assert err.startswith("error: ") and f"config.toml: {name}" in err and err.count("\n") == 1, (value, err)
-            assert len(err.replace(str(laststand.HOME), "")) < 600  # the name of that folder can be long
+            assert len(err.split("config.toml: ")[1]) < 400, err  # the name of the folder can be long
         else:
             assert err == "" and "budget " in said, (value, err)
 
