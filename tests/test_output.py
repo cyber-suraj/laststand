@@ -28,7 +28,7 @@ def run(repo, calib, tasks, **options):
 
 # ----------------------------------------------------------------- the plan, line by line
 
-LONG = f"src/{'very/' * 30}long_name.py"
+LONG = f"src/{'very/' * 20}long_name.py"  # Windows takes 260 characters, with the folders of the copy in front
 JOB = re.compile(r"(\d+\. |standby: )\S.* \((haiku|sonnet|opus), (\d+|[\d.]+[kM]) tokens( that count as \S+|, "
                  r"\$[\d.]+)?\)")
 PLAN = re.compile(r"plan: \d+ of \d+ jobs, for \S+( tokens)? of the \S+( tokens)? that it may spend \(\d+%\), "

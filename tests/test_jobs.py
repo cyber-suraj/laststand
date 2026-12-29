@@ -826,7 +826,7 @@ def test_no_more_than_a_thousand_lines(shop, capsys, monkeypatch):
 
 def test_the_name_of_a_file_is_not_cut(shop, capsys, work):
     """Many only differ at the end. What a program says about them has a mark where it is cut."""
-    name = f"{'folder/' * 20}module.py"
+    name = f"{'folder/' * 14}module.py"  # more than 100 characters, and few enough for a copy of it on Windows
     write(shop, name, "x = 1\n" * 30)
     listing(shop, f'print("{name}:12:3: E501 " + "y" * 200)\nprint("z" * 200)\n')
     out = said(capsys, "scan", shop)[1]

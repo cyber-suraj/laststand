@@ -407,6 +407,9 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 
 Reports can quote your code. They stay there until you delete them.
 
+On Windows, a path can usually have 260 characters at most, and a copy is some folders deeper than your checkout. If git
+says `Filename too long`, let `LASTSTAND_HOME` name a short folder, such as `C:\ls`.
+
 What a model has written is never shown as a page. In a preview, a picture in it could send what the job has read to
 somebody's server. So answers are plain text files. The report has the review of the commits, and how the other answers
 begin, indented by four spaces. Titles, messages and names stand between backticks. Markdown renders none of that.
