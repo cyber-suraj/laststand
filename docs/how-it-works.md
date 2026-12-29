@@ -16,6 +16,24 @@ stand in for it. A plan for a token budget shows both numbers, the tokens of a j
 This way the optimiser weighs price against quality in both kinds of budget: a big budget buys Opus for
 everything, a small one keeps it for the jobs where it matters most.
 
+## What is left of your plan
+
+`laststand` alone shows the limits of your Claude plan, as the `/usage` screen of Claude Code does. For that, laststand
+asks the installed `claude` for a report. It costs nothing, but takes a few seconds, so `scan` and `plan` do without.
+Only Claude Code 2.1.273 and later give one, and they call it experimental. Without it, laststand says that it does not
+know, and goes on.
+
+What it says about the end is arithmetic. If 39% of a session are used after 3 h 40 min of its 5 hours, it will be 53%
+after all of them, and 47% are lost. The same goes for the 7 days of a week. In the first tenth of either, it is too
+early to say. Other limits have no forecast, because nobody says how long they are.
+
+`laststand` proposes a command that fits. It is one in burn mode only if some of the week would be lost. What a session
+leaves over can still be used later in the week, so that alone is no reason. Its deadline is the next reset, or 2 hours
+if that is further away. It never goes beyond the end of the week.
+
+Nobody says how many tokens a percent is. So laststand cannot tell what share of your limit a budget will take. A small
+run shows it: look at the numbers again afterwards.
+
 ## Jobs
 
 The scan reads the repository without a model, up to 20,000 source files. Inside git it goes by your last

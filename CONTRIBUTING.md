@@ -24,7 +24,7 @@ The two checks that CI runs, on Linux, macOS and Windows:
 
 ```sh
 ruff check .
-python -m pytest -n auto          # a few seconds
+python -m pytest -n auto          # a minute or two
 ```
 
 ## Try a change without spending

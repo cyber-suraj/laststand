@@ -1,5 +1,6 @@
 """What the test files share: a sandbox, sample repositories, and a stand-in for the `claude` CLI."""
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -28,11 +29,12 @@ KEY_LOGIN = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstPar
              "apiKeySource": "ANTHROPIC_API_KEY", **IDENTITY}
 
 
-def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
-    """A `claude` that only answers the two free questions; a job must never reach it."""
+def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)", usage=""):
+    """A `claude` that only answers the three free questions; a job must never reach it."""
     def cli(args, timeout=30):
-        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth)}
-        return subprocess.CompletedProcess(args, 0, out[tuple(args)], "")
+        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth),
+               ("-p", "/usage"): usage}
+        return subprocess.CompletedProcess(args, 0, out[tuple(args[:2])], "")
     monkeypatch.setattr(laststand, "claude_cli", cli)
 
 
@@ -160,6 +162,16 @@ def until(condition):
             return False
         time.sleep(0.01)
     return True
+
+
+def gone(pid):
+    """Whether this process has ended. In a container, there can be nobody who clears away what is left of it."""
+    try:
+        if Path("/proc/self").exists():
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2][0] == "Z"
+        os.kill(pid, 0)
+    except (ProcessLookupError, FileNotFoundError):
+        return True
 
 
 def ctrl_c(live):

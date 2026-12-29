@@ -40,6 +40,9 @@ settled.
 - `laststand init` writes a `laststand.toml` with examples.
 - **Your own models and modes.** `[model.NAME]` in your settings adds a model with its price, and `[mode.NAME]` gives a
   name to a set of options. A new release of laststand is not needed for either.
+- **`laststand` alone says where you stand:** who pays, how much of your plan's limits is used, when they reset, whether
+  some of it will be lost then, and the command that fits. It asks Claude Code for what its `/usage` screen shows, which
+  is free.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
 - More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.

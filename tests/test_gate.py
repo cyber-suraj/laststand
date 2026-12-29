@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 import laststand
-from conftest import QUIET, only_checkout, patch_of, picture, records, report, sh, until, write
+from conftest import QUIET, gone, only_checkout, patch_of, picture, records, report, sh, until, write
 from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, price, scan
 from test_parallel import Team, edits, reports, statuses
 
@@ -1077,13 +1077,6 @@ def test_a_server_that_a_test_has_left_running_is_ended(tested, calib, monkeypat
     began = time.monotonic()
     r = run(tested, calib, edits("a"), test=command)
     assert verdicts(r) == {"edit 1": "verified"} and time.monotonic() - began < 30
-
-    def gone(pid):
-        try:
-            return Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0] == "Z" if Path("/proc/self").exists() \
-                else os.kill(pid, 0)
-        except (ProcessLookupError, FileNotFoundError):
-            return True
     assert all(until(lambda pid=int(pid): gone(pid)) for pid in mark.read_text().split())
 
 

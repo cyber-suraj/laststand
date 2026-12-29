@@ -59,6 +59,7 @@ uv tool install laststand
 
 ```sh
 cd your-repository
+laststand                                       # free: how much of your Claude plan is used, and what fits that
 laststand scan                                  # free: what could be done here
 laststand plan -b 2M -g "tests and bug fixes"   # free without --smart: what 2M tokens would buy
 laststand run  -b 2M -g "tests and bug fixes"   # shows the plan, asks, then spends
@@ -112,6 +113,7 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 
 | You want to | Run |
 |---|---|
+| See how much is left, and until when | `laststand` |
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
 | Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
 | Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
@@ -264,9 +266,25 @@ The plan and the question name who pays, because it may not be what you expect: 
 `ANTHROPIC_API_KEY` set, Claude Code bills that API account, and the plan that is about to expire stays
 untouched. `unset ANTHROPIC_API_KEY` to use your plan.
 
+Without a command, laststand shows how much of your plan is used, when that resets, and what fits:
+
+```text
+$ laststand
+paid by: your Claude max plan
+  Current session: 39% used, resets today at 13:20, in 1 h 20 min. If it goes on like this, 47% will be lost then
+  Current week (all models): 81% used, resets tomorrow at 09:00, in 21 h. If it goes on like this, 7% will be lost then
+
+In the folder of a project, this uses some of what would be lost. It shows you the plan first, and asks:
+
+  laststand run -b 2M --mode burn --deadline 79m
+
+Claude does not say how many tokens you have left. So begin small, and look here again afterwards.
+```
+
+The numbers are those of the `/usage` screen in Claude Code, and asking for them is free.
+
 **Turn off paid usage beyond your plan first**, if you never want to pay for any. laststand stops the run as
-soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then. How
-much of your plan's limit is left, laststand cannot tell yet.
+soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then.
 
 Dollar figures are estimates that Claude Code makes from API list prices. A plan is not billed per token.
 Token budgets count input, output and cache writes in full, and cache reads at 10%. They are measured in tokens
@@ -277,7 +295,8 @@ half as much as Opus, Haiku a fortieth.
 
 - Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
   ignores, such as installed packages. Only the review job is shown what you have not committed yet.
-- It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
+- It sees how many percent of your plan are used, but nobody says how many tokens one is. So it cannot tell what share
+  of your limit a budget is.
 - It knows how the tests of common tools are run, in the folder that you name or in one above it. In a repository with
   several projects side by side, name the command yourself with `--test`.
 - What a job is worth is a rough score to rank jobs. Only what has become of earlier jobs is measured, so the first

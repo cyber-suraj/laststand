@@ -35,6 +35,7 @@ import time
 import tomllib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1900,6 +1901,10 @@ class Live:
                 signal_all(self._proc, name)
 
 
+# No session of ours reads the settings, hooks or servers of a repository, or shows up among those of the user.
+ALONE = ("--restricted", "--strict-mcp-config", "--no-session-persistence")
+
+
 def claude_command() -> list:
     """The `claude` CLI, as the start of a command. FileNotFoundError when it is not installed."""
     exe = find_tool("claude")
@@ -1909,9 +1914,28 @@ def claude_command() -> list:
 
 
 def claude_cli(args: list, timeout: float = 30) -> subprocess.CompletedProcess:
-    """Ask the CLI something that costs nothing. Not from inside the repository, whose settings it would read."""
-    return subprocess.run([*claude_command(), *args], cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    """Ask the CLI something that costs nothing. Not from inside the repository, whose settings it would read. If the
+    time is up, the error has what it has said by then."""
+    with scratch_file() as out:  # a pipe would stay open for as long as anything runs that it has started
+        def said() -> str:
+            out.seek(0)
+            return out.read().decode("utf-8", errors="replace")
+        p = subprocess.Popen([*claude_command(), *args], cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.DEVNULL, **OWN_GROUP)
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired as e:
+            e.output = said()
+            raise
+        finally:  # also after a Ctrl-C, which it does not get
+            if p.poll() is None:
+                signal_all(p, "SIGKILL")
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(GRACE)
+        return subprocess.CompletedProcess(args, p.returncode, said())
+
+
+PER_TOKEN = "billed per token"  # what preflight() says about an account that has no limits which reset
 
 
 def preflight() -> tuple[str, str]:
@@ -1935,11 +1959,157 @@ def preflight() -> tuple[str, str]:
         return f"your Claude {auth.get('subscriptionType') or ''} plan".replace("  ", " "), ""
     if method == "api_key":
         source = auth.get("apiKeySource") or "an API key"
-        return (f"an API account, billed per token (key from {source}). Your Claude plan is not used; "
+        return (f"an API account, {PER_TOKEN} (key from {source}). Your Claude plan is not used; "
                 f"to use it, unset the key"), ""
     if method == "third_party":
-        return f"your {auth.get('apiProvider')} account, billed per token. Your Claude plan is not used", ""
+        return f"your {auth.get('apiProvider')} account, {PER_TOKEN}. Your Claude plan is not used", ""
     return "the account behind the token in your environment", ""
+
+
+def at_time(then: float, now: float) -> str:
+    """today at 19:00, tomorrow at 02:05, or on Sunday 3 January at 19:00: by the clock of the user."""
+    then, now = datetime.fromtimestamp(then + 30), datetime.fromtimestamp(now)  # it can be a moment too early
+    days = (then.date() - now.date()).days
+    return f"{ {0: 'today', 1: 'tomorrow'}.get(days) or f'on {then:%A} {then.day} {then:%B}'} at {then:%H:%M}"
+
+
+def span(seconds: float) -> str:
+    """5 days 18 h, 1 h 20 min, or 12 min."""
+    minutes = max(1, math.ceil(round(seconds, 3) / 60))
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    parts = ((days, "day" if days == 1 else "days"), (hours, "h"), (0 if days else minutes, "min"))
+    return " ".join(f"{n} {unit}" for n, unit in parts if n)
+
+
+# The windows that all models share, by the names that Claude Code has for them, and how long they are in seconds
+SHARED = {"session": 5 * 3600, "weekly_all": 7 * 86400}
+
+
+class Window(NamedTuple):
+    """A limit of the user's Claude plan, as the /usage screen of Claude Code shows it."""
+    kind: str
+    name: str
+    used: float  # percent
+    resets: float  # when, as time.time() counts. inf if nobody says
+    model: str = ""  # the only one that it is about
+
+    def forecast(self, now: float) -> float:
+        """How many percent will have been used at the reset if it goes on like this. nan, which is neither more nor
+        less than anything, if it is too early to say, or if nobody knows how long this window is."""
+        gone = 1 - (self.resets - now) / SHARED.get(self.kind, math.nan)
+        return self.used / gone if gone >= 0.1 else math.nan
+
+    def line(self, now: float) -> str:
+        text, end = f"{self.name}: {int(self.used)}% used", self.forecast(now)
+        if self.resets < math.inf:
+            text += f", resets {at_time(self.resets, now)}, in {span(self.resets - now)}"
+        if end <= 99:
+            text += f". If it goes on like this, {100 - end:.0f}% will be lost then"
+        elif end >= 101 and self.used < 100:
+            left = SHARED[self.kind] * (100 - self.used) / end
+            step = 60 if left < 7200 else 3600
+            text += f". If it goes on like this, it is used up in about {span(left // step * step)}"
+        return text
+
+
+def read_window(row: dict) -> Window:
+    """A row of the report. Its kinds are the server's, and there can be new ones. The names are those of the screen."""
+    kind, scope = str(row["kind"]), row.get("scope") or {}
+    model, other = (one_line(str((scope.get(what) or {}).get("display_name") or "")) for what in ("model", "surface"))
+    about = model or other or {"session": "", "weekly_all": "all models"}.get(kind, kind.replace("_", " "))
+    name = {"session": "Current session", "weekly": "Current week"}.get(row.get("group"), "Limit")
+    used, resets = float(row["percent"]), math.inf
+    if not math.isfinite(used):  # JSON has no such number, but Python reads it
+        raise ValueError(used)
+    with contextlib.suppress(ValueError, TypeError, OverflowError):  # what is used still counts without it
+        if (when := datetime.fromisoformat(row["resets_at"]).timestamp()) > time.time():  # or the clock is wrong here
+            resets = when
+    return Window(kind, one_line(name + (f" ({about})" if about else "")), used, resets, model)
+
+
+def usage(payer: str) -> tuple[list, bool]:
+    """The windows of the plan that pays, and whether Claude goes on beyond them, for money. ([], False) if there are
+    none, or if Claude Code does not say. This asks it for what its /usage screen shows. That costs nothing, and takes
+    a few seconds."""
+    windows, paid = [], False
+    if PER_TOKEN in payer:
+        return windows, paid
+    try:  # All versions from MIN_CLAUDE on answer this by themselves. One that took it for a prompt would stop at once
+        said = claude_cli(["-p", "/usage", "--output-format", "stream-json", "--verbose", *ALONE, "--tools", "",
+                           "--max-budget-usd", "0.0001"], timeout=60).stdout
+    except subprocess.TimeoutExpired as e:  # it can have answered all the same
+        said = e.output or ""
+    except OSError:
+        return windows, paid
+    # The shape of this report may change, they say. So whatever cannot be read is left out.
+    unknown = ValueError, LookupError, TypeError, AttributeError, OverflowError, OSError
+    for line in said.split("\n"):
+        with contextlib.suppress(*unknown):
+            if limits := (json.loads(line).get("usage_report") or {}).get("rate_limits"):
+                windows = []
+                for row in limits["limits"]:
+                    with contextlib.suppress(*unknown):
+                        window = read_window(row)
+                        window.line(time.time())  # there are dates that no computer can show
+                        windows.append(window)
+                paid = (limits.get("extra_usage") or {}).get("is_enabled") is True
+    return windows, paid
+
+
+def shared(windows: list) -> list:
+    """The ones of all models, the longest last."""
+    return sorted((w for w in windows if w.kind in SHARED), key=lambda w: SHARED[w.kind])
+
+
+def how_full(windows: list, paid: bool, payer: str) -> list:
+    """What usage() has found, for the user to read: a line for each window."""
+    lines = [w.line(time.time()) for w in windows]
+    if not (windows or PER_TOKEN in payer):
+        lines.append("Claude Code does not say how much of it is used. Before version 2.1.273 it cannot")
+    if paid:
+        lines.append("Paid usage beyond the plan is on. A run stops where that begins")
+    return [f"  {line}" for line in lines]
+
+
+def time_to_burn(windows: list) -> str:
+    """How long a run can take that spends all it can, for --deadline: until the next reset that a job can make, and 2h
+    at most, to begin with. Empty if the week is over before that, because then it would use up the next one."""
+    left = [(w.resets - time.time()) / 60 for w in shared(windows)]
+    if left and left[-1] < 15:
+        return ""
+    minutes = min([120, *(m for m in left if m >= 15)])
+    return f"{int(minutes)}m" if minutes < 120 else "2h"
+
+
+def status() -> int:
+    """Who pays, how much of the plan is used, and what fits that."""
+    payer, problem = preflight()
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    say(f"paid by: {payer}")
+    windows, paid = usage(payer)
+    for line in how_full(windows, paid, payer):
+        say(line)
+    limits, now, end = shared(windows), time.time(), time_to_burn(windows)
+    short = [w for w in limits if w.forecast(now) > 99]
+    how = "run -b 500k --mode conserve"
+    what = "In the folder of a project, this {}. It shows you the plan first, and asks:"
+    if any(w.used >= 100 for w in limits):
+        what = "Until that resets, laststand starts no job. It is free to see what a budget buys:"
+        how = "plan -b 2M --no-smart"
+    elif short:
+        what = (f"There is nothing to spare before the {short[-1].name.split(' (')[0].lower()} resets. "
+                + what.format("spends little, on what is worth most"))
+    # What a session leaves over can still be used later in the week, unless the week will leave something over as well
+    elif limits and limits[-1].forecast(now) <= 99 and end:
+        what, how = what.format("uses some of what would be lost"), f"run -b 2M --mode burn --deadline {end}"
+    else:
+        what = what.format("spends little, on what is worth most")
+    say(f"\n{what}\n\n  laststand {how}\n")
+    if limits:
+        say("Claude does not say how many tokens you have left. So begin small, and look here again afterwards.")
+    return 0
 
 
 def extra_args() -> list:
@@ -1959,8 +2129,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
         tools = EDIT_TOOLS if write else READ_TOOLS
     args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--model", model,
             "--max-budget-usd", f"{max(0.0001, max_usd):.4f}",
-            "--restricted", "--strict-mcp-config", "--no-session-persistence",
-            "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
+            *ALONE, "--tools", tools, "--allowedTools", tools, "--disallowedTools", SECRET_RULES,
             *(["--permission-mode", "acceptEdits"] if write else []),
             *extra_args()]
     live = live or Live()
@@ -3815,7 +3984,9 @@ def command_line() -> argparse.ArgumentParser:
     """Nothing has a default here. settings() has to know what was really typed: only that counts more than a file."""
     ap = argparse.ArgumentParser(prog="laststand", description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("--version", action="version", version=VERSION)
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
+    text = "say who pays, how much of the plan is used, and what fits that (free). The same as no command at all"
+    sub.add_parser("status", help=text, description=text)
     for name, text in (("scan", "list every job that could be done here (free)"),
                        ("plan", "show what a budget would buy (free, unless --smart is on)"),
                        ("run", "show the plan, ask, then run it with Claude Code")):
@@ -3910,12 +4081,14 @@ def main(argv=None) -> int:
     # The CLI can be a script that starts `node`. Windows would look for that in the repository first.
     os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
 
-    root = Path(typed.pop("repo")).resolve()
+    root = Path(typed.pop("repo", ".")).resolve()
     if not root.is_dir():
         print(f"error: {root} is not a directory", file=sys.stderr)
         return 2
     try:
         with stoppable():
+            if typed["cmd"] in (None, "status"):
+                return status()
             if typed["cmd"] == "init":
                 init(root)
                 return 0
