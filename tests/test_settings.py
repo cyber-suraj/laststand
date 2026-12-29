@@ -270,7 +270,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ("[settings]\njobs = 0", "jobs takes a whole number from 1 on, not 0"),
     ("[settings]\njobs = true", "jobs takes"), ("[settings]\njobs = 1.5", "jobs takes"),
     ("[settings]\nmax-commits = -1", "max-commits takes a whole number from 0 on, not -1"),
-    ('[settings]\nbudget = "lots"', "budget: cannot parse budget 'lots'"),
+    ('[settings]\nbudget = "lots"', "budget: cannot read 'lots' as a budget"),
     ("[settings]\nbudget = true", "budget"), ("[settings]\nbudget = 0", "budget"),
     ('[settings]\ndeadline = "soon"', "deadline: cannot parse duration 'soon'"),
     ("[settings]\ndeadline = 17:30:00", "deadline: cannot parse duration"),
@@ -335,7 +335,7 @@ def test_a_repository_cannot_change_modes_or_prices(repo, capsys, text):
     (["--smart-model", "claude-haiku-5-5"], 'error: --smart-model: there is no "claude-haiku-5-5"'),
     (["--skip", "refacter"], 'error: --skip: there is no "refacter". Did you mean "refactor"?'),
     (["--exclude", "!a"], 'error: --exclude: "!a"'), (["--deadline", "soon"], "error: --deadline: cannot parse"),
-    (["-b", "lots"], "error: --budget: cannot parse"),
+    (["-b", "lots"], "error: --budget: cannot read"),
 ])
 def test_a_mistake_on_the_command_line_is_named_like_that_too(repo, capsys, option, message):
     assert laststand.main(["run", str(repo), "-b", "1M", *option]) == 2

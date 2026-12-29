@@ -995,7 +995,7 @@ def test_no_number_breaks_a_plan(shop, capsys, numbers):
     """And no job is for free."""
     ours(f'[job.x]\nprompt = "x"\n{numbers}\n'
          f'[job.y]\nprompt = "{{path}}"\nfiles = ["*.py"]\nwrite = true\n{numbers}\n')
-    for budget in ("300", "2M", "$5"):
+    for budget in ("1k", "2M", "$5"):
         code, out = said(capsys, "plan", shop, "-b", budget, "--no-test", "--why")
         assert code in (0, 1) and f"budget {budget if budget == '$5' else ''}" in out
     s = scan(shop)

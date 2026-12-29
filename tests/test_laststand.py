@@ -212,7 +212,7 @@ def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
     assert conserve["spent"] < burn["spent"] / 20 and 0 < len(conserve["jobs"]) < len(burn["jobs"])
 
 
-@pytest.mark.parametrize("budget", ["500", "1k", "$0.01"])
+@pytest.mark.parametrize("budget", ["1k", "2k", "$0.01"])
 def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget):
     """Jobs turn out ten times cheaper than planned: the money left over may only go to listed jobs."""
     monkeypatch.setattr(laststand, "run_mock",
@@ -451,7 +451,7 @@ def test_main_plan(repo, capsys):
 
 
 def test_main_plan_nothing_fits_or_empty(repo, tmp_path, capsys):
-    assert laststand.main(["plan", str(repo), "-b", "100"]) == 1
+    assert laststand.main(["plan", str(repo), "-b", "$0.0001"]) == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     assert laststand.main(["plan", str(empty), "-b", "2M"]) == 1

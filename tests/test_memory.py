@@ -904,7 +904,7 @@ def test_scan_shows_every_job_and_says_which_are_not_offered(shop, calib, monkey
 
 
 def test_why_a_job_has_its_value_and_its_size(shop, calib, monkeypatch, capsys):
-    assert "why these" not in cli(capsys, "plan", shop, "-b", "50", "--why")[1]  # not enough for a single one
+    assert "why these" not in cli(capsys, "plan", shop, "-b", "$0.0001", "--why")[1]  # not enough for a single one
     past = past_with(*[("todo", "haiku", "rejected")] * 4)
     calib.record(kind="todo", model="haiku", est=1000, tokens=3000, usd=0.01, ok=True)
     tasks = build_tasks(scan(shop))

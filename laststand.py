@@ -541,19 +541,25 @@ class Budget:
         return f"${x:,.2f}" if x >= 1 else f"${x:.3f}"
 
 
+HOW_MUCH = "Write 2M or 500k for tokens, 5usd or '$5' for dollars. Without the quotes, your shell replaces $5"
+
+
 def parse_budget(text: str) -> Budget:
     """'2M', '500k', '1500000' -> tokens; '$5', '5usd' -> dollars. A comma only separates thousands: 2,50 is an
-    error, since many people mean 2.50 by it."""
+    error, since many people mean 2.50 by it. So is a handful of tokens: that was meant to be dollars, or millions."""
     m = re.fullmatch(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?",
                      text.strip().lower().replace("_", ""))
     if not m or ("," in m[2] and m[3]):
-        raise ValueError(f"cannot parse budget {text!r} (try 2M, 1.5M, 500k, $5 or $2.50)")
+        raise ValueError(f"cannot read {text!r} as a budget. {HOW_MUCH}")
     n = float(m[2].replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
+    unit = "usd" if (m[1] or m[4] == "usd") else "tokens"
     if n <= 0:
-        raise ValueError("budget must be positive")
+        raise ValueError(f"a budget has to be more than nothing. {HOW_MUCH}")
+    if unit == "tokens" and n < 1000:
+        raise ValueError(f"{n:g} tokens buy nothing. Did you mean ${n:g}? {HOW_MUCH}")
     if n > 1e15:
         raise ValueError("nobody has that much")
-    return Budget("usd" if (m[1] or m[4] == "usd") else "tokens", n)
+    return Budget(unit, n)
 
 
 def parse_duration(text: str) -> float:

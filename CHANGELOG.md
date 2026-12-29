@@ -55,6 +55,7 @@ settled.
 
 - **`laststand run --yes` now also needs `--test` or `--no-test` in a repository with tests**, and ends with exit code 2
   without them. Your tests would run what a model has written, and nobody has agreed to that yet.
+- A budget of less than 1,000 tokens is an error that asks whether you meant dollars. `-b 5` was one of five tokens.
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.
 - With `--yes`, the clock for `--deadline` starts at once, and no longer with the first job. So `--smart` counts as
