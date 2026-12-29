@@ -987,7 +987,8 @@ def test_tests_that_print_without_end_are_stopped(tested, calib, monkeypatch):
     """They would fill the disk before their time is over."""
     monkeypatch.setattr(laststand, "FLOOD", 1_000_000)
     monkeypatch.setattr(laststand, "GRACE", 1)
-    command = suite(tested, "import pathlib, time\nwhile pathlib.Path('src/1.py').exists():\n"
+    # They do not go on for ever, or they would fill the disk of whoever breaks this limit.
+    command = suite(tested, "import pathlib, time\nfor _ in range(6000 * pathlib.Path('src/1.py').exists()):\n"
                             "    print('x' * 10_000)\n    time.sleep(0.001)\n" + CHECK)
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/1.py", "x = 1\n"))
     r = run(tested, calib, edits("a"), test=command)

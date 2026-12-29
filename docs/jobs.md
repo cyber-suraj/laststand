@@ -61,11 +61,16 @@ write = true
 laststand starts the command each time that it looks for jobs, so also for `scan` and `plan`, and says so. It uses `sh`,
 or `cmd` on Windows. The command gets a clean copy of your last commit, with copies of the installed dependencies,
 [as your tests do](how-it-works.md#tested), and starts in the folder where paths begin. It does not see what you have
-not committed, and what it changes is gone afterwards.
+not committed, and what it does to the files there is gone afterwards. But that copy shares the `.git` folder with your
+checkout, as every worktree does: if a command sets an option, moves a tag or drops a stash, it does that to yours.
 
 - **What it prints counts, not its exit code.** Many linters end with an error if they have found something. If it
   prints nothing, laststand shows the code and the last thing that it has said on standard error.
-- **It has five minutes**, or less if `--task-timeout` or `--deadline` say so. Up to 1,000 lines count, and up to 1 MB.
+- **It has five minutes**, or less if `--task-timeout` says so. With `--deadline`, all commands together have until
+  then. Up to 1,000 lines count, up to 1 MB, and up to 10,000 characters of each part of a line.
+- **Programs come from your `PATH`.** One that belongs to the repository needs its place: `tools/list.sh`, or
+  `tools\list.bat` on Windows. A Python script does not find the modules of the repository by itself either, not even
+  those next to it. `PYTHONPATH=tools python tools/list.py` tells it where they are.
 - **It gets no secrets.** Variables that look like some, such as `GITHUB_TOKEN`, are kept from it. A program that needs
   a login has to find it elsewhere, as `gh` does after `gh auth login`.
 - **It does not run for jobs that you do not want.** `--only tests` and `--skip lint-fix` both see to that.
@@ -77,6 +82,8 @@ runs the code of each repository that you use it in. For one that you do not tru
 **What it prints becomes part of a prompt.** The title of an issue, for example, was written by somebody else, and may
 try to talk the model into something. A job can do no more than [any other](../SECURITY.md#what-it-does-about-it): read
 the repository and answer, and with `write = true` also change files. So leave out `write` where strangers have a say.
+`--smart` shows the titles of all jobs to a model as well. As long as there are lines for jobs that only read, that
+model cannot propose any that edit files.
 
 ## All keys
 

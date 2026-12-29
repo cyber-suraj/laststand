@@ -950,9 +950,10 @@ def is_secret(name: str) -> bool:
                for glob in SECRETS)
 
 
-def list_work(s: RepoScan, limit: float, locked: bool) -> dict:
-    """What the commands print that say what there is to do: kind of job -> lines. Each gets so many seconds, and a
-    clean copy of the last commit. So it can change nothing, and finds nothing that the jobs would not see."""
+def list_work(s: RepoScan, limit: float, until: float, locked: bool) -> dict:
+    """What the commands print that say what there is to do: kind of job -> lines. Each gets so many seconds, and all of
+    them have `until` then. Each gets a clean copy of the last commit: it finds nothing that the jobs would not see, and
+    what it does to the files in there is gone afterwards."""
     kinds = {name: k for name, k in KINDS.items() if k.source == "each" and s.wants(name)}
     root, found = Path(s.root), {}
     if not kinds:
@@ -963,10 +964,12 @@ def list_work(s: RepoScan, limit: float, locked: bool) -> dict:
             raise RuntimeError("their commands run in a copy of the last commit, and there is none")
         with contextlib.nullcontext() if locked else run_lock(root):
             try:
-                bench = Bench("", root, place, s.base, lambda: limit, lambda: "")
+                bench = Bench("", root, place, s.base, lambda: min(limit, max(1, until - time.time())), lambda: "")
                 for name, k in kinds.items():
+                    if time.time() >= until:
+                        raise RuntimeError("the time is up")
                     say(f"what there is to do for {name}, on a copy of your last commit: {k.each}")
-                    found[name], problem = bench.listing(k, limit)
+                    found[name], problem = bench.listing(k, bench.limit())
                     say(f"  {problem or f'it lists {len(found[name])} thing' + 's' * (len(found[name]) > 1)}")
             finally:
                 for path in place.glob("*"):  # and what others have left there that were killed
@@ -978,13 +981,13 @@ def list_work(s: RepoScan, limit: float, locked: bool) -> dict:
     return found
 
 
-def find_targets(s: RepoScan, limit: float = math.inf, locked: bool = False) -> None:
+def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, locked: bool = False) -> None:
     """Find out what the jobs are about that a settings file describes: a line for each, and the file that it begins
     with, or None if it does not begin with one. `locked`: no other run can be using this repository."""
     kinds = {name: k for name, k in KINDS.items() if k.source and s.wants(name)}
     if not kinds:
         return
-    lists = {name: k.items for name, k in kinds.items()} | list_work(s, limit, locked)
+    lists = {name: k.items for name, k in kinds.items()} | list_work(s, limit, until, locked)
     known, root = {f.path: f for f in s.files}, Path(s.root)
     listed = [s.here + name for name in (s.listed if s.listed is not None else [
         p.relative_to(root).as_posix() for p in _candidate_files(root, None)])]
@@ -2006,6 +2009,9 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     files = "\n".join(f"{f.path} loc={f.loc} todos={f.todos} churn={f.churn}"
                       for f in sorted(s.code, key=lambda f: -f.loc)[:60])
     jobs = "\n".join(f"{t.id} | {t.kind} | {t.title}" for t in tasks)
+    # A command can list what strangers have written, such as issues. Who has left out `write` for that reason counts on
+    # it: no model that has read such a title may propose an edit.
+    allow_write = allow_write and not any(KINDS[t.kind].source == "each" and not t.write for t in tasks)
     more = 4 if s.wants("custom") else 0
     prompt = (
         "You are a planning oracle for a token-budget optimizer.\n"
@@ -2086,8 +2092,20 @@ def drop_worktree(root, path: Path) -> None:
         return
     with contextlib.suppress(RecursionError):  # tests can leave folders in folders in folders
         shutil.rmtree(path, ignore_errors=True)
+        if path.exists():
+            unlock(path)
+            shutil.rmtree(path, ignore_errors=True)
     if not path.exists():
         _git(root, "worktree", "remove", *FORCE, str(path))
+
+
+def unlock(folder) -> None:
+    """Some tools make folders read-only, such as Go those of its modules. Nobody can delete what is in there."""
+    with contextlib.suppress(OSError):
+        os.chmod(folder, 0o700)
+        for entry in os.scandir(folder):
+            if entry.is_dir(follow_symlinks=False):
+                unlock(entry.path)
 
 
 def is_elsewhere(path: Path) -> bool:
@@ -2266,7 +2284,8 @@ LEAST_PATIENCE = 30  # seconds that it always gets to save what jobs have change
 DEPENDENCIES = {"package.json": ("node_modules",), "composer.json": ("vendor",),
                 "Gemfile": ("vendor/bundle", ".bundle")}
 # These stay from one run of the tests to the next: what is installed, and what a tool can use again to save time.
-KEPT = ("node_modules", "vendor", ".bundle", "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
+INSTALLED = ("node_modules", "vendor", ".bundle")
+KEPT = (*INSTALLED, "target", "build", "obj", ".gradle", ".venv", ".tox", ".nox")
 # What goes into a file to break it. Whatever loads it has to end then: without the variables from there,
 # `rm -r "$folder/"` can mean the whole disk. Shells go on after an error in there, and Perl can, but not after `exit`.
 # PHP would only print that. fish, csh and PowerShell go on in any case. So a type only belongs in here if somebody
@@ -2303,6 +2322,7 @@ FAILED_RES = [re.compile(line, re.M) for line in (r"^(?![ \t]*=).*(?:\bFAIL|\bno
 OUTPUT_LIMIT = 200_000  # characters of what the tests print that are kept: the last ones
 FLOOD = 100_000_000  # bytes that they may print
 LISTING, LIST_TIME = 1_000_000, 300  # bytes that a command may print which lists what there is to do, and seconds
+PART = 10_000  # characters of each part of such a line that go into a prompt
 
 
 def site_packages(path: tuple) -> list:
@@ -2331,31 +2351,41 @@ def led_to(packages: list, top: Path) -> list:
     return list(found)
 
 
-def test_env(root: Path, copy: Worktree) -> tuple[dict, list, list]:
-    """The environment for tests in a copy of the repository, the names of what was left out of it, and the folders with
-    the packages that are installed.
+def test_env(root: Path, copy: Worktree, tests: bool) -> tuple[dict, list, list]:
+    """The environment for a command in a copy of the repository, the names of what was left out of it, and the folders
+    with the packages that are installed.
 
     A project that is installed with `pip install -e` is one that Python finds in the user's checkout, where all is
-    well whatever a job has done. So the copy comes first."""
+    well whatever a job has done. So for tests, the copy comes first. All other commands may be programs that only look
+    at a repository, and must not run what they find in there: whatever is written in Python starts a sitecustomize.py
+    from where PYTHONPATH leads, `python -m ruff` a ruff.py from the current folder, and cmd a ruff.bat."""
     left_out = sorted(name for name, value in os.environ.items() if PRIVATE.search(name) or HAS_PASSWORD.search(value))
     ours = "NODEFAULTCURRENTDIRECTORYINEXEPATH"  # and not theirs: `cmd` is to find `gradlew` as the user knows it
     env = {name: value for name, value in os.environ.items() if name not in left_out and name.upper() != ours}
+    python = env.pop("PYTHONPATH", "").split(os.pathsep)
     path = [entry for entry in os.get_exec_path() if os.path.isabs(entry)]  # never a program from the current folder
     if venv := find_venv(root):
         path.insert(0, str(venv / ("Scripts" if WINDOWS else "bin")))
         env["VIRTUAL_ENV"] = str(venv)
+    env |= {"PATH": os.pathsep.join(path),
+            "PYTHONDONTWRITEBYTECODE": "1",  # the virtual environment is the user's, and stays as it is
+            "CI": "true"}  # some tools wait for further changes unless they see that
+    if not tests:
+        if python := [place for place in python if os.path.isabs(place)]:  # an empty one is the current folder
+            env["PYTHONPATH"] = os.pathsep.join(python)
+        # git ls-files is to print the names of files, and not "gr\\303\\266\\303\\237e.sql".
+        return {**env, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.quotePath", "GIT_CONFIG_VALUE_0": "false",
+                "PYTHONSAFEPATH": "1", ours: "1"}, left_out, []
     top, packages = Path(git(root, "rev-parse", "--show-toplevel", check=True)).resolve(), site_packages(tuple(path))
     places = [copy.folder / "src", copy.folder]
-    for place in (*led_to(packages, top), *filter(None, env.get("PYTHONPATH", "").split(os.pathsep))):
+    for place in (*led_to(packages, top), *filter(None, python)):
         real = Path(place).resolve() if os.path.isabs(place) else None
         places.append(copy.path / real.relative_to(top) if real and real.is_relative_to(top) else place)
     # Python does not even start if it finds the `types` of the project before its own.
-    python = [str(place) for place in dict.fromkeys(places)
+    places = [str(place) for place in dict.fromkeys(places)
               if not any(os.path.exists(os.path.join(place, name))
                          for module in sys.stdlib_module_names for name in (f"{module}.py", f"{module}/__init__.py"))]
-    return {**env, "PATH": os.pathsep.join(path), "PYTHONPATH": os.pathsep.join(python),
-            "PYTHONDONTWRITEBYTECODE": "1",  # the virtual environment is the user's, and stays as it is
-            "CI": "true"}, left_out, packages  # some tools wait for further changes unless they see that last one
+    return {**env, "PYTHONPATH": os.pathsep.join(places)}, left_out, packages
 
 
 @dataclass
@@ -2372,7 +2402,8 @@ class Trial:
 
 
 class Bench:
-    """A copy of the repository in which the tests of the user run, on one commit after the other."""
+    """A copy of the repository in which the tests of the user run, on one commit after the other. Without a `command`,
+    it is for listing()."""
 
     def __init__(self, command: str, root: Path, place: Path, commit: str, limit, ended):
         """limit() says how many seconds the tests may take now, and ended() why nobody waits for them any more."""
@@ -2383,9 +2414,9 @@ class Bench:
     def move(self, commit: str) -> None:
         """Into a new copy."""
         old, self.copy = self.copy, Worktree(self.root, self.place, commit, self.limit)
-        if old:
+        if old and old.path != self.copy.path:  # a command can have deleted it. Then the new one takes its place
             drop_worktree(self.root, old.path)
-        self.env, self.left_out, self.packages = test_env(self.root, self.copy)
+        self.env, self.left_out, self.packages = test_env(self.root, self.copy, bool(self.command))
         self.spoilt = True  # the dependencies have to be copied, again if need be
         self.lost = False  # this copy cannot be used any more
 
@@ -2418,7 +2449,7 @@ class Bench:
         """A clean copy of a commit, with the dependencies, and with these files broken: paths as git names them."""
         self.copy.patience = lambda: min(PATIENCE, self.limit())
         # What the tests have left behind must not help or harm other work, unless they have passed with it.
-        self.copy.reset(commit, () if self.spoilt else KEPT)
+        self.copy.reset(commit, () if self.spoilt else KEPT if self.command else INSTALLED)
         if self.spoilt:
             self.furnish()
         self.spoilt = not broken
@@ -2459,13 +2490,13 @@ class Bench:
         end = self.ended() if live.stopped else ""
         return Trial(end or why, said, seconds, bool(live.stopped), bool(end))
 
-    def watch(self, command: str, folder: Path, live: Live, limit: float, flood: int, out, err=subprocess.STDOUT,
+    def watch(self, command: str, folder: Path, live: Live, limit: float, flood: int, out, err=None,
               tell=None) -> int:
         """Run a command in this copy. Returns its exit code. If it had to be ended, live.stopped says why. What it
         prints goes to files, not into a pipe: a server that a test has left behind would keep that open."""
-        began = time.monotonic()
+        began, most = time.monotonic(), ((out, flood), (err or out, FLOOD))
         with subprocess.Popen(command, shell=True, cwd=folder, env=self.env, stdin=subprocess.DEVNULL, stdout=out,
-                              stderr=err, **OWN_GROUP) as p:
+                              stderr=err or subprocess.STDOUT, **OWN_GROUP) as p:
             live.attach(p)
             try:
                 while p.poll() is None:
@@ -2475,8 +2506,8 @@ class Bench:
                         live.stop(why)
                     elif time.monotonic() - began > limit:
                         live.stop(f"stopped after {limit:.0f}s")
-                    elif os.fstat(out.fileno()).st_size > flood:
-                        live.stop(f"stopped after {flood / 1e6:.0f} MB of output")
+                    elif over := [size for file, size in most if os.fstat(file.fileno()).st_size > size]:
+                        live.stop(f"stopped after {over[0] / 1e6:.0f} MB of output")
                     if tell and (news := live.news()):
                         tell(f"  {news}")
             finally:
@@ -2503,10 +2534,15 @@ class Bench:
         if problem:
             text = text[:text.rfind("\n") + 1]  # the last line may not be whole
         # Some tools print whole paths. Those of this copy are gone in a moment, and new every time.
-        for path in (folder, folder.resolve(), self.copy.path, self.copy.path.resolve()):
-            text = text.replace(f"{path}{os.sep}", "").replace(f"{path.as_posix()}/", "")
-        lines = ["\t".join(one_line(word)[:2000] for word in line.split("\t")).strip() for line in text.split("\n")]
-        lines = list(dict.fromkeys(filter(None, lines)))
+        for path, up in ((folder, ""), (self.copy.path, "../" * k.folder.count("/"))):
+            for place in (path, path.resolve()):
+                text = text.replace(f"{place}{os.sep}", up).replace(f"{place.as_posix()}/", up)
+        words = dict.fromkeys(tuple(one_line(word) for word in line.split("\t")) for line in text.split("\n"))
+        lines = ["\t".join(word if len(word) <= PART else f"{word[:PART]} [cut]" for word in line)
+                 for line in words if any(line)]
+        if not problem and (cut := sum(len(max(line, key=len)) > PART for line in words)):
+            problem = (f"it lists {len(lines):,} thing{'s' * (len(lines) > 1)}, {cut:,} of them cut after {PART:,} "
+                       "characters")
         if len(lines) > 1000:
             problem = f"it lists {len(lines):,} things. Only the first 1,000 count"
         if not (lines or problem):
@@ -2533,8 +2569,6 @@ def junctions(folder, names: list) -> list:
     other, and out of the copy."""
     tags = {name: getattr(os.lstat(os.path.join(folder, name)), "st_reparse_tag", 0) for name in names}
     return [name for name in names if tags[name] == 0xA0000003]  # IO_REPARSE_TAG_MOUNT_POINT
-
-
 
 
 @dataclass
@@ -3865,8 +3899,8 @@ def main(argv=None) -> int:
 def command(args, root: Path) -> int:
     began, s = time.time(), scan(root, args.exclude)
     s.only, s.skip = args.only, args.skip
-    limit = min(LIST_TIME, args.task_timeout, args.deadline or math.inf)
-    find = functools.partial(find_targets, s, limit, args.cmd == "run")
+    find = functools.partial(find_targets, s, min(LIST_TIME, args.task_timeout),
+                             began + (args.deadline or math.inf), args.cmd == "run")
     s.test, told, theirs = args.test or "", "", ""
     # If nothing can be changed, there is nothing to test.
     changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
