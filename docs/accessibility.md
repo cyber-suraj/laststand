@@ -34,7 +34,7 @@ staying at the keyboard. This page says what works, and what does not yet.
   laststand says, and a screen reader may read it as "vertical bar". It only appears in few places: before the first
   run in a repository with tests of its own, and when a model or a repository has proposed jobs.
 - **English only.** Messages, prompts and the keywords that `--goal` understands are English.
-- **`$5` has to be quoted** in most shells. `5usd` works everywhere.
+- **`$5` has to be quoted** in most shells. You can also write `'5$'` or `'2.5 $'`. `5usd` works everywhere.
 
 ## Tell us
 

@@ -50,6 +50,7 @@ settled.
   brought, or tell your phone. [In scripts](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md) has examples
   for Linux, macOS and Windows.
 - **`--json`** with `status`, `scan`, `plan` and `run`, for programs. The names in it can still change until 1.0.
+- Budget amounts can end with a dollar sign, as in `'5$'` or `'2.5 $'` (#3).
 - More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.
 - `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest

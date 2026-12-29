@@ -137,7 +137,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 
 | Option | Meaning |
 |---|---|
-| `-b`, `--budget` | `2M` or `500k` are tokens, `'$5'` or `5usd` are dollars. Quote the `$`, or your shell replaces it. |
+| `-b`, `--budget` | `2M` or `500k` are tokens. For dollars use `'$5'`, `'5$'` or `5usd`. Quote amounts containing `$` or spaces. |
 | `-g`, `--goal` | What a good outcome looks like, in a few English words. Jobs that match are worth up to 3 times more. |
 | `--mode burn` | The default, for a budget that expires: use all but 5% of it. Needs `--deadline`. |
 | `--mode night` | The same while you sleep: keep 10%, run two jobs at a time, and be done after 7 hours. |

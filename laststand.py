@@ -581,14 +581,14 @@ HOW_MUCH = "Write 2M or 500k for tokens, 5usd or '$5' for dollars. Without the q
 
 
 def parse_budget(text: str) -> Budget:
-    """'2M', '500k', '1500000' -> tokens; '$5', '5usd' -> dollars. A comma only separates thousands: 2,50 is an
+    """'2M', '500k', '1500000' -> tokens; '$5', '5$', '5usd' -> dollars. A comma only separates thousands: 2,50 is an
     error, since many people mean 2.50 by it. So is a handful of tokens: that was meant to be dollars, or millions."""
-    m = re.fullmatch(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.?\d+)\s*([kmb])?\s*(usd|tokens?|tok)?",
+    m = re.fullmatch(r"(\$)?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.?\d+)\s*([kmb])?\s*(usd|\$|tokens?|tok)?",
                      text.strip().lower().replace("_", ""))
-    if not m or ("," in m[2] and m[3]):
+    if not m or ("," in m[2] and m[3]) or (m[1] and m[4] == "$"):
         raise ValueError(f"cannot read {short(text)!r} as a budget. {HOW_MUCH}")
     n = float(m[2].replace(",", "")) * {"k": 1e3, "m": 1e6, "b": 1e9, None: 1}[m[3]]
-    unit = "usd" if (m[1] or m[4] == "usd") else "tokens"
+    unit = "usd" if (m[1] or m[4] in ("usd", "$")) else "tokens"
     if n <= 0:
         raise ValueError(f"a budget has to be more than nothing. {HOW_MUCH}")
     if unit == "tokens" and n < 1000:
@@ -4083,8 +4083,8 @@ def command_line() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=text, description=text, argument_default=argparse.SUPPRESS)
         p.add_argument("repo", nargs="?", default=".", help="the repository (default: the current folder)")
         if name != "scan":
-            p.add_argument("-b", "--budget", help="tokens (2M, 500k) or dollars ($5, 5usd). Needed, unless your own "
-                                                  "settings have one")
+            p.add_argument("-b", "--budget", help="tokens (2M, 500k) or dollars ($5, 5$, 5usd). Needed, unless your "
+                                                  "own settings have one")
             p.add_argument("-g", "--goal", help="what a good outcome looks like, in a few English words")
             p.add_argument("--mode", help="burn (default): the budget expires, use it. conserve: it runs low, buy only "
                                           "what is good value. night: burn, but be done after 7 hours. Or your own")
