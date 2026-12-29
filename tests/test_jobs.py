@@ -562,6 +562,32 @@ def test_one_that_deletes_its_copy_does_not_harm_the_next(shop, capsys):
     assert chores(said(capsys, "scan", shop)[1]) == ["chore: x"] and nothing_left(shop)
 
 
+def test_only_copies_are_deleted(shop, work):
+    """They have numbers. A command, or somebody who tidies up, can have put anything else there."""
+    for folder in ("work", "bench"):
+        write(laststand.state_dir(shop), f"{folder}/mine/notes.txt", "x")
+        write(laststand.state_dir(shop), f"{folder}/7/left", "x")
+    listing(shop, 'print("stock.py")\n')
+    work()
+    assert go(shop, "--only", "chore")["jobs"][0]["verdict"] == "report"
+    left = sorted(p.relative_to(laststand.state_dir(shop)).as_posix() for folder in ("work", "bench")
+                  for p in laststand.state_dir(shop).glob(f"{folder}/*/*"))
+    assert left == ["bench/mine/notes.txt", "work/mine/notes.txt"]
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="nobody can delete the current folder there")
+@pytest.mark.parametrize("instead", ["open(here, 'w').close()", "os.symlink('/nowhere/at/all', here)",
+                                     "os.mkdir(here)", "os.mkdir(here, 0)"])
+def test_nor_does_one_that_puts_something_else_in_its_place(shop, capsys, instead):
+    listing(shop, "import os, shutil\nhere = os.getcwd()\nos.chdir('/')\nshutil.rmtree(here, ignore_errors=True)\n"
+                  f"{instead}\nprint('stock.py')\n")
+    text = (laststand.HOME / "config.toml").read_text()
+    chore = text[text.index("[job.chore]"):]
+    ours(text + chore.replace("chore", "b") + chore.replace("chore", "c"))
+    out = said(capsys, "scan", shop)[1]
+    assert out.count("  it lists 1 thing\n") == 3 and nothing_left(shop), out
+
+
 def test_the_code_of_a_repository_does_not_start_by_itself(shop, capsys, tmp_path, monkeypatch):
     """Python runs what it finds under this name where PYTHONPATH leads. For the tests, that is the copy. A command that
     only lists files must not start the code of whoever has written the repository."""
@@ -617,6 +643,53 @@ def test_a_folder_that_is_read_only_does_not_stay(shop, capsys, tmp_path):
     assert (tmp_path / "mine").stat().st_mode & 0o777 == 0o500
     (tmp_path / "mine").chmod(0o700)
     assert (tmp_path / "mine/precious.txt").read_text() == "x"
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="folders cannot be read-only there")
+@pytest.mark.parametrize("moment", ["chmod", "open", "scandir"])
+def test_what_is_still_running_in_a_copy_cannot_lead_us_out_of_it(tmp_path, monkeypatch, moment):
+    """A container sees nothing but the copy. But it can put a link in the place of a folder at any time, and whoever
+    follows that changes something of the user's."""
+    mine, copy = tmp_path / "mine", tmp_path / "copy"
+    for name in "ab":
+        write(copy, f"{name}/x", "")
+    for place in (mine / "folder", mine):
+        write(place, "precious.txt", "x")
+        place.chmod(0o500)
+    write(tmp_path, "file.txt", "x")
+    (tmp_path / "file.txt").chmod(0o400)
+    real = getattr(os, moment)
+
+    def swapped(name, *args, **kwargs):
+        if name in ("a", "b"):  # it has been seen as a folder
+            for link, place in (("a", mine), ("b", tmp_path / "file.txt")):
+                if not (copy / link).is_symlink():
+                    laststand.shutil.rmtree(copy / link)
+                    (copy / link).symlink_to(place)
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(os, moment, swapped)
+    laststand.unlock(str(copy))
+    monkeypatch.undo()
+    if moment != "scandir":  # that gets an open folder, and no name
+        assert (copy / "a").is_symlink() and (copy / "b").is_symlink()
+    assert [oct(place.stat().st_mode & 0o777) for place in (mine, mine / "folder", tmp_path / "file.txt")] == [
+        "0o500", "0o500", "0o400"]
+    for place in (mine, mine / "folder"):
+        place.chmod(0o700)
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="folders cannot be read-only there")
+def test_no_folder_stays_open(tmp_path, monkeypatch):
+    """There can be thousands of them, and no system lets a program have that many open."""
+    for name in "abc":
+        write(tmp_path, f"copy/{name}/x/y", "")
+    real, opened = os.open, []
+    monkeypatch.setattr(os, "open", lambda *args, **kwargs: opened.append(real(*args, **kwargs)) or opened[-1])
+    laststand.unlock(str(tmp_path / "copy"))
+    assert len(opened) == 7
+    for folder in opened:
+        with pytest.raises(OSError):
+            os.fstat(folder)
 
 
 def test_paths_in_the_copy_are_paths_here(shop, capsys):

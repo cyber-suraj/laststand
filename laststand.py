@@ -973,7 +973,7 @@ def list_work(s: RepoScan, limit: float, until: float, locked: bool) -> dict:
                     found[name], problem = bench.listing(k, bench.limit())
                     say(f"  {problem or f'it lists {len(found[name])} thing' + 's' * (len(found[name]) > 1)}")
             finally:
-                for path in place.glob("*"):  # and what others have left there that were killed
+                for path in copies_in(place):  # and what others have left there that were killed
                     drop_worktree(root, path)
     except (RuntimeError, OSError) as e:
         why = one_line(str(e))[:300]
@@ -2081,12 +2081,18 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
 FORCE = ("--force", "--force")
 
 
+def copies_in(folder: Path) -> list:
+    """The working copies in there, also those of runs that were killed. We give them numbers. Nothing else is ours to
+    delete: a command can put anything in the place of this folder."""
+    return sorted(path for path in folder.glob("*") if path.name.isdigit())
+
+
 def drop_worktree(root, path: Path) -> None:
     """Remove a working copy of ours, whatever state it is in. Never `git worktree prune`: it would forget worktrees
     of the user's on a disk that is not connected right now."""
     # A container that has outlived the tests can still put a link in the place of a folder. git would go through that
     # and delete what is behind it. Python does not. But on Windows, there is much that only git can delete.
-    if is_elsewhere(path):
+    if is_elsewhere(path) or path.is_file():
         with contextlib.suppress(OSError):
             path.unlink()
     with contextlib.suppress(OSError, RuntimeError):
@@ -2096,20 +2102,27 @@ def drop_worktree(root, path: Path) -> None:
         return
     with contextlib.suppress(RecursionError):  # tests can leave folders in folders in folders
         shutil.rmtree(path, ignore_errors=True)
-        if path.exists():
-            unlock(path)
+        if path.exists() and not WINDOWS:
+            unlock(str(path))
             shutil.rmtree(path, ignore_errors=True)
     if not path.exists():
         _git(root, "worktree", "remove", *FORCE, str(path))
 
 
-def unlock(folder) -> None:
-    """Some tools make folders read-only, such as Go those of its modules. Nobody can delete what is in there."""
+def unlock(name: str, folder: int | None = None) -> None:
+    """Some tools make folders read-only, such as Go those of its modules. Nobody can delete what is in there. This goes
+    from one open folder to the next, and never through a link: by the time that we get to a folder, there can be one in
+    its place, see above."""
+    with contextlib.suppress(OSError, ValueError, NotImplementedError):  # it is a link, or the system is an old one
+        os.chmod(name, 0o700, dir_fd=folder, follow_symlinks=False)
     with contextlib.suppress(OSError):
-        os.chmod(folder, 0o700)
-        for entry in os.scandir(folder):
-            if entry.is_dir(follow_symlinks=False):
-                unlock(entry.path)
+        here = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+        try:
+            for entry in os.scandir(here):
+                if entry.is_dir(follow_symlinks=False):
+                    unlock(entry.name, here)
+        finally:
+            os.close(here)
 
 
 def is_elsewhere(path: Path) -> bool:
@@ -2158,7 +2171,7 @@ class Worktree:
         for an answer."""
         path, self.patience = folder, patience
         if not gitdir:
-            path = next(p for n in itertools.count(1) if not (p := folder / str(n)).exists())
+            path = next(p for n in itertools.count(1) if not os.path.lexists(p := folder / str(n)))
             git(root, "worktree", "add", "-q", *FORCE, "--detach", str(path), commit, check=True, patience=patience())
         self.path, self.start = path, commit
         self.gitdir = gitdir or git(path, "rev-parse", "--absolute-git-dir", check=True)
@@ -2648,7 +2661,7 @@ class Run:
 
     def rescue(self) -> None:
         """Save what the jobs of a run had changed that was killed. close() removes its copies."""
-        copies = sorted(self.state.glob("work/*"))
+        copies = copies_in(self.state / "work")
         if copies:
             self.say("looking at what an earlier run has left behind")
         for path in copies:
@@ -3125,7 +3138,7 @@ class Run:
                 self.budget.spent += job.cap
                 self.drop(job)
         self.pool.shutdown()
-        for path in {*self.state.glob("work/*"), *self.state.glob("bench/*")}.difference(self.spared):
+        for path in {*copies_in(self.state / "work"), *copies_in(self.state / "bench")}.difference(self.spared):
             drop_worktree(self.root, path)  # also those of runs that were killed
 
     def save(self, stop: str, code: int) -> dict:
