@@ -179,7 +179,7 @@ single job, by the id that `laststand scan` prints in front of it:
 
 ```sh
 laststand run -b 1M --only tests,todo
-laststand run -b 1M --skip bughunt-4da047
+laststand run -b 1M --skip bughunt-4da047c
 ```
 
 `commits` is the review at the end of a run, and `custom` stands for the jobs that `--smart` proposes. The ones that

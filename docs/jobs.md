@@ -16,7 +16,8 @@ the `laststand.toml` of one. In the second case, everybody who runs laststand th
 
 `laststand scan` shows which jobs come of it, and spends nothing. From then on they are jobs like all others. The plan
 weighs their worth against their price, `--only` and `--skip` know their name, your tests decide whether their work
-lands, and what is done is [not offered again](how-it-works.md#done-before).
+lands, and what is done is [not offered again](how-it-works.md#done-before) before the line or the file changes. A
+better prompt does not change that. To do all of them once more with it, run `--again --only docstrings`.
 
 ## What the jobs are about
 
@@ -32,7 +33,7 @@ What is in the braces stands for the file or the line, and the prompt has to hav
 is one job for the whole repository.
 
 A line can have several parts, with a tab between them. Then `{1}` is the first one, `{2}` the second, and so on up to
-`{9}`.
+`{9}`. Where a line has nothing for one of them and others do, it is left empty.
 
 **Begin a line with the path of a file if there is one.** Then laststand knows how much there is to read, that the job
 is not worth doing again before this file has changed, and which others can run at the same time. While a job edits that

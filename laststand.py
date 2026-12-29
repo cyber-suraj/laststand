@@ -822,7 +822,7 @@ class RepoScan:
 
 def kind_of(name: str) -> str:
     """The kind of a single job, by its id."""
-    return re.sub("-[0-9a-f]{6}$", "", name)
+    return re.sub("-[0-9a-f]{7}$", "", name)
 
 
 def is_test_path(rel: str) -> bool:
@@ -851,7 +851,8 @@ def look_at(root: Path, name: str) -> FileInfo | None:
     if size == 0 or size > BIG:
         return None
     text = (root / name).read_text(encoding="utf-8", errors="ignore")
-    return FileInfo(name, size, text.count("\n") + 1, len(TODO_RE.findall(text)), is_test_path(name))
+    lines = text.count("\n") + (not text.endswith("\n"))
+    return FileInfo(name, size, lines, len(TODO_RE.findall(text)), is_test_path(name))
 
 
 def _candidate_files(root: Path, listed: list | None):
@@ -1012,9 +1013,10 @@ def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, 
                 say(f"note: no file here matches the files of [job.{name}] ({k.origin})")
         s.targets[name] = {}
         for line in lines:
-            first = line.split("\t")[0]
+            first = line if k.source == "files" else line.split("\t")[0]
             for said in (first, re.split(r"[:(]\d", first)[0]):  # many tools write src/a.py:12:3 or src/a.py(12,3)
-                if (place := posixpath.normpath(folder + said.replace(os.sep, "/"))) in tracked:
+                place = posixpath.normpath(folder + said.replace(os.sep, "/"))
+                if place in tracked or place.startswith(s.here) and place[len(s.here):] in s.dirty:
                     break
             else:
                 s.targets[name][line] = None
@@ -1026,7 +1028,7 @@ def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, 
                        "it may hold secrets" if is_secret(place) else
                        "" if look(path) else "a link, empty or too big"):
                 left_out.append(f"{place} ({why})")
-            elif look(path).loc >= k.min_lines:
+            else:
                 s.targets[name][path + line[len(said):]] = look(path)
         if left_out and k.source != "files":  # those were named one by one
             say(f"note: no {name} jobs for {some(list(dict.fromkeys(left_out)))}")
@@ -1292,7 +1294,7 @@ ONE_FILE = re.compile(r":\d+ \d+ [0-9a-f]+ ([0-9a-f]+) \w\0([^\0]+)")  # in what
 
 
 def job_id(kind: str, key: str) -> str:
-    return f"{kind}-{hashlib.sha1(f'{kind}:{key}'.encode()).hexdigest()[:6]}"
+    return f"{kind}-{hashlib.sha1(f'{kind}:{key}'.encode()).hexdigest()[:7]}"
 
 
 class Past:
@@ -1447,7 +1449,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         which files a job looks at, and how many lines they have. None: it is always offered. `file` is the one that it
         may edit, if that is not the key."""
         k, tid, file = KINDS[kind], job_id(kind, key), key if file is None else file
-        if not s.wants(kind, tid):
+        if not s.wants(kind, tid) or (about or {}).get(file, math.inf) < k.min_lines:
             return
         title = fill(k.title, names or found)
         if about is not None and (why := past.why_not(tid, file if k.write else "", about)):
@@ -1471,16 +1473,15 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
 
     hot, everything = sorted(code, key=heat, reverse=True), {f.path: f.loc for f in s.files}
     tested = tested_names([f.path for f in s.tests] + s.absent_tests)
-    least = {name: k.min_lines for name, k in KINDS.items()}
-    for f in (f for f in hot if f.loc >= least["tests"] and "_".join(_words(Path(f.path).stem)) not in tested):
+    for f in (f for f in hot if "_".join(_words(Path(f.path).stem)) not in tested):
         add("tests", f.path, {"path": f.path}, f.size / 4, sig(f), about={f.path: f.loc}, most=per_kind)
-    for f in sorted((f for f in code if f.todos and f.loc >= least["todo"]), key=lambda f: -f.todos):
+    for f in sorted((f for f in code if f.todos), key=lambda f: -f.todos):
         add("todo", f.path, {"path": f.path, "todos": f.todos}, f.size / 4,
             0.6 + min(1.0, f.todos / 5), about={f.path: f.loc}, most=per_kind)
-    for f in (f for f in hot if f.loc >= least["bughunt"]):
+    for f in hot:
         add("bughunt", f.path, {"path": f.path}, f.size / 4, sig(f), about={f.path: f.loc},
             most=max(3, per_kind * 3 // 5))
-    for f in sorted((f for f in code if f.loc >= least["refactor"]), key=lambda f: -f.loc):
+    for f in sorted(code, key=lambda f: -f.loc):
         add("refactor", f.path, {"path": f.path, "loc": f.loc}, f.size / 4,
             0.6 + min(1.0, f.loc / 1000), about={f.path: f.loc}, most=max(2, per_kind * 2 // 5))
     if code:
@@ -1519,15 +1520,17 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             about = everything or dict.fromkeys(s.listed or (), 0)
             add(kind, k.prompt, {}, min(s.tokens, 60_000), about=about, file="")
         targets = s.targets.get(kind, {})
+        # A part that only some of the lines have is empty in the others. One that none has can be meant as it is.
+        parts = max((line.count("\t") + 1 for line in targets), default=0)
+        slots = ["path"] if k.source == "files" else "123456789"[:parts]
         for line in sorted(targets, key=lambda x: -heat(targets[x])) if k.source == "files" else targets:
             f = targets[line]
-            slots = ["path"] if k.source == "files" else "123456789"
-            words = [one_line(word) for word in line.split("\t")[:9]]
+            words = [one_line(word) for word in line.split("\t")]
             names = [word if f and word == f.path else short(word, 100) for word in words]
-            add(kind, line, dict(zip(slots, words, strict=False)), f.size / 4 if f else 20_000,
-                sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
+            add(kind, line, dict(itertools.zip_longest(slots, words[:len(slots)], fillvalue="")),
+                f.size / 4 if f else 20_000, sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
                 len(targets) if k.source == "items" else per_kind, file=f.path if f else "",
-                names=dict(zip(slots, names, strict=False)))
+                names=dict(itertools.zip_longest(slots, names[:len(slots)], fillvalue="")))
     for text, write in [(t, False) for t in custom] + [(t, True) for t in custom_write]:
         tasks.append(Task(job_id("custom", text), "custom", text if len(text) <= 60 else text[:57] + "...",
                           text + rules(s, write), 20_000, write=write, pinned=True))
@@ -1615,7 +1618,8 @@ def estimate_tokens(t: Task, calib: Calibration, model: str = "") -> int:
 
 def goal_affinity(goal: str, kind: str) -> float:
     """1.0 (no match) .. 3.0: goal words that start with a kind keyword boost that kind."""
-    said = re.findall(r"[a-z]+", (goal or "").lower())
+    goal = (goal or "").lower()
+    said = {*re.findall(r"[^\W_]+", goal), *re.findall(r"[\w-]+", goal)}  # an "e-mail" is a "mail" as well
     hits = sum(any(w == word or (len(word) >= 3 and w.startswith(word)) for w in said) for word in KINDS[kind].words)
     return 1.0 + min(hits, 2)
 
@@ -1628,7 +1632,7 @@ def price(tasks: list, goal: str, budget: Budget, models: list, calib: Calibrati
     for t in tasks:
         # An oracle score sits on the same 0..3 scale as the keyword match it replaces.
         affinity = 3.0 * t.score / 100 if t.score is not None else goal_affinity(goal, t.kind)
-        factors[t.id] = [(KINDS[t.kind].value, f"for a `{t.kind}` job"),
+        factors[t.id] = [(KINDS[t.kind].value or float(t.pinned), f"for a `{t.kind}` job"),
                          (t.signal, "for what the scan has found there"), (affinity, "for the goal")]
         t.value = math.prod(x for x, _ in factors[t.id])
     rank = dict(done_per_kind or {})

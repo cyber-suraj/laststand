@@ -185,11 +185,11 @@ repository again meanwhile, git does not know the old copies any more. Then they
 ### Side by side
 
 Two jobs that may edit never work on the same file at the same time. The built-in jobs are about one file each, and
-wait until another one on that file has ended. A job of yours that may edit, or one that `--smart` has proposed, could
-change any file, so no other editing job runs beside it. While a repository has no tests at all, only one job at a time
-writes some, because the first one decides how they are set up. After that, only those for files of the same name wait
-for each other: the tests of `api/utils.py` and `web/utils.py` could end up in one file. Jobs that only read never have
-to wait for any of these.
+wait until another one on that file has ended. A job that may edit but names no file, such as one that you have typed
+or that `--smart` has proposed, could change any of them, so no other editing job runs beside it. While a repository
+has no tests at all, only one job at a time writes some, because the first one decides how they are set up. After that,
+only those for files of the same name wait for each other: the tests of `api/utils.py` and `web/utils.py` could end up
+in one file. Jobs that only read never have to wait for any of these.
 
 Still, a job can change more than the file it is about. When it is done, laststand puts its changes together with what
 others have committed meanwhile, file by file and line by line, as `git merge` would. If two of them have changed the

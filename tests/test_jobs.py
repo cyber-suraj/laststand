@@ -76,7 +76,7 @@ def test_one_job_for_each_file(shop, capsys):
     lines = [line for line in out.splitlines() if "docstrings" in line and "settings" not in line]
     assert code == 0 and [line.split("tok  ")[1] for line in lines] == ["docstrings: api/orders.py",
                                                                          "docstrings: stock.py"]
-    assert all(re.match(r"  docstrings-[0-9a-f]{6} +edit ", line) for line in lines)
+    assert all(re.match(r"  docstrings-[0-9a-f]{7} +edit ", line) for line in lines)
     first, _ = offered(shop, "docstrings")
     assert first.prompt.startswith("Add docstrings to `api/orders.py`.\n\nRules: ") and first.write
     assert first.file == "api/orders.py" and first.target_tokens == len(BODY) * 3 // 4
@@ -111,10 +111,10 @@ def test_one_job_for_each_thing_on_a_list(shop):
         """)
     jobs = offered(shop, "chore")
     assert [(t.title, t.file, t.prompt.split("\n")[0]) for t in jobs] == [
-        ("Chore: Say hello", "", "Do this: Say hello ({2}, {3})"),
+        ("Chore: Say hello", "", "Do this: Say hello (, )"),
         ("Chore: stock.py", "stock.py", "Do this: stock.py (It counts wrong, 12)"),
-        ("Chore: nowhere.py", "", "Do this: nowhere.py (x, {3})"),
-        ("Chore: api/orders.py", "api/orders.py", "Do this: api/orders.py (y, {3})")]
+        ("Chore: nowhere.py", "", "Do this: nowhere.py (x, )"),
+        ("Chore: api/orders.py", "api/orders.py", "Do this: api/orders.py (y, )")]
     assert [t.target_tokens for t in jobs] == [20_000, len(BODY) // 4, 20_000, len(BODY) * 3 // 4]
 
 
@@ -198,6 +198,31 @@ def test_a_submodule_is_no_file(shop, tmp_path):
     assert offered(shop, "look", "list") == []
 
 
+def test_a_new_file_that_nobody_has_committed(shop, capsys):
+    """No job could see it."""
+    write(shop, "new.py", BODY)
+    ours('[job.list]\nitems = ["new.py", "nowhere.py"]\nprompt = "{1}"\nwrite = true\n')
+    out = said(capsys, "scan", shop)[1]
+    assert "note: no list jobs for new.py (uncommitted changes)\n" in out
+    assert " list: new.py" not in out and " list: nowhere.py\n" in out
+    out = said(capsys, "scan", shop / "api")[1]  # that is somewhere else, and not in the folder that counts here
+    assert " list: new.py\n" in out
+    write(shop, "api/fresh.py", BODY)
+    ours('[job.list]\nitems = ["api/fresh.py", "web/fresh.py"]\nprompt = "{1}"\n')
+    out = said(capsys, "scan", shop / "api")[1]
+    assert "note: no list jobs for api/fresh.py (uncommitted changes)\n" in out and " list: web/fresh.py\n" in out
+
+
+@pytest.mark.skipif(laststand.WINDOWS, reason="no such names on Windows")
+def test_a_file_name_with_a_tab_is_one_name(shop):
+    """Nothing else than such a name can stand where git lists files."""
+    for name in ("x\ty.sql", "stock.py\tz.sql", "plain.sql"):
+        write(shop, name, "select 1;\n")
+    commit(shop)
+    ours('[job.sql]\nfiles = ["*.sql"]\nprompt = "Tidy {path}"\nwrite = true\n')
+    assert [t.file for t in offered(shop, "sql")] == ["plain.sql"]  # no prompt could name the others
+
+
 def test_small_files_and_long_lists(shop):
     for n in range(12):
         write(shop, f"many/m{n:02}.py", BODY + "x = 1\n" * n)
@@ -208,9 +233,13 @@ def test_small_files_and_long_lists(shop):
         return [t.file[-6:-3] for t in offered(shop, "look")]
     assert look() == ["m11", "m10", "m09", "m08", "m07"]  # as many as of the other kinds
     assert look("most = 2\n") == ["m11", "m10"] and len(look("most = 100\n")) == 12
-    assert look(f"min-lines = {len((BODY + 'x').splitlines()) + 11}\n") == ["m11"]
-    ours(f'[job.list]\nprompt = "{{1}}"\nitems = {[str(n) for n in range(30)]}\n')
-    assert len(offered(shop, "list")) == 30  # somebody has written down all of them
+    longest = len(BODY.splitlines()) + 11
+    assert look(f"min-lines = {longest}\n") == ["m11"] and look(f"min-lines = {longest + 1}\n") == []
+    write(shop, "many/m11.py", (shop / "many/m11.py").read_text().rstrip("\n"))
+    commit(shop)
+    assert look(f"min-lines = {longest}\n") == ["m11"]  # the last line is one, whether it is ended or not
+    ours(f'[job.list]\nprompt = "{{1}}"\nitems = {[str(n) for n in range(30)]}\nmin-lines = 9\n')
+    assert len(offered(shop, "list")) == 30  # somebody has written down all of them, and none is a file
 
 
 def test_a_folder_further_down(shop, capsys):
@@ -286,7 +315,7 @@ def test_a_built_in_kind_can_be_changed(shop):
     ('[job.x]\nprompt = "x"\nsource = "files"', "[job.x] source: there is no such key"),
     ('[job."a b"]\nprompt = "x"', "[job.a b]: a kind of job needs a short name of small letters"),
     ('[job.Docs]\nprompt = "x"', "a kind of job needs a short name"), ('[job.-x]\nprompt = "x"', "needs a short name"),
-    ('[job.x-1a2b3c]\nprompt = "x"', "needs a short name"), ('[job.commits-run]\nprompt = "x"', "needs a short name"),
+    ('[job.x-1a2b3c4]\nprompt = "x"', "needs a short name"), ('[job.commits-run]\nprompt = "x"', "needs a short name"),
     ('[jobs.x]\nprompt = "x"', '[jobs]: Did you mean "job"?'),
     ('[job]\nprompt = "x"', "job has to be a table: [job.NAME]"),
 ])
@@ -419,6 +448,15 @@ def test_a_goal_can_speak_for_them(shop, capsys):
     code, out = said(capsys, "plan", shop, "-b", "3M", "-g", "document the api, and a glossary", "--why",
                      "--only", "docstrings,glossary")
     assert code == 0 and out.count("x 2 for the goal") == 2 and "matched no kind" not in out
+
+
+@pytest.mark.parametrize("words, goal", [
+    ("i18n", "fix the I18N files"), ("a11y", "a11y"), ("größe", "Größen angleichen"), ("e-mail", "all e-mails"),
+    ("mail", "all e-mails"), ("budget", "tidy parse_budget")])
+def test_any_word_can_speak_for_them(shop, words, goal):
+    ours(f'[job.look]\nprompt = "x"\nwords = ["{words}"]\n')
+    laststand.settings({"cmd": "scan"}, shop)
+    assert laststand.goal_affinity(goal, "look") == 2 and laststand.goal_affinity("none of that", "look") == 1
 
 
 def test_they_go_by_their_names(shop, capsys):
@@ -591,6 +629,16 @@ def test_paths_in_the_copy_are_paths_here(shop, capsys):
     laststand.find_targets(s)
     lines = [(line.replace("\\", "/"), f and f.path) for line, f in s.targets["chore"].items()]
     assert lines == [("stock.py\tapi/orders.py:3", "stock.py"), ("/etc/passwd\tx", None), ("../x.py\ty", None)]
+
+
+def test_parts_of_a_line_stay_in_their_places(shop):
+    """An empty one is empty, and no braces are left over. But what no line has a part for can be meant as it is."""
+    listing(shop, r"""print("9\tCrash\t\n10\tSlow\tSince May\n11\n\tNo number\tx\n\t\t")""",
+            prompt=r"{1}|{2}|{3}|\d{4}")
+    prompts = [t.prompt.split("\n")[0] for t in offered(shop, "chore")]
+    assert prompts == [r"9|Crash||\d{4}", r"10|Slow|Since May|\d{4}", r"11|||\d{4}", r"|No number|x|\d{4}"]
+    ours('[job.list]\nitems = ["1\\tone", "2"]\ntitle = "Do {1}: {2}."\nprompt = "{1}"\n')
+    assert [t.title for t in offered(shop, "list")] == ["Do 1: one.", "Do 2: ."]
 
 
 @pytest.mark.parametrize("line, file", [
@@ -830,6 +878,14 @@ def test_no_number_breaks_a_plan(shop, capsys, numbers):
     laststand.price(tasks, "", laststand.parse_budget("2M"), ["haiku", "opus"], laststand.Calibration())
     assert min(o.tokens for t in tasks for o in t.options) >= 1000
     assert min(o.cost for t in tasks for o in t.options) >= 25
+
+
+def test_what_is_worth_nothing_is_not_bought(shop, capsys):
+    """Except for what somebody has typed."""
+    ours('[job.custom]\nvalue = 0\n[job.look]\nprompt = "x"\ntitle = "Look around"\nvalue = 0\n')
+    out = said(capsys, "plan", shop, "-b", "2M", "--no-test", "--task", "Explain the api folder")[1]
+    listed = out.split("plan:")[0]
+    assert "Explain the api folder" in listed and "Look around" not in listed
 
 
 def test_before_the_first_commit(tmp_path, capsys):
@@ -1228,7 +1284,8 @@ EXAMPLES = {
                   ("Fix lint findings in stock.py", "stock.py", "does: stock.py:3:9: F841 Unused;\n")]),
     "translations": (None, [("translations: locale/de.po", "locale/de.po", "`msgstr` entries in `locale/de.po`"),
                             ("translations: locale/fr.po", "locale/fr.po", "`msgstr` entries in `locale/fr.po`")]),
-    "type-errors": ("web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n",
+    "type-errors": ("web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+                    "  The expected type comes from property 'total'.\n",
                     [("Fix web/cart.js(12,5): error TS2322: Type 'string' is not assignable to type 'number'.",
                       "web/cart.js", "says: web/cart.js(12,5): error TS2322")]),
 }

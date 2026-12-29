@@ -52,7 +52,7 @@ def plain_view(args):
     ('smart-model = "opus"', ["--smart-model", "opus"]),
     ('deadline = "2h"', ["--deadline", "2h"]), ("deadline = 90", ["--deadline", "90"]),
     ('task-timeout = "5m"', ["--task-timeout", "5m"]), ('only = ["tests"]', ["--only", "tests"]),
-    ('skip = ["todo", "ci"]', ["--skip", "todo,ci"]), ('skip = "ci-1a2b3c"', ["--skip", "ci-1a2b3c"]),
+    ('skip = ["todo", "ci"]', ["--skip", "todo,ci"]), ('skip = "ci-1a2b3c4"', ["--skip", "ci-1a2b3c4"]),
     ('exclude = ["docs/", "*.lock"]', ["--exclude", "docs/", "--exclude", "*.lock"]),
     ('exclude = "a, b"', ["--exclude", "a, b"]),  # a pattern can have a comma
 ])
@@ -114,14 +114,14 @@ def test_a_repository_cannot_ask_for_more_commits(repo, decided, capsys, yours):
     assert args.max_commits == without and "laststand.toml" not in args.files
 
 
-ONE = "tests-1a2b3c"
+ONE = "tests-1a2b3c4"
 
 
 @pytest.mark.parametrize("yours, repository, wanted, unwanted", [
     ([], ["docs", ONE], ["docs", ONE], ["tests", "ci"]), (["docs"], [], ["docs"], ["ci", "tests"]),
     (["docs", "ci"], ["docs", "tests"], ["docs"], ["ci", "tests", ONE]),
-    (["docs", "tests"], ["ci", ONE], [ONE], ["docs", "ci", "tests-000000"]),
-    (["ci", ONE], ["docs", "tests"], [ONE], ["docs", "ci", "tests-000000"]),
+    (["docs", "tests"], ["ci", ONE], [ONE], ["docs", "ci", "tests-0000000"]),
+    (["ci", ONE], ["docs", "tests"], [ONE], ["docs", "ci", "tests-0000000"]),
 ])
 def test_a_repository_can_only_leave_out_some_of_the_jobs_that_you_want(repo, decided, yours, repository, wanted,
                                                                          unwanted):
@@ -129,13 +129,13 @@ def test_a_repository_can_only_leave_out_some_of_the_jobs_that_you_want(repo, de
     theirs(repo, f"[settings]\nonly = {repository}\n")
     s = scan(repo)
     s.only = decided("scan", repo).only
-    kinds = {name: (re.sub("-[0-9a-f]{6}$", "", name), name) for name in (*wanted, *unwanted)}
-    assert [name for name, (kind, tid) in kinds.items() if s.wants(kind, tid if tid != kind else f"{kind}-ffffff")
+    kinds = {name: (re.sub("-[0-9a-f]{7}$", "", name), name) for name in (*wanted, *unwanted)}
+    assert [name for name, (kind, tid) in kinds.items() if s.wants(kind, tid if tid != kind else f"{kind}-fffffff")
             ] == wanted
     assert decided("scan", repo, "--only", "ci").only == ["ci"]  # what you type still counts more
 
 
-@pytest.mark.parametrize("yours, repository", [("ci", "docs"), ("tests-000000", ONE)])
+@pytest.mark.parametrize("yours, repository", [("ci", "docs"), ("tests-0000000", ONE)])
 def test_if_they_have_no_job_in_common_you_have_to_decide(repo, decided, capsys, yours, repository):
     ours(f'[settings]\nonly = ["{yours}"]\n')
     theirs(repo, f'[settings]\nonly = ["{repository}"]\n')
@@ -261,7 +261,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ("[settings]\nzzz = 1", "There are: "),
     ("exclude = []\n[settings]\n", "exclude has to stand below a line with [settings]"),
     ('[settings]\nskip = ["refacter"]', 'skip: there is no "refacter". Did you mean "refactor"?'),
-    ('[settings]\nonly = ["test-1a2b3c"]', 'only: there is no "test-1a2b3c"'),
+    ('[settings]\nonly = ["test-1a2b3c4"]', 'only: there is no "test-1a2b3c4"'),
     ('[settings]\nmodels = ["haiku", "gpt"]', 'models: there is no "gpt". There are: haiku, sonnet, opus'),
     ('[settings]\nmodels = []', "models takes"), ("[settings]\nonly = { tests = 1 }", "only takes"),
     ("[settings]\nskip = [1]", "skip takes"), ("[settings]\nexclude = { a = 1 }", "exclude takes"),
@@ -893,8 +893,8 @@ def test_naming_a_single_job_leaves_out_others_of_its_kind(shop, monkeypatch, ca
 def test_a_repository_can_name_the_review_of_a_run(shop):
     """Its id is not known before there is something to review."""
     s = scan(shop)
-    s.only = ["commits-1a2b3c"]
-    assert s.wants("commits") and not s.wants("tests") and not s.wants("commits", "commits-ffffff")
+    s.only = ["commits-1a2b3c4"]
+    assert s.wants("commits") and not s.wants("tests") and not s.wants("commits", "commits-fffffff")
 
 
 def test_nothing_left_is_not_the_same_as_no_source_files(repo, capsys):
