@@ -62,7 +62,7 @@ cd your-repository
 laststand                                       # free: how much of your Claude plan is used, and what fits that
 laststand scan                                  # free: what could be done here
 laststand plan -b 2M -g "tests and bug fixes"   # free without --smart: what 2M tokens would buy
-laststand run  -b 2M -g "tests and bug fixes"   # shows the plan, asks, then spends
+laststand run  -b 2M -g "tests and bug fixes" --deadline 2h   # shows the plan, asks, then spends
 ```
 
 The plan names the command that will run your tests, such as `npm test` or `python -m pytest`. If it is not the right
@@ -116,8 +116,8 @@ the two is parked: it stays off the branch, and you get its changes as a patch, 
 | See how much is left, and until when | `laststand` |
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
 | Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
-| Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
-| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
+| Get a question answered | `laststand run -b 300k --deadline 1h -t "Compare three ways to rate limit our API"` |
+| Get your own change made | `laststand run -b 500k --deadline 1h -w "Port the config loader to TOML"` |
 | Try everything without spending | `laststand run -b 2M --executor mock -y` |
 
 You can run it again whenever there is something left to use up. It does not buy the same twice: what it has done is not
@@ -130,7 +130,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 |---|---|
 | `-b`, `--budget` | `2M` or `500k` are tokens, `'$5'` or `5usd` are dollars. Quote the `$`, or your shell replaces it. |
 | `-g`, `--goal` | What a good outcome looks like, in a few English words. Jobs that match are worth up to 3 times more. |
-| `--mode burn` | The default, for a budget that expires: use all but 5% of it. |
+| `--mode burn` | The default, for a budget that expires: use all but 5% of it. Needs `--deadline`. |
 | `--mode night` | The same while you sleep: keep 10%, run two jobs at a time, and be done after 7 hours. |
 | `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
 | `-t`, `--task` | One more job that writes a report. Repeatable. |
@@ -145,7 +145,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
 | `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. `--no-smart` is for those who have it in their settings. |
 | `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
-| `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
+| `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. Burn mode does not start without one: it [spends all it can](#who-pays), so it has to know until when. |
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
 | `--no-config` | Read none of the two files below. |
@@ -182,7 +182,8 @@ you, and asks before they count.
 copy.
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
-stopped it, `2` it did not start, for example because your tests fail already, `130` you interrupted it.
+stopped it, `2` it did not start, for example because your tests fail already or a limit is reached, `130` you
+interrupted it.
 
 ## How it decides
 
@@ -281,7 +282,12 @@ In the folder of a project, this uses some of what would be lost. It shows you t
 Claude does not say how many tokens you have left. So begin small, and look here again afterwards.
 ```
 
-The numbers are those of the `/usage` screen in Claude Code, and asking for them is free.
+The numbers are those of the `/usage` screen in Claude Code, and asking for them is free. A run shows them too, before
+it asks you. It does not begin once a limit is reached, and goes without a model whose own limit is.
+
+**Burn mode needs a deadline**, or it could use up on Tuesday what you need until Sunday. Take the reset, or the time
+when you want to work yourself again. To set one for good, see
+[Modes](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#modes).
 
 **Turn off paid usage beyond your plan first**, if you never want to pay for any. laststand stops the run as
 soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then.

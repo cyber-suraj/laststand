@@ -2011,6 +2011,11 @@ class Window(NamedTuple):
             text += f". If it goes on like this, it is used up in about {span(left // step * step)}"
         return text
 
+    def only_for(self, model: str) -> bool:
+        """Whether this is a limit of that model alone. One of them can say Opus 5.6 and the other claude-opus-5-6."""
+        limit, model = (set(re.findall("[a-z]+", name.lower())) - {"claude"} for name in (self.model, model))
+        return bool(limit & model)
+
 
 def read_window(row: dict) -> Window:
     """A row of the report. Its kinds are the server's, and there can be new ones. The names are those of the screen."""
@@ -4028,11 +4033,11 @@ def command_line() -> argparse.ArgumentParser:
         p.add_argument("--smart", action=argparse.BooleanOptionalAction,
                        help="spend a little on a model that scores the jobs against your goal and may propose more")
         p.add_argument("--smart-model", help="the model for --smart (default: haiku)")
+        p.add_argument("--deadline", help="be done after this long (45m, 2h): no job starts that would need longer, "
+                                          "and one that still runs is stopped. Burn mode does not run without it")
         if name == "plan":
             p.add_argument("--why", action="store_true", help="say what the value and the size of each job come from")
         if name == "run":
-            p.add_argument("--deadline", help="be done after this long (45m, 2h): no job starts that would need "
-                                              "longer, and one that still runs is stopped")
             p.add_argument("--task-timeout", help="stop a single job after this long (default: 15m)")
             p.add_argument("--executor", choices=["claude", "mock"],
                            help="mock: go through the whole run without spending or changing anything")
@@ -4171,6 +4176,25 @@ def command(args, root: Path) -> int:
         print(f"error: {problem}\n{quoted(theirs)}\n{way}, or go without: then add --no-test, and nothing checks what "
               "the jobs change", file=sys.stderr)
         return 2
+    endless = not (args.thrifty or args.deadline or mock)
+    windows, paid = [], False
+    if args.cmd == "run" and not mock:
+        windows, paid = usage(payer)
+        reached = [w for w in windows if w.used >= 100]
+        models = [m for m in models if not any(w.only_for(m) for w in reached)]
+        if any(w.kind in SHARED for w in reached):
+            problem = "the limit is reached, and laststand does not go beyond it"
+        elif not models:
+            problem = f"the limit of {', '.join(args.models)} is reached. Name other models with --models"
+        elif endless:
+            problem = (f"mode {args.mode} spends all it can, so it has to know until when. Add --deadline "
+                       f"{time_to_burn(windows) or '15m'}, for example")
+            if args.mode != "conserve":  # its settings can be changed
+                problem += ". Or spend little, on what is worth most: --mode conserve"
+        if problem:
+            say("\n".join([f"paid by: {payer}", *how_full(windows, paid, payer)]))
+            print(f"error: {problem}", file=sys.stderr)
+            return 2
     find()
     calib = Calibration()
     per_kind, dropped = 5, 0
@@ -4232,7 +4256,10 @@ def command(args, root: Path) -> int:
         print(f"settings: {args.files}")
     if s.off:
         print(f"files off limits: {len(s.off)}")
-    print(f"paid by: {payer or 'nobody yet: ' + problem}")
+    used_up = how_full(windows, paid, payer) if args.cmd == "run" and not mock else []
+    print("\n".join([f"paid by: {payer or 'nobody yet: ' + problem}", *used_up]))
+    if models != args.models:
+        print(f"note: without {', '.join(m for m in args.models if m not in models)}: that limit is reached")
     if budget.counting(models):
         print(budget.counting(models))
     print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
@@ -4256,6 +4283,11 @@ def command(args, root: Path) -> int:
     if not args.thrifty and picks and used < 0.8 * capacity:
         print(f"note: only {used / capacity:.0%} of the budget has work to go to. Add jobs with --task / "
               f"--write-task, {'raise --max-commits, ' if full else ''}or let --smart propose some.")
+    if endless:
+        print(f"note: mode {args.mode} spends all it can. To run this, add --deadline: until when")
+    for w in windows:
+        if w.kind in SHARED and not args.thrifty and w.resets < began + args.deadline:
+            print(f"note: {w.name}: that resets before the deadline. What runs after it uses up the next one")
     if args.cmd == "plan" or not picks:
         return 0 if picks else 1
 

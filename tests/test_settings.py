@@ -66,7 +66,8 @@ def test_a_setting_counts_like_the_option_of_the_same_name(repo, decided, line, 
     assert plain_view(decided("run", repo, "-b", "1M")) != plain_view(said) or line == "smart = false"
 
 
-def test_what_is_built_in(repo, decided):
+def test_what_is_built_in(repo, decided, monkeypatch):
+    monkeypatch.delitem(laststand.BUILT_IN["mode"]["burn"], "deadline")  # only the tests have one
     args = decided("run", repo, "-b", "1M")
     assert (args.mode, args.jobs, args.reserve, args.max_commits) == ("burn", 4, 0.05, 15)
     assert (args.models, args.smart_model, args.task_timeout) == (["haiku", "sonnet", "opus"], "haiku", 900)
@@ -483,7 +484,8 @@ def test_the_night_has_an_end(repo, decided):
                                          ('deadline = "150m"', " | done in 2.5 h at most"),
                                          ('deadline = "90m"', " | done in 90 min at most"),
                                          ('deadline = "10s"', " | done in 1 min at most")])
-def test_a_deadline_that_nobody_has_typed_can_be_seen(repo, capsys, line, shown):
+def test_a_deadline_that_nobody_has_typed_can_be_seen(repo, capsys, monkeypatch, line, shown):
+    monkeypatch.delitem(laststand.BUILT_IN["mode"]["burn"], "deadline")
     ours(f"[settings]\n{line}\n")
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
     assert f"budget 2.0M tok{shown} | mode burn" in capsys.readouterr().out

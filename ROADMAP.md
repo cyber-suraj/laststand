@@ -5,9 +5,7 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 ## 0.2: a run you can walk away from
 
-1. **A budget you can see.** `laststand` alone shows who pays, how much of the limit is used, when it
-   resets, and the command to run. Burn mode names the limit it will use up.
-2. **Output for everyone.** One full line per job, totals first, `--json`, and a command to run at the end.
+1. **Output for everyone.** One full line per job, totals first, `--json`, and a command to run at the end.
 
 ## Noted for later
 
@@ -18,6 +16,8 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
   switch that hands an unattended agent a shell.
 - **Other agents.** One function starts Claude Code. An adapter for another command line agent can sit next
   to it, once someone needs it and can test it.
+- **A share of the limit as a budget**, such as `-b 20%`. Claude Code says how many percent are used, but not how
+  many tokens one is. laststand would have to measure that during the run, and plan again each time.
 - **`laststand clean`**, for old branches and reports.
 
 ## Not planned

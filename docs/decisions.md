@@ -185,3 +185,17 @@ nobody can answer can make the file their own there, and has decided the same wi
 A command prints a list, and laststand does the rest. It could print prompts, prices or whole jobs instead. But then
 each such program would have to know how laststand works, and nobody could tell from the file what will be asked of the
 model. With a list, any tool that can name a file will do, and most of them exist already.
+
+## 15. A run that spends all it can needs a deadline (2026-12-29)
+
+Burn mode is for what would expire anyway. But nothing kept anybody from starting it in the middle of the week, and then
+it used up what they needed until the reset. The numbers alone cannot rule that out. They say how much is used, not what
+you still have to do. So you say until when: that is the reset, or the moment when you want to work yourself again.
+
+laststand could take the next reset by itself, or ask. But there is one of the session and one of the week, which are
+days apart, and a script cannot answer. A wrong guess costs a week. So without a deadline no run starts, and the message
+names one that fits. Those who always want the same set it once in their `config.toml`. The price: commands that worked
+with 0.1 end with exit code 2.
+
+A share of the limit would be a better budget than a number of tokens. But Claude Code only says how many percent are
+used, and nobody says how many tokens one is.

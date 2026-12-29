@@ -1,5 +1,6 @@
 """The documents say what the code does."""
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -11,6 +12,7 @@ import laststand
 
 ROOT = Path(laststand.__file__).resolve().parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
+PAGES = sorted(p.relative_to(ROOT).as_posix() for p in [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md")])
 
 
 @pytest.mark.parametrize("tag, ok", [(f"v{laststand.VERSION}", True), ("v9.9.9", False)])
@@ -70,7 +72,7 @@ def test_every_mode_is_documented_with_its_settings():
     assert set(rows) == set(laststand.MODES)
     for name, (_, reserve, jobs, more) in rows.items():
         said = f"reserve = {reserve}\njobs = {jobs}\n{more}".replace("`", "")
-        assert tomllib.loads(said) == laststand.MODES[name], name
+        assert tomllib.loads(said) == tomllib.loads(laststand.CATALOG)["mode"][name], name
 
 
 def test_every_key_of_a_job_is_documented_with_what_it_is_by_default():
@@ -117,8 +119,7 @@ def links(page) -> list[str]:
     return ["".join(link) for link in re.findall(r"\]\(([^)\s]+)\)|(?:src|href)=\"([^\"]+)\"", text)]
 
 
-@pytest.mark.parametrize("page", sorted(p.relative_to(ROOT).as_posix() for p in
-                                        [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md")]))
+@pytest.mark.parametrize("page", PAGES)
 def test_links_between_documents_lead_somewhere(page):
     for target in links(page):
         ours = OURS.match(target)
@@ -131,6 +132,29 @@ def test_links_between_documents_lead_somewhere(page):
             heads = re.findall(r"^#+ (.+)$", file.read_text(encoding="utf-8"), re.M)
             slugs = {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads}
             assert anchor in slugs, f"{page} links to {target}"
+
+
+def commands(page):
+    """What a page tells its readers to type: lines of an example, and words in the middle of a text."""
+    text = (ROOT / page).read_text(encoding="utf-8")
+    examples = "\n".join(re.findall(r"(?ms)^```[^\n]*\n(.*?)^```", text))
+    for line in re.findall(r"(?m)^(?:\$|) *(laststand .*)$", examples) + re.findall(r"`(laststand [^`\n]+)`", text):
+        yield shlex.split(line, comments=True)[1:]
+
+
+@pytest.mark.parametrize("page", [page for page in PAGES if page not in ("CHANGELOG.md", "ROADMAP.md")])
+def test_every_command_in_the_documents_works(page, repo, tmp_path):
+    """At least laststand takes it. In burn mode, a run needs a deadline."""
+    (tmp_path / "home").mkdir(exist_ok=True)
+    (tmp_path / "home/config.toml").write_text("[mode.friday]\ndeadline = '8h'\n")  # one of the examples
+    for words in commands(page):
+        if words == ["--version"]:  # it ends the program
+            continue
+        typed = vars(laststand.command_line().parse_args(words))
+        if typed["cmd"] in ("scan", "plan", "run"):
+            typed.pop("repo")
+            args = laststand.settings(typed, repo)
+            assert args.cmd != "run" or args.executor == "mock" or args.thrifty or args.deadline, words
 
 
 def test_readme_can_be_read_without_the_files_next_to_it():

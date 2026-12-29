@@ -18,10 +18,10 @@ everything, a small one keeps it for the jobs where it matters most.
 
 ## What is left of your plan
 
-`laststand` alone shows the limits of your Claude plan, as the `/usage` screen of Claude Code does. For that, laststand
-asks the installed `claude` for a report. It costs nothing, but takes a few seconds, so `scan` and `plan` do without.
-Only Claude Code 2.1.273 and later give one, and they call it experimental. Without it, laststand says that it does not
-know, and goes on.
+`laststand` alone and the question before a run show the limits of your Claude plan, as the `/usage` screen of Claude
+Code does. For that, laststand asks the installed `claude` for a report. It costs nothing, but takes a few seconds, so
+`scan` and `plan` do without. Only Claude Code 2.1.273 and later give one, and they call it experimental. Without it,
+laststand says that it does not know, and goes on.
 
 What it says about the end is arithmetic. If 39% of a session are used after 3 h 40 min of its 5 hours, it will be 53%
 after all of them, and 47% are lost. The same goes for the 7 days of a week. In the first tenth of either, it is too
@@ -30,6 +30,12 @@ early to say. Other limits have no forecast, because nobody says how long they a
 `laststand` proposes a command that fits. It is one in burn mode only if some of the week would be lost. What a session
 leaves over can still be used later in the week, so that alone is no reason. Its deadline is the next reset, or 2 hours
 if that is further away. It never goes beyond the end of the week.
+
+| Before a run | What happens |
+|---|---|
+| A limit of all models is reached | No run starts, exit code 2 |
+| A limit of one model is reached | The run goes without that model. If there is no other, it does not start |
+| In burn mode, a limit resets before the deadline | A note says so: what runs after that uses up the next one |
 
 Nobody says how many tokens a percent is. So laststand cannot tell what share of your limit a budget will take. A small
 run shows it: look at the numbers again afterwards.
@@ -130,7 +136,7 @@ dynamic programming over 2,000 steps of the budget. Costs are rounded up to a st
 the budget.
 
 - **Burn mode** keeps 5% of the budget in reserve and allows every option. Jobs that do not fit go on a
-  *standby* list, for the money left over when jobs cost less than planned.
+  *standby* list, for the money left over when jobs cost less than planned. It needs a deadline.
 - **Night mode** is burn mode with 10% in reserve, two jobs at a time, and an end after 7 hours.
 - **Conserve mode** keeps 20%, has no standby list, and only allows options whose worth per cost is at least
   that of the median job's best option. A job you asked for always keeps its best option.
@@ -323,7 +329,7 @@ itself: see [Your own kinds of jobs](jobs.md#commands).
 much for a repository, let the command start a container which gets nothing but the copy:
 
 ```sh
-laststand run -b 2M --test 'docker run --rm --init --network none -u "$(id -u):$(id -g)" -v "$PWD":/src -w /src node:22 npm test'
+laststand run -b 2M --deadline 2h --test 'docker run --rm --init --network none -u "$(id -u):$(id -g)" -v "$PWD":/src -w /src node:22 npm test'
 ```
 
 `-u` lets laststand delete what the tests leave behind. `--init` lets it stop them. Tests that ignore this go on in

@@ -44,7 +44,7 @@ They go by the names of the options, without the dashes in front.
 | Setting | Takes | In a repository | Unless you say otherwise |
 |---|---|---|---|
 | `budget` | tokens or dollars: `"2M"`, `500_000`, `"$5"` | no | none, a run needs one |
-| `deadline` | a duration: `"45m"`, `"2h"` | no | none |
+| `deadline` | a duration: `"45m"`, `"2h"` | no | none, and [burn mode](#modes) needs one |
 | `mode` | the name of [a mode](#modes) | no | `"burn"` |
 | `models` | a list of [models](#models) | no | `["haiku", "sonnet", "opus"]` |
 | `jobs` | how many jobs may run at a time | no | what the mode says |
@@ -183,8 +183,8 @@ Jobs can still *read* these files. To keep something from being read, do not com
 single job, by the id that `laststand scan` prints in front of it:
 
 ```sh
-laststand run -b 1M --only tests,todo
-laststand run -b 1M --skip bughunt-4da047c
+laststand run -b 1M --deadline 2h --only tests,todo
+laststand run -b 1M --deadline 2h --skip bughunt-4da047c
 ```
 
 `commits` is the review at the end of a run, and `custom` stands for the jobs that `--smart` proposes. The ones that
@@ -202,6 +202,14 @@ A mode is a set of settings with a name. Three are built in:
 
 In your own file, `[mode.burn]` changes one of them, and any other name makes a new one. It begins as a copy of the
 `burn` in this table, whatever you have changed about that one, and it can have all settings except `mode`.
+
+A run spends all it can unless the mode is `thrifty`. So it needs a deadline, and does not start without one. This one
+is for those who do not want to type it each time:
+
+```toml
+[mode.burn]
+deadline = "2h"
+```
 
 ## Models
 

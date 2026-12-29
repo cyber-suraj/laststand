@@ -42,7 +42,8 @@ settled.
   name to a set of options. A new release of laststand is not needed for either.
 - **`laststand` alone says where you stand:** who pays, how much of your plan's limits is used, when they reset, whether
   some of it will be lost then, and the command that fits. It asks Claude Code for what its `/usage` screen shows, which
-  is free.
+  is free. A run shows the same before it asks. It does not begin once a limit is reached, and goes without a model
+  whose own limit is.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
 - More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.
@@ -58,6 +59,8 @@ settled.
 
 - **`laststand run --yes` now also needs `--test` or `--no-test` in a repository with tests**, and ends with exit code 2
   without them. Your tests would run what a model has written, and nobody has agreed to that yet.
+- **Burn mode needs `--deadline` now**, and ends with exit code 2 without one. In the middle of a week, a run could use
+  up all that was left until the reset. `deadline = "2h"` below `[mode.burn]` in your `config.toml` sets it for good.
 - A budget of less than 1,000 tokens is an error that asks whether you meant dollars. `-b 5` was one of five tokens.
 - With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
   also those of earlier runs.

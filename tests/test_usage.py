@@ -1,4 +1,4 @@
-"""How much of the plan is used, and what fits that. All numbers in here are invented."""
+"""How much of the plan is used, what fits that, and until when a run may go on. All numbers in here are invented."""
 import json
 import os
 import re
@@ -20,7 +20,8 @@ PLAN = "your Claude max plan"
 
 @pytest.fixture(autouse=True)
 def noon(monkeypatch):
-    """It is a moment after noon."""
+    """No deadline is built in here, unlike in the other tests. And it is a moment after noon."""
+    monkeypatch.delitem(laststand.BUILT_IN["mode"]["burn"], "deadline")
     began, real = time.time(), time.time
     monkeypatch.setattr(laststand.time, "time", lambda: NOW.timestamp() + 1 + real() - began)
 
@@ -215,10 +216,10 @@ def test_without_an_account_it_says_what_is_missing(monkeypatch, capsys, command
     assert code == 2 and out == "" and err.startswith("error: ") and "log" in err
 
 
-def test_paid_usage_beyond_the_plan_is_named(used, capsys):
+def test_paid_usage_beyond_the_plan_is_named(used, capsys, repo, sessions):
     line = "\n  Paid usage beyond the plan is on. A run stops where that begins\n"
     used(window(), paid=True)
-    assert line in said(capsys)[1]
+    assert line in said(capsys)[1] and line in said(capsys, "run", repo, "-b", "1M", "-y", "--mode", "conserve")[1]
     used(window())
     assert "Paid usage" not in said(capsys)[1]
 
@@ -269,11 +270,12 @@ def test_only_what_all_models_share_decides_what_fits(used, capsys, rows):
 
 
 @pytest.mark.parametrize("when", [None, "soon", 7, [], "0001-01-01T00:00:00+00:00", "2026-05-04T06:00:00+00:00"])
-def test_a_window_without_a_reset(used, capsys, when):
+def test_a_window_without_a_reset(used, capsys, repo, sessions, when):
     """Or with one that makes no sense, for example because the clock of this computer is wrong. What is used of it
     still counts."""
     used(window(resets_at=when), window("weekly_all", 100, resets_at=when))
     assert "\n  Current session: 10% used\n  Current week (all models): 100% used\n\n" in said(capsys)[1]
+    assert "the limit is reached" in refused(capsys, repo, sessions, "--deadline", "2h")
 
 
 @pytest.mark.parametrize("problem", [OSError("no"), laststand.subprocess.TimeoutExpired("claude", 60)])
@@ -340,3 +342,126 @@ def test_whoever_interrupts_the_question_leaves_nothing_running(launcher, capsys
     with pytest.raises(KeyboardInterrupt), laststand.stoppable():
         REAL_CLAUDE_CLI(["-p", "/usage"], 60)
     assert launcher()
+
+
+# ----------------------------------------------------------------- until when, and with which models
+
+def refused(capsys, repo, sessions, *options):
+    """What laststand says to a run that it does not begin, not even with -y."""
+    code, out, err = said(capsys, "run", repo, "-b", "2M", "-y", *options)
+    assert code == 2 and not sessions and not records(repo) and out.startswith(f"paid by: {PLAN}\n  Current session")
+    return err
+
+
+def test_a_run_that_spends_all_it_can_needs_a_deadline(used, capsys, repo, sessions):
+    used(window(percent=39, hours=4 / 3))
+    assert refused(capsys, repo, sessions) == (
+        "error: mode burn spends all it can, so it has to know until when. Add --deadline 79m, for example. Or spend "
+        "little, on what is worth most: --mode conserve\n")
+    used(window(percent=90, hours=3))
+    assert "Add --deadline 2h, for example" in refused(capsys, repo, sessions)
+    (laststand.HOME / "config.toml").write_text('[mode.gentle]\nreserve = 0.5\n')
+    assert "mode gentle spends all it can" in refused(capsys, repo, sessions, "--mode", "gentle")
+    (laststand.HOME / "config.toml").write_text("[settings]\nthrifty = false\n")
+    assert refused(capsys, repo, sessions, "--mode", "conserve").endswith("Add --deadline 2h, for example\n")
+
+
+@pytest.mark.parametrize("session, week, example", [
+    ((10, 4), (60, 0.5), "29m"), ((90, 3), (62, 103), "2h"), ((20, 0.1), (60, 1), "59m"), ((10, 4), (60, 0.1), "15m"),
+])
+def test_the_example_of_a_deadline_is_not_after_the_end_of_the_week(used, capsys, repo, sessions, session, week,
+                                                                     example):
+    used(window("session", *session), window("weekly_all", *week))
+    assert f"Add --deadline {example}, for example" in refused(capsys, repo, sessions)
+
+
+@pytest.mark.parametrize("options, settings", [
+    (["--deadline", "2h"], ""), ([], '[settings]\ndeadline = "2h"\n'), ([], '[mode.burn]\ndeadline = "2h"\n'),
+    (["--mode", "conserve"], ""), (["--mode", "night"], ""), (["--executor", "mock"], ""),
+    (["--mode", "calm"], "[mode.calm]\nthrifty = true\n"),
+])
+def test_what_is_enough_to_begin(used, capsys, repo, sessions, options, settings):
+    used(window())
+    laststand.HOME.mkdir()
+    (laststand.HOME / "config.toml").write_text(settings)
+    assert said(capsys, "run", repo, "-b", "2M", "-y", *options)[0] == 0
+    assert len(records(repo)) == 1
+
+
+def test_a_plan_says_what_is_still_missing(used, capsys, repo, monkeypatch):
+    """It does not ask how much is used: that takes a few seconds."""
+    monkeypatch.setattr(laststand, "usage", lambda payer: pytest.fail("nobody has to know"))
+    note = "note: mode burn spends all it can. To run this, add --deadline: until when\n"
+    out = said(capsys, "plan", repo, "-b", "2M")[1]
+    assert note in out and f"\npaid by: {PLAN}\ntokens count " in out  # and it does not say that nobody knows
+    for options in ["--deadline", "2h"], ["--mode", "conserve"]:
+        assert "To run this" not in said(capsys, "plan", repo, "-b", "2M", *options)[1]
+    assert said(capsys, "scan", repo)[0] == 0
+    code, out, _ = said(capsys, "run", repo, "-b", "2M", "--executor", "mock", "-y")
+    assert code == 0 and "\npaid by: nobody, this is a mock run\ntokens count " in out and "To run this" not in out
+
+
+@pytest.mark.parametrize("options", [[], ["--deadline", "2h"], ["--mode", "conserve"], ["--models", "haiku"]])
+def test_no_run_begins_once_a_limit_of_all_models_is_reached(used, capsys, repo, sessions, options):
+    for rows in ([window(percent=100), window("weekly_all")], [window(), window("weekly_all", 100.0, 50)]):
+        used(*rows)
+        assert refused(capsys, repo, sessions, *options) == (
+            "error: the limit is reached, and laststand does not go beyond it\n")
+
+
+def test_a_model_whose_own_limit_is_reached_is_left_out(used, capsys, repo, sessions):
+    used(window(), about("Opus", 100), about("Sonnet", 99))
+    code, out, _ = said(capsys, "run", repo, "-b", "1M", "-y", "--deadline", "2h")
+    assert code == 0 and sessions and "opus" not in sessions
+    # The same as with --models haiku,sonnet: the budget is counted in tokens of the strongest one that is left.
+    counting = "tokens count at the price of sonnet: a haiku token is 0.05"
+    assert f"\nnote: without opus: that limit is reached\n{counting}\n" in out
+    assert records(repo)[0]["counting"] == counting
+
+
+@pytest.mark.parametrize("limit, model, left", [
+    ("Opus", "opus", []), ("Opus 5.6", "opus", []), ("Claude Opus", "claude-opus-5-6", []),
+    ("Fable", "claude-fable-5-2[1m]", []), ("Opus 5.6", "sonnet", ["sonnet"]),
+    ("Claude Opus 5.6", "claude-sonnet-5-6", ["claude-sonnet-5-6"]), ("5.6", "claude-opus-5-6", ["claude-opus-5-6"]),
+])
+def test_the_name_of_a_limit_and_that_of_its_model(limit, model, left):
+    """Nobody says what names the server has for them."""
+    window = laststand.Window("weekly_scoped", "x", 100, 0, limit)
+    assert [m for m in [model] if not window.only_for(m)] == left
+
+
+def test_an_account_that_is_billed_per_token_has_no_windows(capsys, repo, sessions, monkeypatch):
+    """It can spend too much in the middle of the week as well."""
+    answer_auth(monkeypatch, KEY_LOGIN)
+    code, out, err = said(capsys, "run", repo, "-b", "1M", "-y")
+    assert code == 2 and "Add --deadline 2h, for example" in err and out.count("\n") == 1
+    code, out, _ = said(capsys, "run", repo, "-b", "1M", "-y", "--deadline", "2h")
+    assert code == 0 and "to use it, unset the key\ntokens count at the price of opus" in out
+
+
+def test_a_run_needs_a_model_that_is_left(used, capsys, repo, sessions):
+    used(window(), about("Opus", 100))
+    assert refused(capsys, repo, sessions, "--models", "opus", "--deadline", "2h") == (
+        "error: the limit of opus is reached. Name other models with --models\n")
+
+
+def test_a_limit_of_something_else_stops_nothing(used, capsys, repo, sessions):
+    used(window(), about("Fable", 100), window("weekly_scoped", 100, scope={"surface": {"display_name": "Cowork"}}),
+         window("fresh", 100, group="monthly"))
+    code, out, _ = said(capsys, "run", repo, "-b", "1M", "-y", "--deadline", "2h")
+    assert code == 0 and "note: without" not in out and sessions
+
+
+def test_the_question_comes_with_the_windows(used, capsys, repo, sessions, monkeypatch):
+    asked = []
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda q: asked.append(capsys.readouterr().out) or "n")
+    used(window(percent=39, hours=4 / 3), window("weekly_all", 62, 103), about("Fable", 10, 1))
+    laststand.main(["run", str(repo), "-b", "1M", "--deadline", "2h"])
+    assert (f"\npaid by: {PLAN}\n  Current session: 39% used, resets today at 13:20, in 1 h 20 min. If it goes on like "
+            "this, 47% will be lost then\n  Current week (all models): 62% used, ") in asked[0]
+    note = "\nnote: Current session: that resets before the deadline. What runs after it uses up the next one\n"
+    assert note in asked[0] and asked[0].count("that resets before") == 1 and not sessions
+    for options in ["--deadline", "1h"], ["--mode", "conserve"], ["--mode", "conserve", "--deadline", "2h"]:
+        laststand.main(["run", str(repo), "-b", "1M", *options])
+        assert "that resets before" not in asked[-1]

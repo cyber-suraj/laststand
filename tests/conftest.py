@@ -53,7 +53,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "run_claude", boom)
     monkeypatch.setattr(laststand, "claude_command", boom)  # whatever else a test replaces: this one finds the CLI
     answer_auth(monkeypatch, PLAN_LOGIN)
-    monkeypatch.setattr(laststand, "find_tests", lambda s: ("", "", ""))  # or every run would have to name a command
+    # Or every run would have to name a command for the tests, and a deadline.
+    monkeypatch.setattr(laststand, "find_tests", lambda s: ("", "", ""))
+    monkeypatch.setitem(laststand.BUILT_IN["mode"]["burn"], "deadline", "10h")
     handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
     yield
     for sig, handler in handlers.items():  # a run only notes them

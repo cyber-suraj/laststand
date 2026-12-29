@@ -381,7 +381,8 @@ sys.path.insert(0, {root!r})
 import laststand
 laststand.claude_command = lambda: {fake!r}
 laststand.preflight = lambda: ("a test", "")
-sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y", "-j", "3", "--no-test"]))
+laststand.usage = lambda payer: ([], False)
+sys.exit(laststand.main(["run", {repo!r}, "-b", "2M", "-y", "-j", "3", "--no-test", "--deadline", "10h"]))
 """
 
 
