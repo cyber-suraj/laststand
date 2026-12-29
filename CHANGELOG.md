@@ -80,6 +80,7 @@ settled.
 
 - The review of uncommitted changes missed a change that was made within a second of the last commit.
 - `scan` and `plan` no longer take ten seconds longer if one of the last commits has changed a data file of 60 MB.
+- The source package has the documents, the examples and all files of the tests, so whoever builds from it can run them.
 
 ## [0.1.2] - 2026-12-28
 
