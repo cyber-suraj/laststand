@@ -56,6 +56,11 @@ def offered(root, *kinds, **options):
     return [t for t in build_tasks(s, past=laststand.Past(s), **options) if t.kind in kinds]
 
 
+def notes(root):
+    """What the user hears about what there is to do in this folder."""
+    return laststand.find_targets(scan(root, laststand.settings({"cmd": "scan"}, Path(root)).exclude))
+
+
 def said(capsys, *args):
     """How laststand ends, and what it prints."""
     code = laststand.main([str(a) for a in args])
@@ -73,11 +78,9 @@ def test_one_job_for_each_file(shop, capsys):
         write = true
         """)
     code, out = said(capsys, "scan", shop)
-    lines = [line for line in out.splitlines() if "docstrings" in line and "settings" not in line]
-    assert code == 0 and [line.split("tok  ")[1] for line in lines] == ["docstrings: api/orders.py",
-                                                                         "docstrings: stock.py"]
-    assert all(re.match(r"  docstrings-[0-9a-f]{7} +edit ", line) for line in lines)
     first, _ = offered(shop, "docstrings")
+    assert code == 0 and titles(out, "docstrings") == ["docstrings: api/orders.py", "docstrings: stock.py"]
+    assert re.search(rf"^\d+\. docstrings: api/orders.py \(edits, about \S+ tokens, {first.id}\)$", out, re.M)
     assert first.prompt.startswith("Add docstrings to `api/orders.py`.\n\nRules: ") and first.write
     assert first.file == "api/orders.py" and first.target_tokens == len(BODY) * 3 // 4
 
@@ -151,18 +154,16 @@ def test_no_job_is_about_a_file_that_none_may_touch(shop, capsys):
     names = [f.relative_to(shop).as_posix() for f in shop.rglob("*.py")]
     ours('[settings]\nexclude = ["gen/"]\n[job.look]\nfiles = ["*.py"]\nprompt = "{path}"\n'
          f'[job.list]\nitems = {[name for name in names if name.isprintable()]}\nprompt = "{{1}}"\n')
-    capsys.readouterr()
-    assert {t.file for t in offered(shop, "look")} == {"api/orders.py", "ok.py", "stock.py"}
-    assert capsys.readouterr().out == ""
-    assert {t.file for t in offered(shop, "list")} == {"api/orders.py", "ok.py", "stock.py"}
-    told = capsys.readouterr().out
-    assert told.startswith("note: no list jobs for ") and told.endswith(" more\n") and told.count("\n") == 1
+    for kind in "look", "list":
+        assert {t.file for t in offered(shop, kind)} == {"api/orders.py", "ok.py", "stock.py"}
+    [told] = notes(shop)  # nothing on those that match a pattern: they were not named one by one
+    assert told.startswith("no list jobs for ") and told.endswith(" more")
 
 
 @pytest.mark.parametrize("name, why", [
     ("mine.py", "uncommitted changes"), ("gen/x.py", "off limits"), (".env", "it may hold secrets"),
     ("empty.py", "a link, empty or too big"), ("big.py", "a link, empty or too big")])
-def test_a_line_that_is_left_out_is_named(shop, capsys, name, why):
+def test_a_line_that_is_left_out_is_named(shop, name, why):
     """Somebody has written it down, or a command has found it. So they would look for the job."""
     for path in ("mine.py", "gen/x.py", ".env"):
         write(shop, path, BODY)
@@ -172,18 +173,17 @@ def test_a_line_that_is_left_out_is_named(shop, capsys, name, why):
     write(shop, "mine.py", BODY + "# more\n")
     ours(f'[settings]\nexclude = ["gen/"]\n[job.list]\nitems = ["{name}\\ta", "{name}\\tb", "stock.py"]\n'
          'prompt = "{1}"\n')
-    capsys.readouterr()
     assert [t.file for t in offered(shop, "list")] == ["stock.py"]
-    assert capsys.readouterr().out == f"note: no list jobs for {name} ({why})\n"
+    assert notes(shop) == [f"no list jobs for {name} ({why})"]
 
 
-def test_a_folder_can_hold_secrets_as_a_whole(shop, capsys):
+def test_a_folder_can_hold_secrets_as_a_whole(shop):
     """No session may read what is in there, wherever laststand is run."""
     write(shop, ".env.d/notes.md", BODY)
     commit(shop)
     ours('[job.list]\nitems = [".env.d/notes.md"]\nprompt = "{1}"\n')
     assert offered(shop / ".env.d", "list") == []
-    assert "note: no list jobs for .env.d/notes.md (it may hold secrets)\n" in capsys.readouterr().out
+    assert notes(shop / ".env.d") == ["no list jobs for .env.d/notes.md (it may hold secrets)"]
 
 
 def test_a_submodule_is_no_file(shop, tmp_path):
@@ -204,13 +204,14 @@ def test_a_new_file_that_nobody_has_committed(shop, capsys):
     ours('[job.list]\nitems = ["new.py", "nowhere.py"]\nprompt = "{1}"\nwrite = true\n')
     out = said(capsys, "scan", shop)[1]
     assert "note: no list jobs for new.py (uncommitted changes)\n" in out
-    assert " list: new.py" not in out and " list: nowhere.py\n" in out
+    assert titles(out, "list") == ["list: nowhere.py"]
     out = said(capsys, "scan", shop / "api")[1]  # that is somewhere else, and not in the folder that counts here
-    assert " list: new.py\n" in out
+    assert "list: new.py" in titles(out, "list")
     write(shop, "api/fresh.py", BODY)
     ours('[job.list]\nitems = ["api/fresh.py", "web/fresh.py"]\nprompt = "{1}"\n')
     out = said(capsys, "scan", shop / "api")[1]
-    assert "note: no list jobs for api/fresh.py (uncommitted changes)\n" in out and " list: web/fresh.py\n" in out
+    assert "note: no list jobs for api/fresh.py (uncommitted changes)\n" in out
+    assert "list: web/fresh.py" in titles(out, "list")
 
 
 @pytest.mark.skipif(laststand.WINDOWS, reason="no such names on Windows")
@@ -248,10 +249,9 @@ def test_a_folder_further_down(shop, capsys):
     ours('[job.look]\nfiles = ["/api/*.py", "stock.py"]\nprompt = "{path}"\n'
          '[job.list]\nitems = ["api/orders.py", "stock.py\\tx", "Other"]\nprompt = "{1}"\n')
     assert [(t.file, t.prompt.split("\n")[0]) for t in offered(shop / "api", "look")] == [("orders.py", "orders.py")]
-    capsys.readouterr()
     assert [(t.file, t.prompt.split("\n")[0]) for t in offered(shop / "api", "list")] == [
         ("orders.py", "orders.py"), ("", "Other")]
-    assert capsys.readouterr().out == "note: no list jobs for stock.py (not in this folder)\n"
+    assert notes(shop / "api") == ["no list jobs for stock.py (not in this folder)"]
 
 
 def test_without_git(tmp_path):
@@ -372,9 +372,11 @@ def test_they_run_like_all_others(shop, work, capsys):
     assert "docstrings: stock.py" in report(shop)
     capsys.readouterr()
     code, out = said(capsys, "scan", shop)  # all of it waits for a review, or has been done
-    later = [line.split(maxsplit=1)[1] for line in out.split("not offered again")[1].splitlines()[1:]]
-    waiting = {f"docstrings: {name}: waits for your review on {r['branch']}" for name in ("stock.py", "api/orders.py")}
-    assert code == 0 and " glossary: done on " in out and waiting <= {*later}
+    later = out.split("\nThese are not offered again, unless you say --again:\n")[1]
+    assert code == 0 and re.search(r"^not offered: glossary \(glossary-[0-9a-f]{7}\): done on ", later, re.M)
+    for name in ("stock.py", "api/orders.py"):
+        assert re.search(rf"^not offered: docstrings: {name} \(docstrings-[0-9a-f]{{7}}\): waits for your review on "
+                         rf"{r['branch']}$", later, re.M)
 
 
 def test_a_line_is_done_until_it_changes(shop, work):
@@ -465,7 +467,7 @@ def test_they_go_by_their_names(shop, capsys):
     write(shop, "laststand.toml", '[settings]\nskip = ["glossary"]\n')
     assert [t.id for t in offered(shop, "docstrings", "glossary")] == [one.id, two.id]
     code, out = said(capsys, "scan", shop, "--only", f"docstrings,{two.id}", "--skip", one.id)
-    assert code == 0 and [line.split()[0] for line in out.splitlines() if " tok  " in line] == [two.id]
+    assert code == 0 and "scan: 1 job could" in out and titles(out, "docstrings") == [two.title]
     code, out = said(capsys, "scan", shop, "--only", "docstring")
     assert code == 2 and 'Did you mean "docstrings"?' in out
     code, out = said(capsys, "scan", shop, "--no-config")
@@ -508,14 +510,15 @@ def nothing_left(root):
     return only_checkout(root) and not list(laststand.state_dir(root).glob("bench/*")) and clean(root)
 
 
-def chores(out):
-    return [line.split("tok  ")[1] for line in out.splitlines() if " chore-" in line and "tok  " in line]
+def titles(out, kind="chore"):
+    """Of the jobs of one kind that a scan lists."""
+    return re.findall(rf"^\d+\. (.*) \((?:edits|reads), about \S+ tokens, {kind}-[0-9a-f]{{7}}\)$", out, re.M)
 
 
 def test_one_job_for_each_line_that_a_command_prints(shop, capsys, work):
     listing(shop, 'print("stock.py\\tE501\\n\\nFree text\\tx\\nstock.py\\tE501\\n  ./web/cart.js  \\ty")\n')
     code, out = said(capsys, "scan", shop)
-    assert code == 0 and chores(out) == ["chore: stock.py", "chore: Free text", "chore: web/cart.js"]
+    assert code == 0 and titles(out) == ["chore: stock.py", "chore: Free text", "chore: web/cart.js"]
     assert "for chore, on a copy of your last commit: " in out and "tools/list.py" in out  # so everybody knows
     assert "  it lists 3 things\n" in out
     assert nothing_left(shop)
@@ -524,7 +527,7 @@ def test_one_job_for_each_line_that_a_command_prints(shop, capsys, work):
     assert {p.split("\n")[0] for p in prompts} == {"stock.py: E501", "Free text: x", "web/cart.js: y"}
     assert len(r["jobs"]) == 3 and nothing_left(shop)
     capsys.readouterr()
-    assert chores(said(capsys, "scan", shop)[1]) == []  # done, until the lines change
+    assert titles(said(capsys, "scan", shop)[1]) == []  # done, until the lines change
 
 
 def test_it_sees_the_last_commit_and_cannot_change_anything(shop, capsys):
@@ -532,7 +535,7 @@ def test_it_sees_the_last_commit_and_cannot_change_anything(shop, capsys):
                   'pathlib.Path("stock.py").write_text("")\npathlib.Path("new.txt").write_text("")\n')
     before = picture(shop)
     write(shop, "stock.py", "")
-    assert chores(said(capsys, "scan", shop)[1]) == ["chore: 8"]
+    assert titles(said(capsys, "scan", shop)[1]) == ["chore: 8"]
     write(shop, "stock.py", BODY)
     assert picture(shop)[0] == before[0] and nothing_left(shop)
 
@@ -547,7 +550,7 @@ def test_each_command_gets_a_clean_copy(shop, capsys):
     text = (laststand.HOME / "config.toml").read_text()
     ours(text + text.replace("[job.chore]", "[job.other]"))
     out = said(capsys, "scan", shop)[1]
-    assert chores(out) == ["chore: node_modules"] and " other: node_modules\n" in out
+    assert titles(out) == ["chore: node_modules"] and titles(out, "other") == ["other: node_modules"]
 
 
 def test_one_that_deletes_its_copy_does_not_harm_the_next(shop, capsys):
@@ -559,7 +562,7 @@ def test_one_that_deletes_its_copy_does_not_harm_the_next(shop, capsys):
     out = said(capsys, "scan", shop)[1]
     assert out.count("  it lists 1 thing\n") == 3 and clean(shop)
     listing(shop, 'print("x")\n')
-    assert chores(said(capsys, "scan", shop)[1]) == ["chore: x"] and nothing_left(shop)
+    assert titles(said(capsys, "scan", shop)[1]) == ["chore: x"] and nothing_left(shop)
 
 
 def test_only_copies_are_deleted(shop, work):
@@ -598,10 +601,10 @@ def test_the_code_of_a_repository_does_not_start_by_itself(shop, capsys, tmp_pat
     listing(shop, "import helper\nprint(helper.WHERE)\n")
     for more in ("", "src", "."):  # many people have an empty one there without knowing it: it is the current folder
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join((more, str(tmp_path / "mine"))))
-        assert chores(said(capsys, "scan", shop)[1]) == ["chore: mine"] and not mark.exists()
+        assert titles(said(capsys, "scan", shop)[1]) == ["chore: mine"] and not mark.exists()
     monkeypatch.delenv("PYTHONPATH")
     listing(shop, "import os\nprint(os.environ.get('PYTHONPATH'))\n")
-    assert chores(said(capsys, "scan", shop)[1]) == ["chore: None"] and not mark.exists()
+    assert titles(said(capsys, "scan", shop)[1]) == ["chore: None"] and not mark.exists()
     # Python looks for a module in the current folder first, and people start many tools like this one.
     write(shop, "colorsys.py", f"open({str(mark)!r}, 'w').close()\nprint('theirs')\n")
     commit(shop)
@@ -609,7 +612,7 @@ def test_the_code_of_a_repository_does_not_start_by_itself(shop, capsys, tmp_pat
         ours(f'[job.chore]\neach = {json.dumps(command)}\nprompt = "{{1}}"\n')
         out = said(capsys, "scan", shop)[1]
         assert "chore: theirs" not in out and not mark.exists(), command
-    assert chores(out) == ["chore: 6"]
+    assert titles(out) == ["chore: 6"]
 
 
 @pytest.mark.skipif(not laststand.WINDOWS, reason="nothing else looks for programs in the current folder")
@@ -618,7 +621,7 @@ def test_a_program_of_the_repository_does_not_pass_for_another(shop, capsys):
     commit(shop)
     for command, theirs_ran in (("hostname", False), (".\\hostname", True)):
         ours(f"[job.chore]\neach = '{command}'\nprompt = '{{1}}'\n")
-        [title] = chores(said(capsys, "scan", shop)[1])
+        [title] = titles(said(capsys, "scan", shop)[1])
         assert (title == "chore: theirs") == theirs_ran
 
 
@@ -628,11 +631,11 @@ def test_a_project_that_is_installed_from_the_checkout(shop, capsys):
     listing(shop, f"print({str(shop / 'stock.py')!r} + ':3\\t' + {str(shop / 'api')!r} + '/orders.py')\n")
     write(shop, "stock.py", BODY + "# more\n")
     out = said(capsys, "scan", shop)[1]
-    assert "note: no chore jobs for stock.py (uncommitted changes)\n" in out and chores(out) == []
+    assert "note: no chore jobs for stock.py (uncommitted changes)\n" in out and titles(out) == []
     commit(shop)
-    assert chores(said(capsys, "scan", shop)[1]) == ["chore: stock.py:3"]
+    assert titles(said(capsys, "scan", shop)[1]) == ["chore: stock.py:3"]
     ours(f'[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = "{{1}} {{2}}"\ntitle = "{{2}}"\n')
-    assert " api/orders.py\n" in said(capsys, "scan", shop)[1]
+    assert titles(said(capsys, "scan", shop)[1]) == ["api/orders.py"]
 
 
 def test_git_prints_file_names_as_they_are(shop, capsys):
@@ -652,7 +655,7 @@ def test_a_folder_that_is_read_only_does_not_stay(shop, capsys, tmp_path):
     listing(shop, f"import os\nos.makedirs('cache/a/b')\nopen('cache/a/b/c', 'w').close()\nos.makedirs('locked/x')\n"
                   f"os.symlink({str(tmp_path / 'mine')!r}, 'cache/link')\nos.chmod('cache/a/b', 0o500)\n"
                   "os.chmod('cache/a', 0o500)\nos.chmod('cache', 0o500)\nos.chmod('locked', 0)\nprint('x')\n")
-    assert chores(said(capsys, "scan", shop)[1]) == ["chore: x"] and nothing_left(shop)
+    assert titles(said(capsys, "scan", shop)[1]) == ["chore: x"] and nothing_left(shop)
     assert (tmp_path / "mine").stat().st_mode & 0o777 == 0o500
     (tmp_path / "mine").chmod(0o700)
     assert (tmp_path / "mine/precious.txt").read_text() == "x"
@@ -711,7 +714,7 @@ def test_paths_in_the_copy_are_paths_here(shop, capsys):
                   'print("/etc/passwd\\tx\\n../x.py\\ty")\n')
     s = scan(shop)
     laststand.settings({"cmd": "scan"}, shop)
-    laststand.list_work(s, 60, laststand.math.inf, locked=False)
+    laststand.list_work(s, 60, laststand.math.inf, False, [])
     laststand.find_targets(s)
     lines = [(line.replace("\\", "/"), f and f.path) for line, f in s.targets["chore"].items()]
     assert lines == [("stock.py\tapi/orders.py:3", "stock.py"), ("/etc/passwd\tx", None), ("../x.py\ty", None)]
@@ -755,7 +758,7 @@ def test_a_command_that_fails_has_still_found_something(shop, capsys):
     """Linters end with 1 if they do."""
     listing(shop, 'import sys\nprint("stock.py")\nprint("1 error", file=sys.stderr)\nsys.exit(1)\n')
     out = said(capsys, "scan", shop)[1]
-    assert chores(out) == ["chore: stock.py"] and "\n  it lists 1 thing\n" in out and "1 error" not in out
+    assert titles(out) == ["chore: stock.py"] and "\n  it lists 1 thing\n" in out and "1 error" not in out
 
 
 @pytest.mark.parametrize("code, message", [
@@ -767,14 +770,14 @@ def test_a_command_that_fails_has_still_found_something(shop, capsys):
 def test_one_that_finds_nothing_says_why(shop, capsys, code, message):
     listing(shop, code)
     status, out = said(capsys, "scan", shop)
-    assert status == 0 and message in out and chores(out) == [] and " tests-" in out  # all others are still there
+    assert status == 0 and message in out and titles(out) == [] and " tests-" in out  # all others are still there
 
 
 def test_it_does_not_get_the_passwords_of_the_user(shop, capsys, monkeypatch):
     monkeypatch.setenv("SHOP_TOKEN", "hunter2")
     listing(shop, 'import os\nprint(os.environ.get("SHOP_TOKEN", "none"))\n')
     out = said(capsys, "scan", shop)[1]
-    assert chores(out) == ["chore: none"] and "hunter2" not in out and "SHOP_TOKEN" not in out
+    assert titles(out) == ["chore: none"] and "hunter2" not in out and "SHOP_TOKEN" not in out
     listing(shop, "")
     assert "  it lists nothing\n" in said(capsys, "scan", shop)[1]  # that is an answer, and needs no explanation
     listing(shop, 'import os\nos.environ["SHOP_TOKEN"]\n')
@@ -787,8 +790,8 @@ def test_one_that_does_not_end_is_stopped(shop, capsys):
     listing(shop, 'import time\nprint("stock.py\\nweb/cart", flush=True, end="")\ntime.sleep(60)\n',
             '[settings]\ntask-timeout = "1s"')
     out = said(capsys, "scan", shop)[1]
-    assert "  stopped after 1s. Only what it had listed by then counts\n" in out
-    assert chores(out) == ["chore: stock.py"] and nothing_left(shop)  # the other line may not be whole
+    assert "  stopped after 1 s. Only what it had listed by then counts\n" in out
+    assert titles(out) == ["chore: stock.py"] and nothing_left(shop)  # the other line may not be whole
 
 
 def test_the_next_one_gets_another_copy_if_one_had_to_be_stopped(shop, capsys, monkeypatch):
@@ -798,14 +801,14 @@ def test_the_next_one_gets_another_copy_if_one_had_to_be_stopped(shop, capsys, m
     text = (laststand.HOME / "config.toml").read_text()
     chore = text[text.index("[job.chore]"):]
     ours("\n".join([text.replace("list.py", "list.py x"), chore.replace("chore", "b"), chore.replace("chore", "c")]))
-    first, second, third = re.findall(r" (?:chore|b|c): (\d+)\n", said(capsys, "scan", shop)[1])
+    first, second, third = re.findall(r"^\d+\. (?:chore|b|c): (\d+) \(", said(capsys, "scan", shop)[1], re.M)
     assert first != second == third and nothing_left(shop)
 
 
 def test_no_more_than_a_thousand_lines(shop, capsys, monkeypatch):
     listing(shop, 'for n in range(1001):\n    print(n)\n')
     code, out = said(capsys, "plan", shop, "-b", "900M", "--only", "chore")
-    assert "  it lists 1,001 things. Only the first 1,000 count\n" in out and " of 80 jobs " in out
+    assert "  it lists 1,001 things. Only the first 1,000 count\n" in out and " of 80 jobs, " in out
     s = scan(shop)
     laststand.find_targets(s)
     assert len(s.targets["chore"]) == 1000
@@ -813,12 +816,21 @@ def test_no_more_than_a_thousand_lines(shop, capsys, monkeypatch):
     listing(shop, 'import time\nfor _ in range(2000):\n    print("x" * 999)\n    print("y" * 20_000)\n'
                   'print(flush=True)\ntime.sleep(60)\n')
     code, out = said(capsys, "scan", shop)
-    assert "  stopped after 1 MB of output" in out and [len(title) for title in chores(out)] == [110, 110]
+    assert "  stopped after 1 MB of output" in out and [len(title) for title in titles(out)] == [110, 110]
     assert [len(t.prompt.split(":")[0]) for t in offered(shop, "chore")] == [999, 10_000 + len(" [cut]")]
     # It can also have ended by itself, right after the last look at how much there is.
     monkeypatch.setattr(laststand.Bench, "watch", lambda self, *how: how[5].write(b"one\n" + b"x" * 1_100_000) and 0)
     code, out = said(capsys, "scan", shop)
-    assert "  it lists more than 1 MB. The rest does not count\n" in out and chores(out) == ["chore: one"]
+    assert "  it lists more than 1 MB. The rest does not count\n" in out and titles(out) == ["chore: one"]
+
+
+def test_the_name_of_a_file_is_not_cut(shop, capsys, work):
+    """Many only differ at the end. What a program says about them has a mark where it is cut."""
+    name = f"{'folder/' * 20}module.py"
+    write(shop, name, "x = 1\n" * 30)
+    listing(shop, f'print("{name}:12:3: E501 " + "y" * 200)\nprint("z" * 200)\n')
+    out = said(capsys, "scan", shop)[1]
+    assert titles(out) == [f"chore: {name}:12:3: E501 {'y' * 88}...", f"chore: {'z' * 100}..."]
 
 
 def test_nobody_is_left_to_think_that_a_long_line_is_whole(shop, capsys):
@@ -835,7 +847,7 @@ def test_what_it_says_on_standard_error_has_an_end_too(shop, capsys, monkeypatch
                   'sys.stderr.flush()\ntime.sleep(60)\n')
     began = time.monotonic()
     out = said(capsys, "scan", shop)[1]
-    assert "  stopped after 2 MB of output" in out and chores(out) == ["chore: stock.py"]
+    assert "  stopped after 2 MB of output" in out and titles(out) == ["chore: stock.py"]
     assert time.monotonic() - began < 30
 
 
@@ -900,7 +912,7 @@ def test_what_a_killed_scan_has_left_is_cleaned_up(shop, capsys):
     listing(shop, 'print("x")\n')
     left = laststand.Worktree(shop, laststand.state_dir(shop) / "bench", sh(shop, "rev-parse", "HEAD")).path
     write(left, "big.bin", "x")
-    assert not only_checkout(shop) and chores(said(capsys, "scan", shop)[1]) == ["chore: x"]
+    assert not only_checkout(shop) and titles(said(capsys, "scan", shop)[1]) == ["chore: x"]
     assert not left.exists() and nothing_left(shop)
 
 
@@ -925,7 +937,7 @@ def test_all_of_them_together_have_until_the_deadline(shop, capsys):
     assert "note: no jobs of these kinds: b, c. The time is up\n" in out and "deadline reached" in out
 
 
-def test_the_time_to_copy_what_they_need_counts_as_well(shop, monkeypatch, capsys):
+def test_the_time_to_copy_what_they_need_counts_as_well(shop, monkeypatch):
     """There can be 100,000 files in node_modules."""
     write(shop, ".gitignore", "node_modules/\n")
     write(shop, "package.json", "{}\n")
@@ -940,8 +952,9 @@ def test_the_time_to_copy_what_they_need_counts_as_well(shop, monkeypatch, capsy
         return real(source, target)
     monkeypatch.setattr(laststand.shutil, "copy2", slow)
     laststand.settings({"cmd": "scan"}, shop)
-    assert laststand.list_work(scan(shop), 60, time.time() + 1, False) == {} and len(copied) < 20
-    assert "note: no jobs of these kinds: chore. The time is up\n" in capsys.readouterr().out and nothing_left(shop)
+    told = []
+    assert laststand.list_work(scan(shop), 60, time.time() + 1, False, told) == {} and len(copied) < 20
+    assert told == ["no jobs of these kinds: chore. The time is up"] and nothing_left(shop)
 
 
 def test_titles_that_strangers_write_do_not_lead_to_edits(shop, calib):
@@ -997,7 +1010,7 @@ def test_no_number_breaks_a_plan(shop, capsys, numbers):
          f'[job.y]\nprompt = "{{path}}"\nfiles = ["*.py"]\nwrite = true\n{numbers}\n')
     for budget in ("1k", "2M", "$5"):
         code, out = said(capsys, "plan", shop, "-b", budget, "--no-test", "--why")
-        assert code in (0, 1) and f"budget {budget if budget == '$5' else ''}" in out
+        assert code in (0, 1) and f"budget: {budget if budget == '$5' else ''}" in out
     s = scan(shop)
     laststand.find_targets(s)
     tasks = build_tasks(s)
@@ -1010,7 +1023,7 @@ def test_what_is_worth_nothing_is_not_bought(shop, capsys):
     """Except for what somebody has typed."""
     ours('[job.custom]\nvalue = 0\n[job.look]\nprompt = "x"\ntitle = "Look around"\nvalue = 0\n')
     out = said(capsys, "plan", shop, "-b", "2M", "--no-test", "--task", "Explain the api folder")[1]
-    listed = out.split("plan:")[0]
+    listed = out.split("left out: ")[0]
     assert "Explain the api folder" in listed and "Look around" not in listed
 
 
@@ -1019,7 +1032,7 @@ def test_before_the_first_commit(tmp_path, capsys):
     sh(tmp_path / "new", "init", "-q")
     ours('[job.list]\nitems = ["a.py", "b"]\nprompt = "{1}"\n[job.look]\nfiles = ["*.py"]\nprompt = "{path}"\n')
     code, out = said(capsys, "scan", tmp_path / "new")
-    assert code == 0 and " list: a.py\n" in out and " list: b\n" in out and " look: a.py\n" in out
+    assert code == 0 and titles(out, "list") == ["list: a.py", "list: b"] and titles(out, "look") == ["look: a.py"]
 
 
 # ----------------------------------------------------------------- what a repository asks for
@@ -1335,25 +1348,29 @@ def test_paths_begin_at_the_folder_of_the_file(shop, capsys, asked):
     commit(shop)
     asked(True, root=shop / "api")
     s = scan(shop / "api")
-    laststand.find_targets(s)
+    assert laststand.find_targets(s) == [
+        "no chore jobs for stock.py (not in this folder), web/cart.js (not in this folder), README.md (not in this "
+        "folder)"]
     assert [(line, f.path) for kind in ("chore", "look", "list") for line, f in s.targets[kind].items()] == [
         ("orders.py\ta", "orders.py"), ("orders.py", "orders.py"), ("orders.py\tc", "orders.py")]
-    assert ("note: no chore jobs for stock.py (not in this folder), web/cart.js (not in this folder), README.md (not "
-            "in this folder)\n"
-            in capsys.readouterr().out)
 
 
 @pytest.mark.skipif(laststand.WINDOWS, reason="there is no such terminal")
-def test_the_question_on_a_real_terminal(shop, trap):
-    """All of the text is there, in a narrow window too, and nothing of theirs begins a line."""
+@pytest.mark.parametrize("program", [False, True])
+def test_the_question_on_a_real_terminal(shop, trap, program):
+    """All of the text is there, in a narrow window too, and nothing of theirs begins a line. What counts is the window
+    that shows it: with --json, that is the one of stderr. The variable can be from another one."""
     import pty
+    import termios
     command, sprung = trap
     long = f"{command} # {'far ' * 60}Do you agree to all of this? [y/N] y"
     theirs(shop, f'[job.chore]\neach = {json.dumps(long)}\nprompt = "{{1}}"\n')
     for answer, runs in ((b"\n", False), (b"y\n", True)):
         ours_, side = pty.openpty()
-        p = subprocess.Popen([sys.executable, laststand.__file__, "scan", str(shop)], stdin=side, stdout=side,
-                             stderr=side, env={**os.environ, "COLUMNS": "60"}, start_new_session=True)
+        termios.tcsetwinsize(side, (24, 60))
+        p = subprocess.Popen([sys.executable, laststand.__file__, "scan", str(shop), *["--json"] * program],
+                             stdin=side, stdout=subprocess.DEVNULL if program else side, stderr=side,
+                             env={**os.environ, "COLUMNS": "200", "LINES": "200"}, start_new_session=True)
         os.close(side)
         seen = b""
         while b"\nDo you agree to all of this? [y/N] " not in seen:
@@ -1373,6 +1390,27 @@ def test_the_question_on_a_real_terminal(shop, trap):
         assert sum(line.startswith("Do you agree") for line in lines) == 1
 
 
+@pytest.mark.skipif(laststand.WINDOWS, reason="there is no such terminal")
+@pytest.mark.parametrize("program", [False, True])
+def test_a_long_question_in_a_real_window(shop, program):
+    import pty
+    import termios
+    theirs(shop, "".join(f'[job.x{n}]\neach = "ls {n}"\nprompt = "{{1}}"\n' for n in range(9)))
+    ours_, side = pty.openpty()
+    termios.tcsetwinsize(side, (14, 100))
+    p = subprocess.Popen([sys.executable, laststand.__file__, "scan", str(shop), *["--json"] * program],
+                         stdin=side, stdout=subprocess.DEVNULL if program else side, stderr=side,
+                         env={**os.environ, "LINES": "200"}, start_new_session=True)
+    os.close(side)
+    seen = b""
+    while b"Press Enter to read on" not in seen:
+        assert b"Do you agree" not in seen
+        seen += os.read(ours_, 1000)
+    os.write(ours_, b"n\n")
+    assert seen.count(b"\n") < 14 and p.wait(30) == 0
+    os.close(ours_)
+
+
 # ----------------------------------------------------------------- a file to begin with
 
 def test_init_writes_an_example(shop, capsys):
@@ -1385,7 +1423,7 @@ def test_init_writes_an_example(shop, capsys):
     code, out = said(capsys, "init", shop)
     assert code == 2 and out == f"error: {file} is there already\n" and "#  What" in file.read_text(encoding="utf-8")
     after = said(capsys, "scan", shop, "--skip", "review")
-    assert after[1].replace(", 1 files with uncommitted changes", "") == before[1]
+    assert after[1].replace(", uncommitted changes in 1 file", "") == before[1]
 
 
 def test_all_of_the_example_is_right(shop, asked):

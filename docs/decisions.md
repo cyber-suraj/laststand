@@ -199,3 +199,18 @@ with 0.1 end with exit code 2.
 
 A share of the limit would be a better budget than a number of tokens. But Claude Code only says how many percent are
 used, and nobody says how many tokens one is.
+
+## 16. Lines instead of a table, and one document for programs (2026-12-29)
+
+A table is quick to read for those who see it. A screen reader goes through it cell by cell, large print breaks its
+columns, and each column takes room away from the title. But the plan is what you agree to, so everybody has to be able
+to read it. That is why each job has a line that makes sense by itself, and no meaning is in a colour or a position.
+Names are not cut off either: it is often the end that tells two files apart. The price is that the numbers do not stand
+below each other.
+
+There is no switch for a second look. Whoever needs the plain one would have to find it first, and it would be the one
+that nobody tries out before a release.
+
+For programs there is `--json`, and all that is written for people can change at any time. It is one document at the
+end, not a line for each event: a script wants to know what has come of a run, and what happens meanwhile is on stderr
+for whoever watches.

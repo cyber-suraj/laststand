@@ -13,8 +13,8 @@ commit per job, and a report.
 
 - **You set the budget**, in tokens or dollars. Every job is capped, and the run stops when the budget
   is used up or your deadline is near.
-- **You approve a priced plan.** Each job is listed with its model, its expected cost and what it
-  should be worth. A job that is not listed never runs.
+- **You approve a priced plan.** Each job is listed with its model and its expected cost. A job that is not listed
+  never runs.
 - **It picks the best set, not the first one.** An optimiser chooses which jobs to run, and on which
   model, so that the budget buys as much as it can. It plans again after every job, with the real spend.
 - **It uses the time you have.** Up to four jobs run at a time, never two on the same file, and none starts
@@ -73,39 +73,48 @@ planted in it (shortened):
 
 ```text
 $ laststand run -b '$0.05' --models haiku --deadline 3m
-budget $0.050 | mode burn | reserve 5% | goal: (repo health)
+plan: 12 of 12 jobs, for $0.032 of the $0.048 that it may spend (68%), in about 2 min with up to 4 at a time
+budget: $0.050, 5% of it in reserve, mode burn, done in 3 min at most
 paid by: your Claude plan
-dollar figures are estimates at API list prices; a Claude plan is not billed per token
-
- #  job                                            model    est tok     est $  value     value/$
- 1  Bug hunt in bookshop/orders.py                 haiku       7.7k     0.002     40     21000.0
- 2  Add CI workflow                                haiku       6.2k     0.002     33     20995.8
- 3  Write tests for bookshop/stock.py              haiku      11.4k     0.003     55     19334.6
     ...
-plan: 12 of 12 jobs | uses $0.032 of $0.048 spendable (68%) | expected value 395 | about 2 min, up to 4 jobs at a time
+1. Bug hunt in bookshop/orders.py (haiku, 7.7k tokens, $0.002)
+2. Add CI workflow (haiku, 6.2k tokens, $0.002)
+3. Write tests for bookshop/stock.py (haiku, 11.4k tokens, $0.003)
+    ...
+12. Review the commits of this run (haiku, 29.6k tokens, $0.007)
+
+After each job the rest is planned again with the real spend: jobs can move, be skipped or change model.
+A job that is not listed here never runs.
+tests: python -m pytest (first on your last commit, then on the work of each job. Only what passes lands), going by
+  | tests/test_orders.py
+note: only 68% of the budget has work to go to. Add jobs with --task / --write-task, or let --smart propose some
 
 Spend up to $0.048 now, paid by your Claude plan, and run `python -m pytest` on what the jobs write? [y/N] y
 
 first the tests, on a copy of your last commit: python -m pytest
-they pass, in 0s, and fail once the code is broken. So they can judge the jobs
-> [1] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
-> [2] Add CI workflow  (haiku, est 6.2k tok, $0.050 left)
-> [3] Write tests for bookshop/stock.py  (haiku, est 11.4k tok, $0.050 left)
-> [4] Write tests for bookshop/pricing.py  (haiku, est 10.6k tok, $0.050 left)
+they pass, in 0 s, and fail once the code is broken. So they can judge the jobs
+[1] starts: Bug hunt in bookshop/orders.py (haiku, about 7.7k tokens, $0.050 left)
+[2] starts: Add CI workflow (haiku, about 6.2k tokens, $0.050 left)
     ...
   [1] now the tests, with its work and all that has landed before
-  [1] ok (committed, tests pass): 12.2k tok, $0.003, 14s
+  [1] ok (committed, tests pass): 16.9k tokens, $0.004, 15 s
     ...
-> [11] Review the commits of this run  (haiku, est 30.2k tok, $0.025 left)
-  [11] ok: 26.1k tok, $0.008, 40s
+[11] starts: Review the commits of this run (haiku, about 33.4k tokens, $0.016 left)
+  [11] ok: 25.3k tokens, $0.007, 35 s
     ...
-done: 4 verified, 2 unverified, 0 parked, 4 reports, 2 without a change | spent $0.039 of $0.050 (78%) | all jobs done
-changes on branch laststand/20261228-190433  (git diff HEAD...laststand/20261228-190433)
+done: 4 verified, 2 unverified, 0 parked, 4 reports, 2 without a change
+spent: $0.042 of $0.050 (85%)
+ended: all jobs done
+changes: on branch laststand/20261229-022405, to see with: git diff HEAD...laststand/20261229-022405
+    ...
 ```
 
-It took 94 seconds. The branch holds six commits: five bugs fixed, 52 new tests, a README and a CI workflow. No test
-looks at those last two, so they count as unverified. The review of these commits says which ones to look at first. One
-of them, for example, changes what customers pay for exactly 5, 10 or 25 copies.
+It took 131 seconds, and brought six commits: four bugs fixed, 43 new tests, a README and a CI workflow. No test looks
+at those last two, so they count as unverified. The review at the end says which commits to look at first. The new
+README, for example, contradicts what another job has changed meanwhile.
+
+**You still have to look yourself.** A comment in the demo promises a discount from 5 copies on, but the code only gives
+it from 6. No job has noticed. One of the new tests even takes it for granted, and as it passes, it counts as verified.
 
 Before there was a check with the tests, not every run ended that well. In one, a job fixed a bug that the new tests of
 a second job had taken for granted. Both were reported as ok, and 1 of 81 tests failed on the branch. Now the later of
@@ -149,6 +158,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. Burn mode does not start without one: it [spends all it can](#who-pays), so it has to know until when. |
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
+| `--json` | One [JSON document](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md#for-programs---json) on stdout, for a program. What is for people goes to stderr. |
 | `--no-config` | Read none of the two files below. |
 | `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. The same goes for what the `laststand.toml` of a repository [asks for](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#what-a-repository-can-only-ask-for): agree to that once without `--yes`. |
 
@@ -184,7 +194,8 @@ copy.
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
 stopped it, `2` it did not start, for example because your tests fail already or a limit is reached, `130` you
-interrupted it.
+interrupted it. [In scripts](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md) says more about them, and
+about JSON.
 
 ## How it decides
 
@@ -308,10 +319,8 @@ half as much as Opus, Haiku a fortieth.
   several projects side by side, name the command yourself with `--test`.
 - What a job is worth is a rough score to rank jobs. Only what has become of earlier jobs is measured, so the first
   plans in a repository are the roughest.
-- The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
+- Messages are only in English. And nobody who uses a screen reader every day has told us yet how laststand sounds. See
   [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).
-
-Each of these has a place on the [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md).
 
 ## Neighbours
 

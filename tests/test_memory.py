@@ -1,6 +1,7 @@
 """What a run knows about those before it: nothing is bought twice, and kinds of jobs that go well here count more."""
 import json
 import math
+import re
 import shutil
 import sys
 import threading
@@ -865,11 +866,12 @@ def test_a_second_run_buys_no_duplicates(shop, monkeypatch, capsys):
     assert {j["kind"] for j in first["jobs"]} == {"tests", "todo", "bughunt", "docs", "ci", "security", "deps",
                                                   "review", "commits"}
     code, out = cli(capsys, "run", shop, "-b", "20M", "-y")
-    assert code == 1 and len(records(shop)) == 1 and out.endswith("nothing new to do here. Add jobs with --task.\n")
-    note, done, waits, _ = out.splitlines()
-    assert note == "note: not offered again, unless you say --again:"
-    assert done.startswith("  11 jobs: done on 20") and done.endswith(", and little has changed since")
-    assert waits == f"  3 jobs: waits for your review on {first['branch']}"
+    assert code == 1 and len(records(shop)) == 1 and out.endswith(
+        "\nplan: nothing new to do here. Add jobs with --task\n")
+    done, waits, _ = out.splitlines()
+    again = "note: not offered again, unless you say --again: "
+    assert done.startswith(f"{again}11 jobs: done on 20") and done.endswith(", and little has changed since")
+    assert waits == f"{again}3 jobs: waits for your review on {first['branch']}"
     write(shop, "src/new.py", LONG)
     commit(shop, "something new")
     assert cli(capsys, "run", shop, "-b", "20M", "-y")[0] == 0
@@ -895,16 +897,16 @@ def test_scan_shows_every_job_and_says_which_are_not_offered(shop, calib, monkey
     before = cli(capsys, "scan", shop)[1]
     assert "not offered" not in before
     r = do(shop, calib, monkeypatch, "bughunt", "security")
-    offers, rest = cli(capsys, "scan", shop)[1].split("\nnot offered again, unless you say --again:\n")
+    offers, rest = cli(capsys, "scan", shop)[1].split("\nThese are not offered again, unless you say --again:\n")
     for j in r["jobs"]:
         assert j["id"] not in offers and j["title"] in rest
         assert ("done on 20" if j["verdict"] == "report" else f"waits for your review on {r['branch']}") in next(
             line for line in rest.splitlines() if j["id"] in line)
-    assert {t.id for t in build_tasks(scan(shop))} <= set((offers + rest).split())
+    assert {t.id for t in build_tasks(scan(shop))} <= {*re.findall(r"[\w-]+", offers + rest)}
 
 
 def test_why_a_job_has_its_value_and_its_size(shop, calib, monkeypatch, capsys):
-    assert "why these" not in cli(capsys, "plan", shop, "-b", "$0.0001", "--why")[1]  # not enough for a single one
+    assert "value" not in cli(capsys, "plan", shop, "-b", "$0.0001", "--why")[1]  # not enough for a single one
     past = past_with(*[("todo", "haiku", "rejected")] * 4)
     calib.record(kind="todo", model="haiku", est=1000, tokens=3000, usd=0.01, ok=True)
     tasks = build_tasks(scan(shop))
@@ -913,16 +915,16 @@ def test_why_a_job_has_its_value_and_its_size(shop, calib, monkeypatch, capsys):
         for o in t.options:
             assert math.prod(x for x, _ in o.factors) == pytest.approx(o.value)
     [first, second, _] = [t for t in tasks if t.kind == "todo"]
-    laststand.show_why([(first, first.options[0]), (second, second.options[0]), (tasks[-2], tasks[-2].options[1])])
-    out = capsys.readouterr().out
-    assert out.startswith("\nwhy these values and sizes:\n 1  Resolve 3 TODO/FIXME in src/a.py (haiku)\n    value ")
+    out = "\n".join(laststand.why(t, t.options[n]) for t, n in ((first, 0), (second, 0), (tasks[-2], 1)))
+    assert out.startswith("value ")
     assert (" = 45 for a `todo` job, x 1.2 for what the scan has found there, x 0.6 for the model, "
             "x 0.333 for how such jobs have gone here so far\n") in out
     assert out.count("as number 2 of its kind") == 1 and "for the goal" not in out and "x 3 as measured" in out
     monkeypatch.setattr(laststand, "Past", lambda *a, **k: past)
     assert "x 0.333 for how such jobs have gone here so far\n" in cli(capsys, "plan", shop, "-b", "20M", "--why")[1]
     out = cli(capsys, "plan", shop, "-b", "20M", "-g", "fix the bugs", "--why")[1]
-    assert out.count("\n    value ") == out.count(" tokens = ") >= 5 and "x 3 for the goal" in out  # `fix` and `bugs`
+    assert re.search(r"^1\. .*\n     value .* = .*\n     \S+ tokens = .*\n2\. ", out, re.M)
+    assert out.count("\n     value ") == out.count(" tokens = ") >= 5 and "x 3 for the goal" in out  # `fix` and `bugs`
 
 
 # ------------------------------------------------------------ what a killed run leaves behind
@@ -964,7 +966,7 @@ def test_what_a_killed_run_has_left_is_saved_before_it_is_deleted(shop, calib, m
     assert picture(shop) == before and only_checkout(shop) and kept == ["S-left-1", "S-left-1.patch"]
     [line] = said
     assert f"an earlier run was killed and has left changes (its changes: out/{r['stamp']}-left-1.patch)" in line
-    assert line.strip() in r["stop"]
+    assert line.strip() in r["notes"]
     out = laststand.state_dir(shop) / "out"
     assert (out / f"{r['stamp']}-left-1" / "notes.log").read_text() == "ignored\n"
     sh(shop, "switch", "-q", "--detach", start)

@@ -386,7 +386,7 @@ def test_a_repository_told_not_to_show_new_files_does_not_get_them_read(repo):
 def test_the_plan_says_that_uncommitted_work_is_left_alone(repo, capsys):
     (repo / "src" / "beta.py").write_text("x = 1\n")
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
-    assert "They do not see your uncommitted changes, and leave those 1 files alone" in capsys.readouterr().out
+    assert "They do not see your uncommitted changes in 1 file, and leave them alone" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------ the branch and the patches
@@ -515,8 +515,9 @@ def test_a_run_that_git_ends_still_says_where_its_work_is(repo, monkeypatch, cap
     assert laststand.main(["run", str(repo), "-b", "2M", "-w", "make it", "-t", "read it", "-y", "-j", "1"]) == 1
     out = capsys.readouterr().out
     [r] = records(repo)
-    assert "| stopped: git reset failed: " in out and r["stop"].startswith("stopped: git reset failed: ")
-    assert f"changes on branch {r['branch']}" in out and "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
+    assert "\nstopped: git reset failed: " in out and r["stop"].startswith("stopped: git reset failed: ")
+    assert f"\nchanges: on branch {r['branch']}, " in out
+    assert "made.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert [j["title"] for j in r["jobs"]] == ["make it", "read it"]  # the next one never got to start
     assert set(titles(repo)) == set(r["skipped"])
     assert "\nreport: " in out and clean(repo)

@@ -124,16 +124,16 @@ def test_in_a_big_repository_these_files_are_looked_at_first(shop, monkeypatch, 
 
 def test_the_user_is_told(shop, capsys):
     code, out, _ = said(capsys, "scan", str(shop), "--focus", "api/", "--focus", "stok.py", "--exclude", "nope")
-    assert code == 0 and ", files in focus: 2\n" in out
+    assert code == 0 and "\nfiles in focus: 2\n" in out
     assert [line for line in out.splitlines() if line.startswith("note: ")] == [
         'note: no file here matches "nope" (--exclude)', 'note: no file here matches "stok.py" (--focus)']
     code, out, _ = said(capsys, "plan", str(shop), "-b", "2M", "--focus", "api/")
     assert code == 0 and "\nfiles in focus: 2\n" in out and "stock.py" not in out
     assert "files in focus" not in said(capsys, "plan", str(shop), "-b", "2M")[1]
-    assert ", files in focus: 0\n" in said(capsys, "scan", str(shop), "--focus", "stok.py")[1]
+    assert "\nfiles in focus: 0\n" in said(capsys, "scan", str(shop), "--focus", "stok.py")[1]
     code, out, _ = said(capsys, "plan", str(shop), "-b", "2M", "--focus", "stok.py")
-    assert code == 1 and out.endswith("\nonly, skip, focus and exclude leave nothing to do here. Add jobs with "
-                                      "--task.\n")
+    assert code == 1 and out.endswith("\nplan: only, skip, focus and exclude leave nothing to do here. Add jobs with "
+                                      "--task\n")
 
 
 def test_a_pattern_of_your_own_file_need_not_match_here(shop, capsys):

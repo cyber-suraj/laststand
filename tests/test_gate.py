@@ -209,7 +209,7 @@ def test_tests_that_do_not_end_before_any_job_stop_the_run(tested, calib, monkey
     Team(monkeypatch, work=no_session)
     said, say = heard()
     r = run(tested, calib, edits("a"), test=f'{PYTHON} -c "import time; time.sleep(60)"', task_timeout=1, say=say)
-    assert r["stop"] == "needs setup: the tests have not ended on your last commit (stopped after 1s)"
+    assert r["stop"] == "needs setup: the tests have not ended on your last commit (stopped after 1 s)"
     assert r["exit"] == 2 and "--task-timeout" in "\n".join(said)
 
 
@@ -653,7 +653,7 @@ def test_dependencies_that_cannot_be_copied_get_a_second_chance(tested, calib, m
         assert verdicts(r) == {"edit 1": "parked", "edit 2": "parked"} and r["skipped"] == ["edit 3", "edit 4"]
         assert "no test result (cannot copy node_modules: it has just gone)" in statuses(r)["edit 2"]
         assert len(seen) == 3  # nobody tries to find out whether the tests fail by themselves
-        assert "the remaining editing jobs were dropped: their work could not be tested either" in r["stop"]
+        assert r["notes"][0].startswith("the remaining editing jobs were dropped: their work could not be tested")
 
 
 @pytest.mark.parametrize("which, stop", [(1, "stopped before the first job: [Errno 11]"), (3, "all jobs done")])
@@ -980,7 +980,7 @@ def test_tests_that_never_end_are_stopped(tested, calib, monkeypatch):
     began = time.monotonic()
     r = run(tested, calib, edits("a", "b", "c"), test=command)
     assert verdicts(r) == {"edit 1": "verified", "edit 2": "parked", "edit 3": "verified"}
-    assert "stopped after 1s" in statuses(r)["edit 2"] and time.monotonic() - began < 30
+    assert "stopped after 1 s" in statuses(r)["edit 2"] and time.monotonic() - began < 30
 
 
 def test_tests_that_print_without_end_are_stopped(tested, calib, monkeypatch):
@@ -1098,7 +1098,8 @@ def test_tests_that_begin_to_fail_by_themselves_end_the_editing(tested, calib, m
         kind, number = prompt.split()
         write(folder, f"src/{number}.py", "x = 1\n")
         if kind == "edit" and number != "1":  # not before the one ahead of it is done with
-            assert until(lambda: any(line.startswith(f"  [{int(number) - 1}] ") and "tok, $" in line for line in said))
+            assert until(lambda: any(line.startswith(f"  [{int(number) - 1}] ") and "tokens, $" in line
+                                     for line in said))
         if prompt == "edit 2":
             mark.touch()
     Team(monkeypatch, work=job)
@@ -1108,7 +1109,7 @@ def test_tests_that_begin_to_fail_by_themselves_end_the_editing(tested, calib, m
     assert not any(j["rejected"] for j in r["jobs"])  # so nobody can blame the second one either
     assert all(statuses(r)[f"edit {n}"].startswith("parked: the tests have begun to fail without it as well: ")
                for n in (3, 4)) and "AssertionError: no server" in statuses(r)["edit 2"]
-    assert "the tests have begun to fail without any new work as well" in r["stop"] and len(r["skipped"]) == 2
+    assert "the tests have begun to fail without any new work as well" in r["notes"][0] and len(r["skipped"]) == 2
 
 
 def test_two_bad_jobs_in_a_row_do_not_end_the_editing(tested, calib, monkeypatch, trials):
@@ -1416,7 +1417,7 @@ def test_the_last_line_has_the_counts(fake_claude, tested, capsys):
     [r] = records(tested)
     changes = list(verdicts(r).values()).count("unchanged")
     assert f"done: 0 verified, 1 unverified, 0 parked, {len(r['jobs']) - changes - 1} reports, {changes} without a" in (
-        said := capsys.readouterr().out) and "they pass, in 0s, and fail once the code is broken" in said
+        said := capsys.readouterr().out) and "they pass, in 0 s, and fail once the code is broken" in said
     assert "half.py" in sh(tested, "ls-tree", "--name-only", r["branch"])
 
 
@@ -1426,8 +1427,7 @@ def test_what_the_tests_say_does_not_break_the_table_of_the_report(tested, calib
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/beta.py", "# a|b\n"))
     r = run(tested, calib, edits("a"))
     assert "FAILED src/beta.py a|b" in statuses(r)["edit 1"]
-    rows = [line for line in report(tested).splitlines() if line.startswith("|")]
-    assert len(rows) == 3 and {row.count("|") for row in rows} == {9}
+    assert "\n\n`parked: the tests fail with it: FAILED src/beta.py a|b" in report(tested)
 
 
 def test_what_the_tests_say_is_no_link_and_no_picture_in_the_report(tested, calib, monkeypatch):
@@ -1436,12 +1436,13 @@ def test_what_the_tests_say_is_no_link_and_no_picture_in_the_report(tested, cali
     sh(tested, "commit", "-q", "-a", "-m", "links")
     Team(monkeypatch, work=lambda folder, *_: write(folder, "src/beta.py", f"# {text}\n"))
     r = run(tested, calib, edits("a"))
-    assert text in statuses(r)["edit 1"] and "<img" not in report(tested) and "](http" not in report(tested)
+    said = f"parked: the tests fail with it: FAILED src/beta.py {text}"
+    assert statuses(r)["edit 1"].startswith(said) and f"\n`{said}" in report(tested)
     write(tested, "src/beta.py", f"# {text}\n")
     sh(tested, "commit", "-q", "-a", "-m", "red")
     r = run(tested, calib, edits("a"))
     shown = Path(r["report"]).read_text("utf-8")
-    assert text in r["stop"] and "a.example/2" in shown and "<img" not in shown and "](http" not in shown
+    assert text in r["stop"] and [line.count("`") for line in shown.splitlines() if "a.example" in line] == [2]
 
 
 def test_what_the_tests_say_cannot_pass_for_a_line_of_ours(tested, calib, monkeypatch):

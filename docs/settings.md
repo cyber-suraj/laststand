@@ -66,7 +66,7 @@ laststand never breaks files of a type that `code` has added, so work on them is
 [only ever *unverified*](how-it-works.md#tested). Perl and the scripts of other shells are the exception.
 
 What you spend is not for a repository to say. If its file sets something that has a "no" here, laststand stops and
-tells you. `--yes`, `--again`, `--why`, `--executor`, `--task` and `--write-task` can only be typed.
+tells you. `--yes`, `--again`, `--why`, `--json`, `--executor`, `--task` and `--write-task` can only be typed.
 
 ## Which one counts
 
@@ -195,7 +195,7 @@ To keep files from being changed, use `exclude`. What you type takes the place o
 ## Which jobs
 
 `only` and `skip` take the kinds in [this table](how-it-works.md#jobs), such as `tests` or `security`. Both also take a
-single job, by the id that `laststand scan` prints in front of it:
+single job, by the id that stands last in its line of `laststand scan`:
 
 ```sh
 laststand run -b 1M --deadline 2h --only tests,todo

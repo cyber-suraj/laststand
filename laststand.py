@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -34,7 +35,7 @@ import threading
 import time
 import tomllib
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -241,8 +242,8 @@ words = ["review", "merge", "ship", "quality"]
 prompt = """
 Review the commits below. Unattended agents have made them, one job each, without knowing of each other, and nobody \
 has read them yet. What follows each title comes from laststand, which runs the tests of the project itself. Somebody \
-will have to decide what to merge: save them time, and be brief. Begin with a table that has one line for each \
-commit, in this order: its number and title, your verdict (keep, look at, or drop), and the reason in a few words. \
+will have to decide what to merge: save them time, and be brief. Begin with one line for each commit, in this order: \
+its number and title, your verdict (keep, look at, or drop), and the reason in a few words. \
 Look for fixes that are wrong or incomplete, changes that the title does not mention, tests that were deleted or \
 weakened, tests that take a bug for granted, and commits that contradict each other. Then explain each `look at` and \
 `drop` in a few sentences: file:line, what is wrong, and what to do about it. The files you can read are in the state \
@@ -336,7 +337,7 @@ RULES_WRITE = (
 RULES_READ = (
     "\n\nRules: this is a read-only task - do not modify any file. Be economical: read "
     "only what you need. Your final message IS the deliverable: a complete, well-structured "
-    "markdown report."
+    "report. It is read as plain text, so prefer lists to tables."
 )
 
 SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build", "target", "vendor",
@@ -391,13 +392,19 @@ def short(text, most: int = 60) -> str:
     return text if len(text) <= most else f"{text[:most]}..."
 
 
-WINDOW = (120, 24)  # columns and lines, if nobody knows how big it is
+def window() -> tuple[int, int]:
+    """Columns and lines of the window that laststand writes to: with --json, of the one that shows stderr. That goes
+    before what $COLUMNS says, which can come from another one."""
+    seen, said = (0, 0), shutil.get_terminal_size((120, 24))
+    with contextlib.suppress(OSError, ValueError, AttributeError):  # it is a file, for example
+        seen = os.get_terminal_size(sys.stdout.fileno())
+    return seen[0] or said[0], seen[1] or said[1]
 
 
 def quoted(text: str) -> str:
     """Text that others have written, with a mark in front of each line. A long one is cut into several: where a narrow
     window begins a new line by itself, there would be no mark, and the rest could pass for something that we say."""
-    width = max(2, shutil.get_terminal_size(WINDOW).columns - 5)
+    width = max(2, window()[0] - 5)
     pieces = []
     for line in filter(str.strip, printable(text).expandtabs(4).splitlines()):
         step = width if line.isascii() else width // 2  # there are characters that take the place of two
@@ -405,17 +412,45 @@ def quoted(text: str) -> str:
     return "\n".join(f"  | {piece}" for piece in pieces)
 
 
+def beginning(text: str, most: int = 700) -> str:
+    """What a job says about its work, up to the end of a word. The rest is in a file."""
+    if len(text := text.strip()) <= most:
+        return text
+    return re.sub(r"\s+\S*\Z", "", text[:most]) + " ..."
+
+
+def indented(text: str) -> str:
+    """Text that others have written, for the report. Whatever is indented like this, Markdown leaves alone. So a
+    picture in there loads nothing. It could take along what a job has read."""
+    lines = []
+    for line in printable(text).expandtabs(4).splitlines():
+        words = line.lstrip()
+        lead = " " * min(44, 4 + len(line) - len(words))
+        lines += textwrap.wrap(words, 104, initial_indent=lead, subsequent_indent=lead, break_long_words=False,
+                               break_on_hyphens=False) or [""]
+    return "\n".join(lines).strip("\n")
+
+
+def many(n: int, what: str) -> str:
+    """12 jobs, but 1 job."""
+    return f"{n:,} {what}{'s' * (n != 1)}"
+
+
 def some(names: list) -> str:
     """The first of these file names, and how many more there are."""
     return one_line(", ".join(names[:3])) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
 
 
-def say(text: str = "") -> None:
-    """print() that arrives at once and survives a closed terminal: the run must still clean up."""
+def say(text: str = "", stream=None) -> str:
+    """print() that arrives at once and survives a closed terminal: the run must still clean up. Returns why it has not
+    arrived, or ""."""
+    stream = stream or sys.stdout
     try:
-        print(text, flush=True)
-    except OSError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # or Python fails at exit
+        print(text, file=stream, flush=True)
+    except OSError as e:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())  # or Python fails at exit
+        return str(e)
+    return ""
 
 
 # For whatever we start. In a group of its own it does not get the Ctrl-C that is meant for us.
@@ -453,7 +488,8 @@ def signal_all(proc, name: str) -> None:
 @contextlib.contextmanager
 def stoppable():
     """Ctrl-C, `kill` and a closed terminal all raise KeyboardInterrupt, exactly once: further signals are
-    ignored, so that they cannot cut the clean-up short."""
+    ignored, so that they cannot cut the clean-up short. In the end all are: there is nothing left to stop, and Python
+    would only say in its own words that it has been interrupted."""
     stopping = []
 
     def stop(*_):
@@ -461,14 +497,13 @@ def stoppable():
             stopping.append(True)
             ignore_signals()
             raise KeyboardInterrupt
-    before = {sig: handler for sig in STOP_SIGNALS if (handler := signal.getsignal(sig)) != signal.SIG_IGN}
-    for sig in before:  # one that is ignored already stays so: this is what `nohup` does
-        signal.signal(sig, stop)
+    for sig in STOP_SIGNALS:
+        if signal.getsignal(sig) != signal.SIG_IGN:  # one that is ignored already stays so: `nohup` does this
+            signal.signal(sig, stop)
     try:
         yield
     finally:
-        for sig, handler in before.items():
-            signal.signal(sig, handler)
+        ignore_signals()
 
 
 def write_whole(path: Path, text: str) -> None:
@@ -538,7 +573,7 @@ class Budget:
 
     def fmt(self, x: float) -> str:
         if self.unit != "usd":
-            return f"{human(x)} tok"
+            return f"{human(x)} tokens"
         return f"${x:,.2f}" if x >= 1 else f"${x:.3f}"
 
 
@@ -972,7 +1007,7 @@ def is_secret(name: str) -> bool:
                for glob in SECRETS)
 
 
-def list_work(s: RepoScan, limit: float, until: float, locked: bool) -> dict:
+def list_work(s: RepoScan, limit: float, until: float, locked: bool, notes: list) -> dict:
     """What the commands print that say what there is to do: kind of job -> lines. Each gets so many seconds, and all of
     them have `until` then. Each gets a clean copy of the last commit: it finds nothing that the jobs would not see, and
     what it does to the files in there is gone afterwards."""
@@ -993,24 +1028,25 @@ def list_work(s: RepoScan, limit: float, until: float, locked: bool) -> dict:
                         raise RuntimeError("the time is up")
                     say(f"what there is to do for {name}, on a copy of your last commit: {k.each}")
                     found[name], problem = bench.listing(k, bench.limit())
-                    say(f"  {problem or f'it lists {len(found[name])} thing' + 's' * (len(found[name]) > 1)}")
+                    say(f"  {problem or 'it lists ' + many(len(found[name]), 'thing')}")
             finally:
                 for path in copies_in(place):  # and what others have left there that were killed
                     drop_worktree(root, path)
     except (RuntimeError, OSError) as e:
         why = one_line(str(e))[:300]
-        say(f"note: no jobs of these kinds: {', '.join(name for name in kinds if name not in found)}. "
-            f"{why[:1].upper()}{why[1:]}")
+        notes.append(f"no jobs of these kinds: {', '.join(name for name in kinds if name not in found)}. "
+                     f"{why[:1].upper()}{why[1:]}")
     return found
 
 
-def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, locked: bool = False) -> None:
+def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, locked: bool = False) -> list:
     """Find out what the jobs are about that a settings file describes: a line for each, and the file that it begins
-    with, or None if it does not begin with one. `locked`: no other run can be using this repository."""
-    kinds = {name: k for name, k in KINDS.items() if k.source and s.wants(name)}
+    with, or None if it does not begin with one. `locked`: no other run can be using this repository. Returns what the
+    user should know about it."""
+    kinds, notes = {name: k for name, k in KINDS.items() if k.source and s.wants(name)}, []
     if not kinds:
-        return
-    lists = {name: k.items for name, k in kinds.items()} | list_work(s, limit, until, locked)
+        return notes
+    lists = {name: k.items for name, k in kinds.items()} | list_work(s, limit, until, locked, notes)
     known, root = {f.path: f for f in s.files}, Path(s.root)
     listed = [s.here + name for name in (s.listed if s.listed is not None else [
         p.relative_to(root).as_posix() for p in _candidate_files(root, None)])]
@@ -1032,7 +1068,7 @@ def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, 
         if k.source == "files":
             lines, folder = matched(root, [Pattern(text, folder, "") for text in k.files], listed), ""
             if k.origin and k.files and not lines:
-                say(f"note: no file here matches the files of [job.{name}] ({k.origin})")
+                notes.append(f"no file here matches the files of [job.{name}] ({k.origin})")
         s.targets[name] = {}
         for line in lines:
             first = line if k.source == "files" else line.split("\t")[0]
@@ -1053,7 +1089,8 @@ def find_targets(s: RepoScan, limit: float = math.inf, until: float = math.inf, 
             else:
                 s.targets[name][path + line[len(said):]] = look(path)
         if left_out and k.source != "files":  # those were named one by one
-            say(f"note: no {name} jobs for {some(list(dict.fromkeys(left_out)))}")
+            notes.append(f"no {name} jobs for {some(list(dict.fromkeys(left_out)))}")
+    return notes
 
 
 # ----------------------------------------------------------------- how to run the tests
@@ -1301,8 +1338,8 @@ def review_of(s: RepoScan, tip: str, made: list) -> str:
     return (f"{KINDS['commits'].prompt}\n\n{listed}\n\n```diff\n{diff}\n```"
             + ("\nThe rest is missing, because it is too long. Read the files instead."
                if len(diff) >= DIFF_LIMIT else "")
-            + (f"\nNot shown, because these files may hold secrets:\n\n{hidden}\nSay in the table that somebody has to "
-               "look at them." if hidden else "") + rules(s, False))
+            + (f"\nNot shown, because these files may hold secrets:\n\n{hidden}\nSay so in the line of the commit: "
+               "somebody has to look at them." if hidden else "") + rules(s, False))
 
 
 DONE = ("verified", "unverified", "unchanged", "report")  # verdicts on jobs that have done what they could
@@ -1409,7 +1446,7 @@ class Past:
         reasons: dict = {}
         for _, why in self.skipped.values():
             reasons[why] = reasons.get(why, 0) + 1
-        return [f"{n} job{'s' * (n > 1)}: {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])]
+        return [f"{many(n, 'job')}: {why}" for why, n in sorted(reasons.items(), key=lambda x: -x[1])]
 
     def why_not(self, tid: str, file: str, about: dict) -> str:
         """Why a job is not offered again, or "". `file` is what it edits, and `about` says how many lines each file has
@@ -1531,7 +1568,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             what, signal, state, about = "uncommitted changes", 1.5, "before", {}
             key = f"dirty {hashlib.sha1(s.diff.encode()).hexdigest()}"  # so each state of them is reviewed once
         else:
-            what = "last 10 commits" if new < 0 else f"{min(new, 10)} new commit{'s' * (new != 1)}"
+            what = "last 10 commits" if new < 0 else many(min(new, 10), "new commit")
             key, signal, state, about = "recent", 0.9, "after", None if new else {}
         if s.diff.strip() or about == {}:
             add("review", key, {"what": what, "state": state}, len(s.diff) / 4, signal, about,
@@ -1551,13 +1588,15 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             words = [one_line(word) for word in line.split("\t")]
             if f:  # the line begins with its name. That stays as it is: `a  b.py` is another file than `a b.py`
                 words[0] = f.path + one_line(line.split("\t")[0].removeprefix(f.path))
-            names = [word if f and word == f.path else short(word, 100) for word in words]
+            names = [f.path + short(word[len(f.path):], 100) if f and word.startswith(f.path) else short(word, 100)
+                     for word in words]
             add(kind, line, dict(itertools.zip_longest(slots, words[:len(slots)], fillvalue="")),
                 f.size / 4 if f else 20_000, sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
                 len(targets) if k.source == "items" else per_kind, file=f.path if f else "",
                 names=dict(itertools.zip_longest(slots, names[:len(slots)], fillvalue="")))
     for text, write in [(t, False) for t in custom] + [(t, True) for t in custom_write]:
-        tasks.append(Task(job_id("custom", text), "custom", text if len(text) <= 60 else text[:57] + "...",
+        title = one_line(text)
+        tasks.append(Task(job_id("custom", text), "custom", title if len(title) <= 60 else title[:57] + "...",
                           text + rules(s, write), 20_000, write=write, pinned=True))
     wanted = sum(t.write and t.pinned for t in tasks)
     if expected := s.is_git and s.wants("commits") and wanted + min(commits, sum(t.write for t in tasks) - wanted):
@@ -1881,7 +1920,7 @@ class Live:
         self._told, minutes = now, f"{(now - self._began) / 60:.0f} min"
         if self.testing:
             return f"{minutes}, {self.testing} still running"
-        return f"{minutes}, {human(self.tokens)} tok so far" + (f", last step: {self.doing}" if self.doing else "")
+        return f"{minutes}, {human(self.tokens)} tokens so far" + (f", last step: {self.doing}" if self.doing else "")
 
     def attach(self, proc) -> None:
         """The process that stop() has to end. None: it is over, and its number can become somebody else's."""
@@ -2098,12 +2137,11 @@ def time_to_burn(windows: list) -> str:
     return f"{int(minutes)}m" if minutes < 120 else "2h"
 
 
-def status() -> int:
+def status() -> dict:
     """Who pays, how much of the plan is used, and what fits that."""
     payer, problem = preflight()
     if problem:
-        print(f"error: {problem}", file=sys.stderr)
-        return 2
+        raise RuntimeError(problem)
     say(f"paid by: {payer}")
     windows, paid = usage(payer)
     for line in how_full(windows, paid, payer):
@@ -2126,7 +2164,9 @@ def status() -> int:
     say(f"\n{what}\n\n  laststand {how}\n")
     if limits:
         say("Claude does not say how many tokens you have left. So begin small, and look here again afterwards.")
-    return 0
+    return dict(version=VERSION, paid_by=payer, paid_usage=paid, next=f"laststand {how}", windows=[
+        dict(name=w.name, kind=w.kind, model=w.model, used=w.used, resets=w.resets if w.resets < math.inf else None)
+        for w in windows])
 
 
 def extra_args() -> list:
@@ -2151,7 +2191,7 @@ def run_claude(prompt: str, cwd, model: str, write: bool, max_usd: float, timeou
             *extra_args()]
     live = live or Live()
     final, t0 = None, time.monotonic()
-    watchdog = threading.Timer(max(1.0, timeout), live.stop, [f"timeout after {timeout:.0f}s"])
+    watchdog = threading.Timer(max(1.0, timeout), live.stop, [f"timeout after {timeout:.0f} s"])
     try:
         with scratch_file() as log:
             with subprocess.Popen([*claude_command(), *args], cwd=str(cwd), stdin=subprocess.PIPE,
@@ -2260,7 +2300,7 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
             write = bool(e.get("write"))
             if write and not allow_write:  # same guard as the built-in editing jobs
                 continue
-            title = one_line(str(e["title"]))[:60]
+            title = short(str(e["title"]), 100)
             est = max(10_000, min(2_000_000, int(e.get("est_tokens") or 60_000)))
             extras.append(Task(f"proposed-{len(extras) + 1}", "custom", title,
                                printable(str(e["prompt"])) + rules(s, write), write=write,
@@ -2724,7 +2764,7 @@ class Bench:
                     if why := self.ended():
                         live.stop(why)
                     elif time.monotonic() - began > limit:
-                        live.stop(f"stopped after {limit:.0f}s")
+                        live.stop(f"stopped after {limit:.0f} s")
                     elif over := [size for file, size in most if os.fstat(file.fileno()).st_size > size]:
                         live.stop(f"stopped after {over[0] / 1e6:.0f} MB of output")
                     if tell and (news := live.news()):
@@ -2762,7 +2802,7 @@ class Bench:
         lines = ["\t".join(word if len(word) <= PART else f"{word[:PART]} [cut]" for word in line)
                  for line in words if any(line)]
         if not problem and (cut := sum(len(max(line, key=len)) > PART for line in words)):
-            problem = (f"it lists {len(lines):,} thing{'s' * (len(lines) > 1)}, {cut:,} of them cut after {PART:,} "
+            problem = (f"it lists {many(len(lines), 'thing')}, {cut:,} of them cut after {PART:,} "
                        "characters")
         if len(lines) > 1000:
             problem = f"it lists {len(lines):,} things. Only the first 1,000 count"
@@ -2957,7 +2997,7 @@ class Run:
         self.planned = sum(t.write for t, _ in picks)
         editing = editing or self.planned
         why = ("deadline reached" if late else
-               f"a run makes at most {self.max_commits} commits, unless --max-commits says otherwise"
+               f"a run makes at most {many(self.max_commits, 'commit')}, unless --max-commits says otherwise"
                if room <= 0 and wanted else
                "nothing left that fits the remaining budget" if todo else "all jobs done")
         if not (self.closed or editing) and any(t.kind == "commits" for t, _ in picks):
@@ -3017,11 +3057,11 @@ class Run:
             return
         del self.pending[task.id]
         self.begun[task.kind] = self.begun.get(task.kind, 0) + 1
-        entry = dict(id=task.id, kind=task.kind, title=task.title, model=opt.model, est_tokens=opt.tokens, tokens=0,
-                     usd=0.0, value=round(opt.value, 1), status="running", verdict="", rejected=False, output="",
-                     commit="", files={}, seconds=0.0)
+        entry = dict(id=task.id, kind=task.kind, title=task.title, file=task.file, write=task.write, model=opt.model,
+                     est_tokens=opt.tokens, tokens=0, usd=0.0, value=round(opt.value, 1), status="running", verdict="",
+                     rejected=False, output="", summary="", commit="", files={}, seconds=0.0)
         self.log.append(entry)
-        self.say(f"> [{len(self.log)}] {task.title}  ({opt.model}, est {human(opt.tokens)} tok, "
+        self.say(f"[{len(self.log)}] starts: {task.title} ({opt.model}, about {human(opt.tokens)} tokens, "
                  f"{self.budget.fmt(self.budget.left)} left)")
         live, share = Live(), cap / opt.cost
         if self.mock:
@@ -3050,6 +3090,9 @@ class Run:
     def book(self, job: Job) -> None:
         """Book what a session has cost, and write down what it has said."""
         res, task, entry = job.future.result(), job.task, job.entry
+        said = printable(res.text).strip()
+        if res.ok and not (said or task.write):
+            res = replace(res, ok=False, error="it has said nothing")
         cost = self.budget.cost(res.tokens, res.usd, job.opt.model)
         if not res.known:
             cost = 0.0 if res.outage else job.cap  # an outage: it never got to work
@@ -3059,11 +3102,12 @@ class Run:
         status = "ok" if res.ok else f"failed: {res.error}"
         if not res.known:
             status += f" (spend unknown, {'nothing' if res.outage else 'its cap'} is booked)"
-        if res.text:
-            out = self.state / "out" / f"{self.stamp}-{task.id}.md"
-            cut = "" if res.ok else f"(This may not be all of it. The job has {as_text(status)}.)\n\n"
-            out.write_text(f"# {task.title}\n\n{cut}{printable(res.text)}\n", encoding="utf-8")
-            entry["output"] = f"out/{out.name}"
+        if said:
+            out = self.state / "out" / f"{self.stamp}-{task.id}.txt"  # not .md: see indented()
+            cut = "" if res.ok else f"(This may not be all of it. The job has {status}.)\n\n"
+            out.write_text(f"{task.title}\n\n{cut}{said}\n", encoding="utf-8")
+            entry.update(output=f"out/{out.name}",
+                         summary=said if task.kind == "commits" else beginning(said))
         job.over, job.future = True, None
         if job.copy and task.write and res.ok:
             self.queue.append(job)
@@ -3188,10 +3232,10 @@ class Run:
                            f"{', '.join(self.bench.left_out)}. ")
         elif code and not proof.why:
             trial, problem = proof, "the tests pass even with broken code, so they cannot tell good work from bad"
-            advice = (f"{len(code)} source files were broken on purpose, and nothing has failed. Do the tests look at "
-                      "an installed copy of the project, or at nothing at all? ")
+            advice = (f"{many(len(code), 'source file')} broken on purpose, and nothing has failed. Do the tests look "
+                      "at an installed copy of the project, or at nothing at all? ")
         if not problem:
-            self.say(f"they pass, in {self.longest:.0f}s, and fail once the code is broken. So they can judge the jobs"
+            self.say(f"they pass, in {self.longest:.0f} s, and fail once the code is broken. So they can judge the jobs"
                      if code else "they pass. There is no source file here that laststand could break, so nobody has "
                                   "checked whether they notice broken code")
             return
@@ -3274,14 +3318,14 @@ class Run:
         not only out of luck."""
         entry = job.entry
         entry.update(status=status + self.leftovers(job), verdict=verdict, rejected=rejected)
-        self.say(f"  [{job.number}] {entry['status']}: {human(entry['tokens'])} tok, ${entry['usd']:.3f}, "
-                 f"{entry['seconds']:.0f}s")
+        self.say(f"  [{job.number}] {entry['status']}: {human(entry['tokens'])} tokens, ${entry['usd']:.3f}, "
+                 f"{entry['seconds']:.0f} s")
         self.has_tests = self.has_tests or job.task.kind == "tests" and verdict in ("verified", "unverified")
         self.past.note(job.task.kind, entry["model"], "rejected" if rejected else verdict)
         self.drop(job)
         if job.copy and job.copy.path not in self.spared:
             self.copies.append(job.copy)
-        self.save("still running", 1)
+        self.save(UNFINISHED, 1)
 
     def drop(self, job: Job) -> None:
         for jobs in (self.running, self.queue):
@@ -3348,21 +3392,26 @@ class Run:
     def save(self, stop: str, code: int) -> dict:
         """The run record and the report. Written after every job: even a killed run leaves them."""
         budget = self.budget
-        r = dict(stamp=self.stamp, repo=str(self.root), folder=self.past.here, mock=self.mock, began=self.began,
-                 base=self.s.base, tip=self.tip, left=self.left, goal=self.goal, mode=self.mode, unit=budget.unit,
-                 budget=budget.total, spent=round(budget.spent, 4), counting=budget.counting(self.models),
-                 stop=stop, exit=code, branch=self.branch, test="" if self.mock else self.s.test,
-                 value=round(sum(j["value"] for j in self.log if j["status"].startswith("ok")), 1),
-                 jobs=self.log, skipped=self.skipped + [
-                     t.title for t in self.pending.values() if t.kind != "commits" or self.made])
+        r = dict(version=VERSION, stamp=self.stamp, repo=str(self.root), folder=self.past.here, mock=self.mock,
+                 began=self.began, base=self.s.base, tip=self.tip, left=self.left, goal=self.goal, mode=self.mode,
+                 unit=budget.unit, budget=budget.total, spent=round(budget.spent, 4),
+                 counting=budget.counting(self.models), stop=stop, notes=self.notes, exit=code, branch=self.branch,
+                 test="" if self.mock else self.s.test,
+                 value=round(sum(j["value"] for j in self.log if j["status"].startswith("ok")), 1), jobs=self.log,
+                 skipped=self.skipped + [t.title for t in self.pending.values() if t.kind != "commits" or self.made])
         write_whole(self.state / f"run-{self.stamp}.json", json.dumps(r, indent=2))
         report = self.state / f"report-{self.stamp}.md"
         write_whole(report, render_report(r, budget))
         return dict(r, report=str(report))
 
 
-def execute(*args, **options) -> dict:
-    """Do a Run, and clean up behind it however it ends. Returns its record."""
+UNFINISHED = "still running"  # why a run is over, in the record that a killed one leaves
+
+
+
+def execute(*args, over=None, **options) -> dict:
+    """Do a Run, and clean up behind it however it ends. Returns its record. `over` gets that as well, even if a
+    mistake of ours has ended the run. That is raised in the end: its traceback helps to find it."""
     run, crash = Run(*args, **options), None
     note_signals()
     try:
@@ -3372,15 +3421,17 @@ def execute(*args, **options) -> dict:
     run.close()
     if not run.code and not any(j["status"].startswith("ok") for j in run.log):
         run.code = 1  # nothing was delivered
-    record = run.save(" | ".join([run.stop, *run.notes]), run.code)
-    if crash is not None:
+    record = run.save(run.stop, run.code)
+    if over:
+        over(record)
+    if crash is not None and not isinstance(crash, (RuntimeError, OSError)):
         raise crash
     return record
 
 
-def final_review(r: dict) -> str:
-    """Where a run says what to think of its own commits, or "". Half a review would leave out some of them."""
-    return next((j["output"] for j in r["jobs"] if j["kind"] == "commits" and j["verdict"] == "report"), "")
+def final_review(r: dict) -> dict:
+    """The job that says what to think of the commits of a run, or {}. Half a review would leave out some of them."""
+    return next((j for j in r["jobs"] if j["kind"] == "commits" and j["verdict"] == "report"), {})
 
 
 def counts(jobs: list) -> str:
@@ -3399,7 +3450,7 @@ def legend(r: dict) -> str:
     found = {j["verdict"] for j in r["jobs"]}
     said = ""
     if "verified" in found:
-        said += (f" Verified: it is on the branch. `{one_line(r['test'])}` passes with all of it together, and fails "
+        said += (f" Verified: it is on the branch. {as_code(r['test'])} passes with all of it together, and fails "
                  "once the code that the job has changed is broken.")
     if "unverified" in found and r["branch"]:  # a mock run has none
         said += (" Unverified: it is on the branch, but "
@@ -3410,88 +3461,71 @@ def legend(r: dict) -> str:
     return said
 
 
-def as_text(text: str) -> str:
-    """For the report, where nothing that a test has printed may turn into a link, a picture or HTML."""
-    return text.replace("<", "&lt;").replace("](", "]&#40;")
+def as_code(text: str) -> str:
+    """One line for the report. As code, Markdown shows it as it is: nothing that others have written turns into a link,
+    a picture or a heading. It ends where as many backticks stand as in front of it, so there are none of that length
+    in it."""
+    text = one_line(text)
+    ticks = "`" * (1 + max(map(len, re.findall("`+", text)), default=0))
+    gap = " " * (text[:1] == "`" or text[-1:] == "`")
+    return f"{ticks}{gap}{text}{gap}{ticks}" if text else ""
+
+
+def ended(r: dict) -> str:
+    """Why a run is over. What has gone wrong says so itself."""
+    return r["stop"] if ":" in r["stop"] else f"ended: {r['stop']}"
 
 
 def render_report(r: dict, budget: Budget) -> str:
     used = r["spent"] / r["budget"] if r["budget"] else 0
     lines = [f"# laststand report {r['stamp']}", "", f"**{counts(r['jobs'])}.**{legend(r)}", "",
-             f"- repo: `{r['repo']}`", f"- goal: {one_line(r['goal']) or '(none - repo health)'}",
+             f"- repository: {as_code(r['repo'])}", f"- goal: {as_code(r['goal']) or '(repo health)'}",
              f"- mode: {r['mode']}",
              f"- spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({used:.0%})",
-             f"- value delivered: {r['value']}", f"- stopped because: {as_text(r['stop'])}"]
+             "- still running, or killed" if r["stop"] == UNFINISHED else f"- ended: {as_code(r['stop'])}",
+             *(f"- note: {as_code(note)}" for note in r["notes"])]
     if r["counting"]:
         lines.insert(8, f"- {r['counting']}")
     if r["branch"]:
         lines.append(f"- changes: branch `{r['branch']}` (see them: `git diff HEAD...{r['branch']}`)")
-    if final_review(r):
-        lines.append(f"- review of these commits: `{final_review(r)}` (start there)")
-    lines += ["", "| # | job | model | est tok | actual tok | est $ | status | output |",
-              "|---|-----|-------|---------|------------|-------|--------|--------|"]
+    if review := final_review(r):
+        lines += ["", "## What the review says about these commits", "", indented(review["summary"])]
     for i, j in enumerate(r["jobs"], 1):
-        cells = (i, j["title"], j["model"], human(j["est_tokens"]), human(j["tokens"]), f"{j['usd']:.3f}", j["status"],
-                 j["output"])
-        lines.append(f"| {' | '.join(as_text(str(cell)).replace('|', '&#124;') for cell in cells)} |")
+        lines += ["", f"## {i}. {as_code(j['title'])}", "", as_code(j["status"]), ""]
+        if j["commit"]:
+            lines += [f"Commit `{j['commit'][:10]}`: {as_code(some(list(j['files'])))}. See it with "
+                      f"`git show {j['commit'][:10]}`.", ""]
+        lines.append(f"{j['model']}, {human(j['tokens'])} tokens, ${j['usd']:.3f}, {j['seconds']:.0f} s"
+                     + (f". In full: `{j['output']}`" if j["output"] else ""))
+        if j["summary"] and j is not review:
+            lines += ["", indented(j["summary"])]
     if r["skipped"]:
-        lines += ["", "Not done: " + as_text("; ".join(r["skipped"]))]
+        lines += ["", "## Not done", "", *(f"- {as_code(title)}" for title in r["skipped"])]
     lines += ["", ESTIMATES[0].upper() + ESTIMATES[1:] + "."]
     return "\n".join(lines) + "\n"
 
 
 # ----------------------------------------------------------------- CLI
 
-def show_plan(picks: list, standby: list, tasks: list, budget: Budget, capacity: float, workers: int) -> None:
-    usd = budget.unit == "usd"
-    takes, per, scale = ("est $", "value/$", 1) if usd else ("counts as", "value/100k", 1e5)
-    wide = max([6, *(len(o.model) for _, o in picks)]) + 1
-    print(f"{'#':>2}  {'job':<46} {'model':<{wide}}{'est tok':>9}{takes:>10}{'value':>7}{per:>12}")
-    for i, (t, o) in enumerate(picks, 1):
-        print(f"{i:>2}  {t.title[:45]:<46} {o.model:<{wide}}{human(o.tokens):>9}"
-              f"{f'{o.usd:.3f}' if usd else human(o.cost):>10}{o.value:>7.0f}{o.roi * scale:>12.1f}")
-    used = sum(o.cost for _, o in picks)
-    seconds = [o.seconds for _, o in picks] or [0.0]
-    minutes = math.ceil(max(*seconds, sum(seconds) / workers) / 60)
-    listed = {t.id for t, _ in picks + standby}
-    left_out = [t.title for t in tasks if t.id not in listed and not t.pinned]
-    print(f"\nplan: {len(picks)} of {len(tasks)} jobs | uses {budget.fmt(used)} of "
-          f"{budget.fmt(capacity)} spendable ({used / capacity if capacity > 0 else 0:.0%}) | "
-          f"expected value {sum(o.value for _, o in picks):.0f} | about {minutes} min, "
-          f"{f'up to {workers} jobs' if workers > 1 else 'one job'} at a time")
-    if standby:
-        print("\nstandby, only if the jobs above cost less than planned, or change nothing:")
-        for t, o in standby:
-            print(f"  {t.title} ({o.model}, {human(o.tokens)} tok)")
-        print()
-    for t in tasks:
-        if t.pinned and t.id not in listed:
-            needs = f", which needs about {budget.fmt(min(o.cost for o in t.options))}" if t.options else ""
-            print(f"note: no room for this job of yours{needs}: {t.title}")
-    if left_out:
-        print("left out: " + "; ".join(left_out[:6]) + (" ..." if len(left_out) > 6 else ""))
-    print("After each job the rest is planned again with the real spend: jobs can move, be skipped or change "
-          "model.\nA job that is not listed here never runs.")
-    for t in tasks:
-        if t.proposed_by:  # nobody has read this prompt yet: show all of it before it can be approved
-            print(f"\nproposed by {t.proposed_by} [{'edit' if t.write else 'read'}] {t.title}")
-            print(quoted(t.prompt))
+def in_words(t: Task, o: Option, budget: Budget) -> str:
+    """A job of a plan: what it is about, on one line that makes sense by itself."""
+    cost = f", {budget.fmt(o.cost)}" if budget.unit == "usd" else ""
+    if not cost and human(o.cost) != human(o.tokens):  # those of a cheaper model
+        cost = f" that count as {human(o.cost)}"
+    return f"{t.title} ({o.model}, {human(o.tokens)} tokens{cost})"
 
 
-def show_why(picks: list) -> None:
-    """What the value and the size of each job are made of."""
-    print("\nwhy these values and sizes:")
-    for i, (t, o) in enumerate(picks, 1):
-        k, base = KINDS[t.kind], base_tokens(t)
-        (first, kind), *rest = o.factors
-        ratio = o.tokens / base
-        size = (f"{human(base)}, a guess of {t.proposed_by}" if t.est_override else
-                f"{human(k.tokens)} to get going + {k.per_token:g} x {human(t.target_tokens)} for the size of the "
-                "subject")
-        print(f"{i:>2}  {t.title} ({o.model})\n    value {o.value:.3g} = {first:g} {kind}"
-              + "".join(f", x {x:.3g} {what}" for x, what in rest if round(x, 3) != 1)
-              + f"\n    {human(o.tokens)} tokens = {size}"
-              + (f", x {ratio:.3g} as measured in earlier jobs" if round(ratio, 2) != 1 else ""))
+def why(t: Task, o: Option) -> str:
+    """What the value and the size of a job are made of."""
+    k, base = KINDS[t.kind], base_tokens(t)
+    (first, kind), *rest = o.factors
+    ratio = o.tokens / base
+    size = (f"{human(base)}, a guess of {t.proposed_by}" if t.est_override else
+            f"{human(k.tokens)} to get going + {k.per_token:g} x {human(t.target_tokens)} for the size of the subject")
+    return (f"value {o.value:.3g} = {first:g} {kind}"
+            + "".join(f", x {x:.3g} {what}" for x, what in rest if round(x, 3) != 1)
+            + f"\n{human(o.tokens)} tokens = {size}"
+            + (f", x {ratio:.3g} as measured in earlier jobs" if round(ratio, 2) != 1 else ""))
 
 
 # ----------------------------------------------------------------- settings
@@ -3634,7 +3668,7 @@ ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace wha
 # All others decide what you spend, and that is not for a repository to say. So does the price of a model.
 FOR_REPOSITORIES = ("max-commits", "only", "skip", "exclude", "code")
 ON_REQUEST = ("goal", "test")  # a repository can only ask for these, as it can for jobs of its own
-TYPED_ONLY = ("yes", "again", "why", "executor", "task", "write-task")
+TYPED_ONLY = ("yes", "again", "why", "json", "executor", "task", "write-task")
 JOB = {
     "prompt": ("a text", a_prompt),
     "title": ("a line of text", a_line),
@@ -3998,7 +4032,7 @@ def init(root: Path) -> None:
     path = root / "laststand.toml"
     with path.open("x", encoding="utf-8") as fh:
         fh.write(EXAMPLE)
-    print(f"{path} is an example. Nothing in it counts before you remove the # in front of it")
+    say(f"{path} is an example. Nothing in it counts before you remove the # in front of it")
 
 
 # ----------------------------------------------------------------- command line
@@ -4009,7 +4043,8 @@ def command_line() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=VERSION)
     sub = ap.add_subparsers(dest="cmd")
     text = "say who pays, how much of the plan is used, and what fits that (free). The same as no command at all"
-    sub.add_parser("status", help=text, description=text)
+    machine = "one JSON document on stdout, for a program. What is for people goes to stderr"
+    sub.add_parser("status", help=text, description=text).add_argument("--json", action="store_true", help=machine)
     for name, text in (("scan", "list every job that could be done here (free)"),
                        ("plan", "show what a budget would buy (free, unless --smart is on)"),
                        ("run", "show the plan, ask, then run it with Claude Code")):
@@ -4039,6 +4074,7 @@ def command_line() -> argparse.ArgumentParser:
                        help="offer all jobs, also those that were done before, or whose work waits for your review")
         p.add_argument("--no-config", action="store_true",
                        help="read neither the laststand.toml of the repository nor your own config.toml")
+        p.add_argument("--json", action="store_true", help=machine)
         if name == "scan":
             continue
         p.add_argument("--max-commits", metavar="N",
@@ -4080,10 +4116,22 @@ def confirm(question: str) -> bool:
     return answer(question) in ("y", "yes")
 
 
+def somebody_is_here() -> bool:
+    """Whether there is anybody to answer a question, and to see it. What goes into a file, nobody sees. Behind a pipe,
+    somebody can: with `| tee log`, for example."""
+    if not sys.stdin.isatty():
+        return False
+    try:
+        kind = os.fstat(sys.stdout.fileno()).st_mode
+    except (OSError, ValueError, AttributeError):  # nobody knows
+        return True
+    return sys.stdout.isatty() or stat.S_ISFIFO(kind) or stat.S_ISSOCK(kind)
+
+
 def agree(text: str) -> bool:
     """Show all of it, and ask. What is taller than the window comes in parts, or a repository could drive a command off
     the screen, with a lot of other text or a lot of blanks."""
-    columns, height = shutil.get_terminal_size(WINDOW)
+    columns, height = window()
     rows = [row for line in text.split("\n")  # quoted() has already cut what others have written
             for row in (textwrap.wrap(line, columns) if len(line) > columns else [line])]
     fit = max(1, height - 4)  # the question takes the others
@@ -4097,10 +4145,14 @@ def agree(text: str) -> bool:
 
 
 def main(argv=None) -> int:
-    typed = vars(command_line().parse_args(argv))
+    for name, mode in ("stdin", "r"), ("stdout", "w"), ("stderr", "w"):
+        if getattr(sys, name) is None:  # It was closed. The next file to be opened would get its number, and its text
+            setattr(sys, name, open(os.devnull, mode, encoding="utf-8"))
+            os.set_inheritable(getattr(sys, name).fileno(), True)
     for stream in (sys.stdout, sys.stderr):  # a console that cannot show a character shows "?"
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")
+    typed = vars(command_line().parse_args(argv))
 
     for name in GIT_CALLER:
         os.environ.pop(name, None)
@@ -4109,233 +4161,386 @@ def main(argv=None) -> int:
 
     root = Path(typed.pop("repo", ".")).resolve()
     if not root.is_dir():
-        print(f"error: {root} is not a directory", file=sys.stderr)
+        say(f"error: {root} is not a directory", sys.stderr)
         return 2
-    try:
-        with stoppable():
-            if typed["cmd"] in (None, "status"):
-                return status()
-            if typed["cmd"] == "init":
-                init(root)
-                return 0
-            args = settings(typed, root, agree if sys.stdin.isatty() and sys.stdout.isatty() else None)
-            if args.cmd != "scan" and not args.budget:
-                raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
-                                   f"budget in {own_file()}")
-            with run_lock(root) if args.cmd == "run" else contextlib.nullcontext():
-                return command(args, root)
-    except KeyboardInterrupt:  # before the first job; during one, execute() handles it
-        say("interrupted, no job was started")
-        return 130
-    except (RuntimeError, OSError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    # With --json, stdout is for the document alone, and all that is for people goes where the errors go. So somebody
+    # can still read the plan and answer the question, while a program reads the result.
+    code, found, only = 0, {}, typed.pop("json", False)
+    with contextlib.redirect_stdout(sys.stderr) if only else contextlib.nullcontext():
+        try:
+            with stoppable():
+                code, found = act(typed, root)
+                if code == 2:  # the tests fail already
+                    raise RuntimeError(found["stop"])
+        except KeyboardInterrupt:  # before the first job; during one, execute() handles it
+            say("interrupted, no job was started")
+            code = 130
+        except (RuntimeError, OSError) as e:
+            say(f"error: {e}", sys.stderr)
+            code = 2
+    if only and found and (problem := say(json.dumps(found, indent=2))):  # a program needs all of it, or a no
+        say(f"error: {problem}", sys.stderr)
+        code = 2
+    return code
 
 
-def command(args, root: Path) -> int:
-    began, s = time.time(), scan(root, args.exclude, args.focus)
-    s.only, s.skip = args.only, args.skip
-    find = functools.partial(find_targets, s, min(LIST_TIME, args.task_timeout),
-                             began + (args.deadline or math.inf), args.cmd == "run")
-    s.test, told, theirs = args.test or "", "", ""
-    # If nothing can be changed, there is nothing to test.
-    changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
-        s.wants(name) and (kind.write or name == "custom" and args.smart) for name, kind in KINDS.items())
-    if changes and args.test is None:
-        s.test, told, theirs = find_tests(s)
-    if len(theirs) > 2000:
-        theirs = f"{theirs[:2000]}\n... and {len(theirs) - 2000:,} more characters"
-    by = f", {told}\n{quoted(theirs)}" if told else ""  # marked as theirs: it must not pass for advice of ours
-    if args.waits:
-        print(f"note: without {args.waits}: nobody has agreed to that. laststand asks in a terminal")
-    if s.truncated:
-        print(f"note: this repository is big. Only its first {MAX_FILES:,} source files were looked at.")
-    for pattern in s.unused[:5]:
-        print(f'note: no file here matches "{short(pattern.text)}" ({pattern.source})')
-    if len(s.unused) > 5:
-        print(f"note: the same goes for {len(s.unused) - 5} more of these patterns")
-    past = Past(s, again=args.again)
-    if args.cmd == "scan":
-        find()
-        tasks = build_tasks(s, past=past)
-        calib = Calibration()
-        print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
-              f"{', git' if s.is_git else ', not git'}"
-              f"{f', {len(s.dirty)} files with uncommitted changes' if s.dirty else ''}"
-              f"{f', files off limits: {len(s.off)}' if s.off else ''}"
-              f"{f', files in focus: {len(s.focus)}' if s.focus is not None else ''}")
-        if args.files:
-            print(f"settings: {args.files}")
-        print(f"tests: {one_line(s.test) or 'none'}{by}")
-        wide = max([16, *(len(tid) for tid in [*(t.id for t in tasks), *past.skipped])])
-        for t in tasks:
-            print(f"  {t.id:<{wide}} {'edit' if t.write else 'read'}  "
-                  f"~{human(estimate_tokens(t, calib)):>7} tok  {t.title}")
-        if past.skipped:
-            print("\nnot offered again, unless you say --again:")
-        for tid, (title, why) in past.skipped.items():
-            print(f"  {tid:<{wide}} {title}: {why}")
-        return 0
+def act(typed: dict, root: Path) -> tuple[int, dict]:
+    """Do what has been typed. Returns the exit code, and what there is to know about it, for a program."""
+    if typed["cmd"] in (None, "status"):
+        return 0, status()
+    if typed["cmd"] == "init":
+        init(root)
+        return 0, {}
+    args = settings(typed, root, agree if sys.stdin.isatty() and sys.stdout.isatty() else None)
+    if args.cmd != "scan" and not args.budget:
+        raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
+                           f"budget in {own_file()}")
+    with run_lock(root) if args.cmd == "run" else contextlib.nullcontext():
+        return command(Plan(args, root))
 
-    try:
-        extra_args()
-    except ValueError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    budget, models, mock = args.budget, args.models, args.executor == "mock"
-    payer, problem = ("nobody, this is a mock run", "") if mock else preflight()
-    if problem and args.cmd == "run":
-        print(f"error: {problem}", file=sys.stderr)
-        return 2
-    if args.cmd == "run" and not args.yes and not sys.stdin.isatty():  # before --smart spends anything
-        print("refusing to spend without confirmation: pass --yes", file=sys.stderr)
-        return 2
-    if args.cmd == "run" and args.yes and told and not mock:  # nobody reads the question that says all this
-        problem, way = told, "Name the command with --test"
-        if s.test:  # it will run what the jobs have written. Only somebody who knows that can agree to it
-            problem = f"with --yes, nobody has agreed to run `{s.test}`, which laststand has found by"
-            way = f'Add --test "{s.test}"'
-        print(f"error: {problem}\n{quoted(theirs)}\n{way}, or go without: then add --no-test, and nothing checks what "
-              "the jobs change", file=sys.stderr)
-        return 2
-    endless = not (args.thrifty or args.deadline or mock)
-    windows, paid = [], False
-    if args.cmd == "run" and not mock:
-        windows, paid = usage(payer)
-        reached = [w for w in windows if w.used >= 100]
-        models = [m for m in models if not any(w.only_for(m) for w in reached)]
+
+class Plan:
+    """What there is to do here, and what a budget would buy of it. First all of it is found out, then it is shown: to
+    people a line for each thing, in the order in which they need it, and to programs as a document."""
+
+    def __init__(self, args, root: Path):
+        self.args, self.root, self.began, self.notes = args, root, time.time(), []
+        self.nothing = ""  # why there is nothing to run
+        self.s = s = scan(root, args.exclude, args.focus)
+        s.only, s.skip, s.test = args.only, args.skip, args.test or ""
+        self.told = self.theirs = ""  # how laststand has found the command for the tests, and what the repository says
+        # If nothing can be changed, there is nothing to test.
+        changes = args.cmd == "scan" or args.write_task or args.max_commits and any(
+            s.wants(name) and (kind.write or name == "custom" and args.smart) for name, kind in KINDS.items())
+        if changes and args.test is None:
+            s.test, self.told, self.theirs = find_tests(s)
+        if len(self.theirs) > 2000:
+            self.theirs = f"{self.theirs[:2000]}\n... and {len(self.theirs) - 2000:,} more characters"
+        # Quoted, so that it cannot pass for advice of ours
+        self.by = f", {self.told}\n{quoted(self.theirs)}" if self.told else ""
+        if args.waits:
+            self.notes.append(f"without {args.waits}: nobody has agreed to that. laststand asks in a terminal")
+        if s.truncated:
+            self.notes.append(f"this repository is big. Only its first {MAX_FILES:,} source files were looked at")
+        self.notes += [f'no file here matches "{short(pattern.text)}" ({pattern.source})' for pattern in s.unused[:5]]
+        if len(s.unused) > 5:
+            self.notes.append(f"the same goes for {len(s.unused) - 5} more of these patterns")
+        self.past = Past(s, again=args.again)
+
+    def find(self) -> None:
+        self.notes += find_targets(self.s, min(LIST_TIME, self.args.task_timeout),
+                                   self.began + (self.args.deadline or math.inf), self.args.cmd == "run")
+
+    def show_notes(self) -> None:
+        for note in self.notes:
+            say(f"note: {note}")
+
+    def show_files(self) -> None:
+        """What else has decided about the jobs here."""
+        if self.args.files:
+            say(f"settings: {self.args.files}")
+        if self.s.off:
+            say(f"files off limits: {len(self.s.off)}")
+        if self.s.focus is not None:
+            say(f"files in focus: {len(self.s.focus)}")
+
+    def about_files(self) -> dict:
+        """The same for a program."""
+        s = self.s
+        return dict(version=VERSION, repo=str(self.root), settings=self.args.files, off_limits=len(s.off),
+                    in_focus=None if s.focus is None else len(s.focus), test=s.test, notes=self.notes)
+
+    def show_scan(self) -> dict:
+        """All that could be done, whatever it costs."""
+        self.find()
+        s, calib = self.s, Calibration()
+        tasks = [(t, estimate_tokens(t, calib)) for t in build_tasks(s, past=self.past)]
+        skipped = self.past.skipped  # known only now
+        say(f"scan: {many(len(tasks), 'job')} could be done here, with about "
+            f"{human(sum(tokens for _, tokens in tasks))} tokens in all")
+        say(f"folder: {self.root}, {many(len(s.code), 'source file')}, {many(len(s.tests), 'test file')}, about "
+            f"{human(s.tokens)} tokens, {'with' if s.is_git else 'without'} git"
+            + (f", uncommitted changes in {many(len(s.dirty), 'file')}" if s.dirty else ""))
+        self.show_files()
+        say(f"tests: {one_line(s.test) or 'none'}{self.by}")
+        if tasks:
+            say()
+        # Each line begins with something of ours. A title can say anything: it can come from an issue of a stranger.
+        for i, (t, tokens) in enumerate(tasks, 1):
+            say(f"{i}. {t.title} ({'edits' if t.write else 'reads'}, about {human(tokens)} tokens, {t.id})")
+        if skipped:
+            say("\nThese are not offered again, unless you say --again:")
+        for tid, (title, reason) in skipped.items():
+            say(f"not offered: {title} ({tid}): {reason}")
+        if self.notes:
+            say()
+        self.show_notes()
+        return dict(self.about_files(), git=s.is_git, source_files=len(s.code), test_files=len(s.tests),
+                    tokens=s.tokens, uncommitted=len(s.dirty),
+                    jobs=[dict(id=t.id, kind=t.kind, title=t.title, file=t.file, write=t.write, tokens=tokens)
+                          for t, tokens in tasks],
+                    not_offered=[dict(id=tid, title=title, why=reason) for tid, (title, reason) in skipped.items()])
+
+    def check(self) -> None:
+        """Who pays, and what is left of that? A RuntimeError if a run cannot start."""
+        args = self.args
+        try:
+            extra_args()
+        except ValueError as e:
+            raise RuntimeError(e) from None
+        self.mock, self.models = args.executor == "mock", args.models
+        self.payer, self.problem = ("nobody, this is a mock run", "") if self.mock else preflight()
+        self.endless = not (args.thrifty or args.deadline or self.mock)
+        self.windows, self.paid = [], False
+        if args.cmd == "plan":
+            if self.endless and not self.problem:
+                self.problem = f"mode {args.mode} spends all it can. To run this, add --deadline: until when"
+                self.notes.append(self.problem)
+            return
+        if self.problem:
+            raise RuntimeError(self.problem)
+        if not (args.yes or somebody_is_here()):  # before --smart spends anything
+            raise RuntimeError("nobody is here to agree to what this costs. To run it without a question, add --yes")
+        if args.yes and self.told and not self.mock:  # nobody reads the question that says all this
+            problem, way = self.told, "Name the command with --test"
+            if self.s.test:  # it will run what the jobs have written. Only somebody who knows that can agree to it
+                problem = f"with --yes, nobody has agreed to run `{self.s.test}`, which laststand has found by"
+                way = f'Add --test "{self.s.test}"'
+            raise RuntimeError(f"{problem}\n{quoted(self.theirs)}\n{way}, or go without: then add --no-test, and "
+                               "nothing checks what the jobs change")
+        if self.mock:
+            return
+        self.windows, self.paid = usage(self.payer)
+        reached, problem = [w for w in self.windows if w.used >= 100], ""
+        self.models = [m for m in args.models if not any(w.only_for(m) for w in reached)]
         if any(w.kind in SHARED for w in reached):
             problem = "the limit is reached, and laststand does not go beyond it"
-        elif not models:
+        elif not self.models:
             problem = f"the limit of {', '.join(args.models)} is reached. Name other models with --models"
-        elif endless:
+        elif self.endless:
             problem = (f"mode {args.mode} spends all it can, so it has to know until when. Add --deadline "
-                       f"{time_to_burn(windows) or '15m'}, for example")
+                       f"{time_to_burn(self.windows) or '15m'}, for example")
             if args.mode != "conserve":  # its settings can be changed
                 problem += ". Or spend little, on what is worth most: --mode conserve"
         if problem:
-            say("\n".join([f"paid by: {payer}", *how_full(windows, paid, payer)]))
-            print(f"error: {problem}", file=sys.stderr)
-            return 2
-    find()
-    calib = Calibration()
-    per_kind, dropped = 5, 0
-    while True:  # burn mode: widen the job pool until it can soak up the whole budget
-        tasks = build_tasks(s, args.task, args.write_task, per_kind, args.max_commits, past)
-        if not s.is_git:
-            dropped = sum(1 for t in tasks if t.write)
-            tasks = [t for t in tasks if not t.write]
-        price(tasks, args.goal, budget, models, calib, past=past)
-        need = sum(max(o.cost for o in t.options) for t in tasks)
-        if args.thrifty or need >= budget.total or per_kind >= 80:
-            break
-        per_kind *= 2
-    if dropped:
-        print(f"note: {dropped} repo-editing jobs dropped: they need a git repository with at least one commit.")
-    if s.dirty:
-        print(f"note: jobs work on a copy of your last commit. They do not see your uncommitted changes, "
-              f"and leave those {len(s.dirty)} files alone.")
-    if past.skipped:
-        print("note: not offered again, unless you say --again:")
-        for line in past.not_offered():
-            print(f"  {line}")
-    if not tasks:
-        print(("nothing new to do here" if past.skipped else
-               f"nothing to do here without {args.waits}" if args.waits else
-               "only, skip, focus and exclude leave nothing to do here"
-               if s.only or s.skip or s.off or s.focus is not None else
-               "nothing to do here: no source files found") + ". Add jobs with --task.")
-        return 1
-    if args.smart:
-        runner, live = run_claude, Live()
-        if mock:
-            def runner(*_a, **_k):
-                return Result(False, error="mock executor has no oracle")
-        print("note: " + smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
-                                     allow_write=s.is_git, live=live))
-        if live.over and args.cmd == "run":
-            print(f"error: {live.over}. No job was started", file=sys.stderr)
-            return 1
-    elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
-        print("note: goal matched no kind of job; values are generic. Try --smart.")
-    price(tasks, args.goal, budget, models, calib, past=past)
-    capacity = budget.left - budget.total * args.reserve
-    draft = best_plan([t for t in tasks if t.kind != "commits"], capacity, allowed_tiers(tasks, args.mode),
-                      args.max_commits)
-    expect(tasks, sum(t.write for t, _ in draft))
-    price(tasks, args.goal, budget, models, calib, past=past)
-    allowed = allowed_tiers(tasks, args.mode)
-    picks = best_plan(tasks, capacity, allowed, args.max_commits)
-    chosen = {t.id for t, _ in picks}
-    standby = []
-    for last in () if args.thrifty else (False, True):  # the review does not compete with those that never fit
-        standby += best_plan([t for t in tasks if t.id not in chosen and (t.kind == "commits") == last], capacity,
-                             allowed, args.max_commits, sum(t.write for t, _ in picks + standby))
-    end = args.deadline and (f"{args.deadline / 3600:.3g} h" if args.deadline >= 7200 else
-                             f"{math.ceil(args.deadline / 60)} min")
-    print(f"budget {budget.fmt(budget.total)}{f' | done in {end} at most' if end else ''} | mode {args.mode} | "
-          f"reserve {args.reserve:.0%} | goal: {one_line(args.goal) or '(repo health)'}")
-    if args.files:
-        print(f"settings: {args.files}")
-    if s.off:
-        print(f"files off limits: {len(s.off)}")
-    if s.focus is not None:
-        print(f"files in focus: {len(s.focus)}")
-    used_up = how_full(windows, paid, payer) if args.cmd == "run" and not mock else []
-    print("\n".join([f"paid by: {payer or 'nobody yet: ' + problem}", *used_up]))
-    if models != args.models:
-        print(f"note: without {', '.join(m for m in args.models if m not in models)}: that limit is reached")
-    if budget.counting(models):
-        print(budget.counting(models))
-    print(f"{ESTIMATES}{'; a Claude plan is not billed per token' if payer.startswith('your Claude ') else ''}\n")
-    show_plan(picks, standby, tasks, budget, capacity, args.jobs)
-    if args.why and picks + standby:
-        show_why(picks + standby)
-        print()
-    edits = any(t.write for t, _ in picks + standby)
-    if edits and s.test:
-        print(f"tests: {one_line(s.test)} (first on your last commit, then on the work of each job. Only what passes "
-              f"lands){by}")
-    elif edits:
-        print(f"tests: none{by}" + ("\n" if by else ". ")
-              + "Nothing checks what the jobs change, unless you name a command with --test")
-    full = sum(t.write for t, _ in picks) >= args.max_commits and any(
-        t.write and not t.pinned and t.id not in chosen for t in tasks)
-    if full:
-        print(f"note: a run makes at most {args.max_commits} commits, because somebody has to review them. "
-              "--max-commits changes that.")
-    used = sum(o.cost for _, o in picks)
-    if not args.thrifty and picks and used < 0.8 * capacity:
-        print(f"note: only {used / capacity:.0%} of the budget has work to go to. Add jobs with --task / "
-              f"--write-task, {'raise --max-commits, ' if full else ''}or let --smart propose some.")
-    if endless:
-        print(f"note: mode {args.mode} spends all it can. To run this, add --deadline: until when")
-    for w in windows:
-        if w.kind in SHARED and not args.thrifty and w.resets < began + args.deadline:
-            print(f"note: {w.name}: that resets before the deadline. What runs after it uses up the next one")
-    if args.cmd == "plan" or not picks:
-        return 0 if picks else 1
+            say("\n".join([f"paid by: {self.payer}", *how_full(self.windows, self.paid, self.payer)]))
+            raise RuntimeError(problem)
+        if self.models != args.models:
+            self.notes.append(f"without {', '.join(m for m in args.models if m not in self.models)}: that limit is "
+                              "reached")
 
-    if not args.yes:
+    def fill(self) -> None:
+        """Find the jobs, and choose."""
+        s, args, budget, past = self.s, self.args, self.args.budget, self.past
+        self.find()
+        self.calib = calib = Calibration()
+        self.capacity, self.picks, self.standby = budget.left - budget.total * args.reserve, [], []
+        per_kind, dropped = 5, 0
+        while True:  # burn mode: widen the job pool until it can soak up the whole budget
+            tasks = build_tasks(s, args.task, args.write_task, per_kind, args.max_commits, past)
+            if not s.is_git:
+                dropped = sum(1 for t in tasks if t.write)
+                tasks = [t for t in tasks if not t.write]
+            price(tasks, args.goal, budget, self.models, calib, past=past)
+            need = sum(max(o.cost for o in t.options) for t in tasks)
+            if args.thrifty or need >= budget.total or per_kind >= 80:
+                break
+            per_kind *= 2
+        self.tasks = tasks
+        if dropped:
+            self.notes.append(f"without {many(dropped, 'job')} that would edit files: that takes a git repository with "
+                              "at least one commit")
+        if s.dirty:
+            self.notes.append("jobs work on a copy of your last commit. They do not see your uncommitted changes in "
+                              f"{many(len(s.dirty), 'file')}, and leave them alone")
+        self.notes += [f"not offered again, unless you say --again: {line}" for line in past.not_offered()]
+        if not tasks:
+            why = ("nothing new to do here" if past.skipped else
+                   f"nothing to do here without {args.waits}" if args.waits else
+                   "only, skip, focus and exclude leave nothing to do here"
+                   if s.only or s.skip or s.off or s.focus is not None else
+                   "nothing to do here: no source files found")
+            self.nothing = f"{why}. Add jobs with --task"
+            return
+        if args.smart:
+            runner, live = run_claude, Live()
+            if self.mock:
+                def runner(*_a, **_k):
+                    return Result(False, error="mock executor has no oracle")
+            self.notes.append(smart_score(s, tasks, args.goal, budget, calib, args.smart_model, runner,
+                                          allow_write=s.is_git, live=live))
+            if live.over and args.cmd == "run":
+                raise RuntimeError(f"{live.over}. No job was started")
+        elif args.goal and all(goal_affinity(args.goal, t.kind) == 1.0 for t in tasks):
+            self.notes.append("goal matched no kind of job; values are generic. Try --smart")
+        price(tasks, args.goal, budget, self.models, calib, past=past)
+        self.capacity = capacity = budget.left - budget.total * args.reserve
+        draft = best_plan([t for t in tasks if t.kind != "commits"], capacity, allowed_tiers(tasks, args.mode),
+                          args.max_commits)
+        expect(tasks, sum(t.write for t, _ in draft))
+        price(tasks, args.goal, budget, self.models, calib, past=past)
+        self.allowed = allowed = allowed_tiers(tasks, args.mode)
+        self.picks = picks = best_plan(tasks, capacity, allowed, args.max_commits)
+        chosen = {t.id for t, _ in picks}
+        for last in () if args.thrifty else (False, True):  # the review does not compete with those that never fit
+            self.standby += best_plan(
+                [t for t in tasks if t.id not in chosen and (t.kind == "commits") == last], capacity, allowed,
+                args.max_commits, sum(t.write for t, _ in picks + self.standby))
+        if not picks:
+            self.nothing = f"none of the {len(tasks)} jobs fits into the {budget.fmt(capacity)} that it may spend"
+        self.advise()
+
+    def advise(self) -> None:
+        """What the user should know about this plan before they agree to it."""
+        args, budget, listed = self.args, self.args.budget, {t.id for t, _ in self.picks + self.standby}
+        for t in self.tasks:
+            if t.pinned and t.id not in listed:
+                needs = f", which needs about {budget.fmt(min(o.cost for o in t.options))}" if t.options else ""
+                self.notes.append(f"no room for this job of yours{needs}: {t.title}")
+        chosen = {t.id for t, _ in self.picks}
+        full = sum(t.write for t, _ in self.picks) >= args.max_commits and any(
+            t.write and not t.pinned and t.id not in chosen for t in self.tasks)
+        if full:
+            self.notes.append(f"a run makes at most {many(args.max_commits, 'commit')}, because somebody has to review "
+                              "them. --max-commits changes that")
+        if not args.thrifty and self.picks and self.used < 0.8 * self.capacity:
+            self.notes.append(f"only {self.used / self.capacity:.0%} of the budget has work to go to. Add jobs with "
+                              f"--task / --write-task, {'raise --max-commits, ' if full else ''}or let --smart "
+                              "propose some")
+        for w in self.windows:
+            if w.kind in SHARED and not args.thrifty and w.resets < self.began + args.deadline:
+                self.notes.append(f"{w.name}: that resets before the deadline. What runs after it uses up the next "
+                                  "one")
+
+    @property
+    def used(self) -> float:
+        return sum(o.cost for _, o in self.picks)
+
+    @property
+    def seconds(self) -> float:
+        """How long the jobs of the plan probably take."""
+        each = [o.seconds for _, o in self.picks] or [0.0]
+        return max(*each, sum(each) / self.args.jobs)
+
+    @property
+    def edits(self) -> bool:
+        return any(t.write for t, _ in self.picks + self.standby)
+
+    def show(self) -> None:
+        args, budget, listed = self.args, self.args.budget, {t.id for t, _ in self.picks + self.standby}
+        if not self.tasks:
+            self.show_notes()
+        say("plan: " + (self.nothing or
+                        f"{len(self.picks)} of {len(self.tasks)} jobs, for {budget.fmt(self.used)} of the "
+                        f"{budget.fmt(self.capacity)} that it may spend ({self.used / self.capacity:.0%}), in about "
+                        f"{span(self.seconds)}"
+                        f"{f' with up to {args.jobs} at a time' if args.jobs > 1 else ', one at a time'}"))
+        if not self.tasks:
+            return
+        say(f"budget: {budget.fmt(budget.total)}{f', {args.reserve:.0%} of it in reserve' if args.reserve else ''}, "
+            f"mode {args.mode}{f', done in {span(args.deadline)} at most' if args.deadline else ''}")
+        if args.goal:
+            say(f"goal: {one_line(args.goal)}")
+        full = how_full(self.windows, self.paid, self.payer) if args.cmd == "run" and not self.mock else []
+        say("\n".join([f"paid by: {self.payer or 'nobody yet: ' + self.problem}", *full]))
+        self.show_files()
+        if budget.counting(self.models):
+            say(budget.counting(self.models))
+        say(ESTIMATES + ("; a Claude plan is not billed per token" if self.payer.startswith("your Claude ") else ""))
+        say()
+
+        def show_job(start: str, t: Task, o: Option) -> None:
+            say(start + in_words(t, o, budget))
+            if args.why:
+                say(textwrap.indent(why(t, o), "     "))
+        for i, (t, o) in enumerate(self.picks, 1):
+            show_job(f"{i}. ", t, o)
+        if self.standby:
+            say("\nThese only run if the jobs above cost less than planned, or change nothing:")
+        for t, o in self.standby:
+            show_job("standby: ", t, o)
+        if self.picks:
+            say()
+        if left_out := [t.title for t in self.tasks if t.id not in listed and not t.pinned]:
+            say("left out: " + "; ".join(left_out[:6])
+                + (f"; and {len(left_out) - 6} more" if len(left_out) > 6 else ""))
+        if self.picks:
+            say("After each job the rest is planned again with the real spend: jobs can move, be skipped or change "
+                "model.\nA job that is not listed here never runs.")
+        for t in self.tasks:
+            if t.proposed_by:  # nobody has read this prompt yet: show all of it before it can be approved
+                say(f"\nproposed by {t.proposed_by}, a job that {'edits' if t.write else 'reads'}: {t.title}")
+                say(quoted(t.prompt))
+        if self.edits and self.s.test:
+            say(f"tests: {one_line(self.s.test)} (first on your last commit, then on the work of each job. Only what "
+                f"passes lands){self.by}")
+        elif self.edits:
+            say(f"tests: none{self.by}" + ("\n" if self.by else ". ")
+                + "Nothing checks what the jobs change, unless you name a command with --test")
+        self.show_notes()
+
+    def document(self) -> dict:
+        """The plan for a program."""
+        def entries(jobs: list) -> list:
+            return [dict(id=t.id, kind=t.kind, title=t.title, file=t.file, write=t.write, model=o.model,
+                         tokens=o.tokens, usd=round(o.usd, 4), cost=round(o.cost, 4), seconds=round(o.seconds),
+                         value=round(o.value, 1)) for t, o in jobs]
+        args, listed = self.args, {t.id for t, _ in self.picks + self.standby}
+        return dict(self.about_files(), mode=args.mode, goal=args.goal, unit=args.budget.unit,
+                    budget=args.budget.total, reserve=args.reserve, may_spend=round(self.capacity, 4),
+                    planned=round(self.used, 4), deadline=args.deadline, seconds=round(self.seconds),
+                    at_a_time=args.jobs, paid_by=self.payer, problem=self.problem or self.nothing,
+                    jobs=entries(self.picks), standby=entries(self.standby),
+                    left_out=[dict(id=t.id, title=t.title) for t in self.tasks if t.id not in listed])
+
+    def agreed(self) -> bool:
         about = ""
-        if edits and not mock:
-            about = (f", and run `{one_line(s.test)}` on what the jobs write" if s.test
-                     else ", without running any tests" if told else "")
-        if not confirm(f"\nSpend up to {budget.fmt(capacity)} now, paid by {payer}{about}? [y/N] "):
-            return 1
-    say()
-    r = execute(s, tasks, budget, calib, args.goal, models, mode=args.mode, executor=args.executor,
-                deadline=(began if args.yes else time.time()) + args.deadline if args.deadline is not None else None,
-                task_timeout=args.task_timeout, workers=args.jobs, max_commits=args.max_commits,
-                approved={t.id: allowed[t.id] for t, _ in picks + standby})
-    say(f"\ndone: {counts(r['jobs'])} | spent {budget.fmt(r['spent'])} of "
-        f"{budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%}) | {r['stop']}")
-    if r["branch"]:
-        say(f"changes on branch {r['branch']}  (git diff HEAD...{r['branch']})")
-    if final_review(r):
-        say(f"review of these commits: {state_dir(root) / final_review(r)}")
-    say(f"report: {r['report']}" + ("\a" if sys.stdout.isatty() else ""))  # ring: it is over
-    return r["exit"]
+        if self.edits and not self.mock:
+            about = (f", and run `{one_line(self.s.test)}` on what the jobs write" if self.s.test
+                     else ", without running any tests" if self.told else "")
+        return self.args.yes or confirm(
+            f"\nSpend up to {self.args.budget.fmt(self.capacity)} now, paid by {self.payer}{about}? [y/N] ")
+
+    def run(self) -> dict:
+        args = self.args
+        say()
+        return execute(
+            self.s, self.tasks, args.budget, self.calib, args.goal, self.models, mode=args.mode,
+            executor=args.executor, over=self.over, task_timeout=args.task_timeout, workers=args.jobs,
+            deadline=(self.began if args.yes else time.time()) + args.deadline if args.deadline is not None else None,
+            max_commits=args.max_commits,
+            approved={t.id: self.allowed[t.id] for t, _ in self.picks + self.standby})
+
+    def over(self, r: dict) -> None:
+        """Say what a run has brought, from its record."""
+        budget = self.args.budget
+        say(f"\ndone: {counts(r['jobs'])}")
+        say(f"spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%})")
+        if r["exit"] != 2:  # main() says so in the end
+            say(ended(r))
+        for note in r["notes"]:
+            say(f"note: {note}")
+        if r["branch"]:
+            say(f"changes: on branch {r['branch']}, to see with: git diff HEAD...{r['branch']}")
+        if final_review(r):
+            say(f"review of these commits: {state_dir(self.root) / final_review(r)['output']}")
+        say(f"report: {r['report']}" + ("\a" if sys.stdout.isatty() else ""))  # ring: it is over
+
+
+def command(plan: Plan) -> tuple[int, dict]:
+    """Do what has been typed. Returns the exit code, and what there is to know about it, for a program."""
+    cmd = plan.args.cmd
+    if cmd == "scan":
+        return 0, plan.show_scan()
+    plan.check()
+    plan.fill()
+    plan.show()
+    if cmd == "plan":
+        return 0 if plan.picks else 1, plan.document()
+    if not (plan.picks and plan.agreed()):
+        return 1, {}
+    r = plan.run()
+    return r["exit"], r
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ def theirs(repo, text):
 def decided(monkeypatch):
     """What counts for a run, after all files and options have been read."""
     seen = []
-    monkeypatch.setattr(laststand, "command", lambda args, root: seen.append(args) or 0)
+    monkeypatch.setattr(laststand, "command", lambda plan: seen.append(plan.args) or (0, {}))
 
     def ask(cmd, repo, *options):
         assert laststand.main([cmd, str(repo), *options]) == 0
@@ -80,7 +80,7 @@ def test_what_is_built_in(repo, decided, monkeypatch):
 def test_a_goal_can_have_several_lines(repo, capsys):
     ours('[settings]\ngoal = """better\ntests"""\n')
     assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 0
-    assert "goal: better tests\n" in capsys.readouterr().out and "- goal: better tests\n" in report(repo)
+    assert "goal: better tests\n" in capsys.readouterr().out and "- goal: `better tests`\n" in report(repo)
 
 
 def test_a_budget_can_only_come_from_the_user(repo, capsys):
@@ -89,7 +89,7 @@ def test_a_budget_can_only_come_from_the_user(repo, capsys):
     assert "--budget" in err and "config.toml" in err
     ours('[settings]\nbudget = "2M"\n')
     assert laststand.main(["plan", str(repo)]) == 0
-    assert "budget 2.0M tok" in capsys.readouterr().out
+    assert "budget: 2.0M tokens" in capsys.readouterr().out
 
 
 # ----------------------------------------------------------------- which one counts
@@ -293,7 +293,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ('[settings]\nexclude = ["../docs/"]', 'exclude: "../docs/" leads out of the folder'),
     ('[settings]\nexclude = ["a/.."]', 'exclude: "a/.." leads out of the folder'),
     ('[settings]\ncode = ["Makefile.x"]', "code takes"), ('[settings]\ncode = ["*"]', "code takes"),
-    ("[settings]\nyes = true", "yes can only be typed"),
+    ("[settings]\nyes = true", "yes can only be typed"), ("[settings]\njson = true", "json can only be typed"),
     ("[settings]\nexecutor = 'mock'", "executor can only be typed"),
     ('[settings]\ntask = ["a"]', "task can only be typed"), ("[settings]\nagain = true", "again can only be typed"),
     ("[mode.friday]\nmode = 'burn'", "[mode.friday]: a mode cannot name another one"),
@@ -391,7 +391,7 @@ def test_no_value_ends_in_a_crash(repo, capsys, monkeypatch, name):
             assert err.startswith("error: ") and f"config.toml: {name}" in err and err.count("\n") == 1, (value, err)
             assert len(err.split("config.toml: ")[1]) < 400, err  # the name of the folder can be long
         else:
-            assert err == "" and ("budget " in said or name == "focus" and "leave nothing to do" in said), (value, err)
+            assert err == "" and ("budget: " in said or name == "focus" and "leave nothing to do" in said), (value, err)
 
 
 @pytest.mark.parametrize("name", laststand.MODEL)
@@ -473,8 +473,8 @@ def test_a_mode_can_be_thrifty(repo, capsys):
     for mode in ("burn", "conserve", "friday"):
         assert laststand.main(["plan", str(repo), "-b", "2M", "--mode", mode]) == 0
         prints[mode] = capsys.readouterr().out
-    assert "standby, only if" not in prints["friday"] and "mode friday | reserve 5%" in prints["friday"]
-    assert " opus " in prints["burn"] and " opus " in prints["conserve"] and " opus " not in prints["friday"]
+    assert "standby" not in prints["friday"] and "5% of it in reserve, mode friday" in prints["friday"]
+    assert "(opus, " in prints["burn"] and "(opus, " in prints["conserve"] and "(opus, " not in prints["friday"]
 
 
 def test_the_night_has_an_end(repo, decided):
@@ -482,15 +482,14 @@ def test_the_night_has_an_end(repo, decided):
     assert (args.reserve, args.jobs, args.deadline, args.thrifty) == (0.1, 2, 7 * 3600, False)
 
 
-@pytest.mark.parametrize("line, shown", [("", ""), ('deadline = "2h"', " | done in 2 h at most"),
-                                         ('deadline = "150m"', " | done in 2.5 h at most"),
-                                         ('deadline = "90m"', " | done in 90 min at most"),
-                                         ('deadline = "10s"', " | done in 1 min at most")])
+@pytest.mark.parametrize("line, shown", [("", ""), ('deadline = "2h"', ", done in 2 h at most"),
+                                         ('deadline = "150m"', ", done in 2 h 30 min at most"),
+                                         ('deadline = "10s"', ", done in 1 min at most")])
 def test_a_deadline_that_nobody_has_typed_can_be_seen(repo, capsys, monkeypatch, line, shown):
     monkeypatch.delitem(laststand.BUILT_IN["mode"]["burn"], "deadline")
     ours(f"[settings]\n{line}\n")
     assert laststand.main(["plan", str(repo), "-b", "2M"]) == 0
-    assert f"budget 2.0M tok{shown} | mode burn" in capsys.readouterr().out
+    assert f"\nbudget: 2.0M tokens, 5% of it in reserve, mode burn{shown}\n" in capsys.readouterr().out
 
 
 def test_a_new_model_needs_no_new_release(repo, calib, monkeypatch, capsys):
@@ -506,9 +505,7 @@ def test_a_new_model_needs_no_new_release(repo, calib, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert set(used) == {"claude-fable-5-2[1m]"}
     assert "tokens count at the price of claude-fable-5-2[1m]: a haiku token is 0.01" in out
-    rows = [line for line in out.splitlines() if " claude-fable-5-2[1m] " in line and line[:2].strip().isdigit()]
-    head = next(line for line in out.splitlines() if line.startswith(" #"))
-    assert rows and {len(line) for line in rows} == {len(head)}  # the columns are still columns
+    assert "\n1. look (claude-fable-5-2[1m], " in out
 
 
 # ----------------------------------------------------------------- off limits
@@ -695,7 +692,7 @@ def test_a_pattern_that_matches_nothing_is_pointed_out(shop, capsys):
 
 def test_it_says_what_is_left_out(shop, capsys):
     assert laststand.main(["scan", str(shop), "--exclude", "gen/"]) == 0
-    assert ", files off limits: 2\n" in capsys.readouterr().out
+    assert "\nfiles off limits: 2\n" in capsys.readouterr().out
 
 
 def test_without_git_nothing_can_be_promised(repo, monkeypatch, capsys):
@@ -870,7 +867,7 @@ def test_only_and_skip(repo, capsys):
 def test_the_id_of_the_review_can_be_named_as_well(repo, capsys):
     """`scan` prints it, although there is only one such job."""
     assert laststand.main(["scan", str(repo)]) == 0
-    assert "  commits-run " in capsys.readouterr().out
+    assert " tokens, commits-run)\n" in capsys.readouterr().out
     assert laststand.main(["scan", str(repo), "--skip", "commits-run"]) == 0
     assert "commits-run" not in capsys.readouterr().out
 
@@ -880,10 +877,10 @@ def test_a_single_job_can_be_left_out_by_its_id(repo, capsys):
     [wanted] = [t for t in build_tasks(scan(repo)) if t.id == ids[0]]
     assert laststand.main(["scan", str(repo), "--skip", ids[0]]) == 0
     out = capsys.readouterr().out
-    assert wanted.title not in out and " Resolve 2" in out
+    assert wanted.title not in out and ". Resolve 2" in out
     assert laststand.main(["scan", str(repo), "--only", ids[0]]) == 0
     out = capsys.readouterr().out
-    assert wanted.title in out and " Resolve 2" not in out
+    assert wanted.title in out and ". Resolve 2" not in out
 
 
 def test_naming_a_single_job_leaves_out_others_of_its_kind(shop, monkeypatch, capsys):

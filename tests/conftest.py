@@ -231,3 +231,22 @@ def picture(root):
 def only_checkout(root):
     """True when no working copy of laststand's is left."""
     return len(sh(root, "worktree", "list").splitlines()) == 1 and not list(laststand.state_dir(root).glob("work/*"))
+
+
+def does(monkeypatch, *results):
+    """What the sessions of a run bring, one after the other. The last one goes on for ever."""
+    left = list(results)
+
+    def session(prompt, cwd, model, edits, *_, **__):
+        r = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(r, BaseException):
+            raise r
+        if edits:
+            write(cwd, f"src/new{len(left)}.py")
+        return r
+    monkeypatch.setattr(laststand, "run_claude", session)
+
+
+# A run with a single job, and what that brings
+ONE = ["--max-commits", "0", "--only", "security", "-j", "1", "--models", "haiku"]
+FINE = Result(True, 21_000, 0.0123, "fine")

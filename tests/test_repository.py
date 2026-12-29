@@ -1,4 +1,5 @@
 """The documents say what the code does."""
+import json
 import re
 import shlex
 import subprocess
@@ -9,10 +10,12 @@ from pathlib import Path
 import pytest
 
 import laststand
+from conftest import writer_stub
 
 ROOT = Path(laststand.__file__).resolve().parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 PAGES = sorted(p.relative_to(ROOT).as_posix() for p in [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md")])
+SCRIPTS_PAGE = (ROOT / "docs/scripts.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("tag, ok", [(f"v{laststand.VERSION}", True), ("v9.9.9", False)])
@@ -25,6 +28,16 @@ def test_release_notes_exist_for_this_version_only(tag, ok):
 
 def test_citation_names_this_version():
     assert f"\nversion: {laststand.VERSION}\n" in (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("page", [*ROOT.glob("*.md"), *ROOT.glob("docs/*.md")], ids=lambda page: page.name)
+def test_every_table_is_whole(page):
+    """An empty line ends one, and what comes after it is shown as a lot of strokes."""
+    text = re.sub(r"^```.*?^```$", "", page.read_text(encoding="utf-8"), flags=re.S | re.M)
+    for table in re.findall(r"(?:^\|.*\n)+", text, re.M):
+        head, line, *rows = table.splitlines()
+        assert re.fullmatch(r"\|(:?-+:?\|)+", line) and rows, head
+        assert len({len(re.findall(r"(?<!\\)\|", row)) for row in (head, line, *rows)}) == 1, head
 
 
 def test_readme_documents_every_option(capsys):
@@ -99,7 +112,33 @@ def test_the_page_shows_what_a_repository_really_asks_for(repo):
     assert " ".join(asked[0].split()) + " Do you agree to all of this? [y/N]" == " ".join(shown.split())
 
 
-@pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE, JOBS_PAGE)
+def names(part):
+    """What the first cells of the tables name."""
+    return {name for cell in re.findall(r"^\| (`[^|]*`) \|", part, re.M) for name in re.findall(r"`(\w+)`", cell)}
+
+
+def test_every_name_in_a_document_is_explained(repo, capsys, monkeypatch):
+    """And no other one is."""
+    def document(*args):
+        assert laststand.main([args[0], str(repo), *args[1:], "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+    monkeypatch.setattr(laststand, "run_claude", writer_stub)
+    page = {part.split("\n")[0]: part for part in re.split(r"\n##+ ", SCRIPTS_PAGE)}
+    both, for_scan, for_plan = map(names, re.split(r"\n`(?:scan|plan)` adds:\n", page["`scan` and `plan`"]))
+    ever, after = map(names, page["Jobs"].split("\nAfter a run, there is also:\n"))
+    s, p = document("scan"), document("plan", "-b", "30k", "--max-commits", "1")
+    r = document("run", "-b", "1M", "-y", "--no-test")
+    assert (set(s), set(p), set(r)) == (both | for_scan, both | for_plan, names(page["`run`"]))
+    assert set(s["jobs"][0]) == ever - {"model", "usd", "seconds", "cost", "est_tokens", "value"}
+    assert set(p["jobs"][0]) == set(p["standby"][0]) == ever - {"est_tokens"}
+    assert set(r["jobs"][0]) == ever - {"cost"} | after
+    assert set(p["left_out"][0]) == {"id", "title"}
+    done = document("scan")["not_offered"][0]
+    assert all(f"`{name}`" in page["`scan` and `plan`"] for name in done) and set(done) == {"id", "title", "why"}
+    assert {j["verdict"] for j in r["jobs"]} <= set(re.findall(r"`(\w+)`", page["Jobs"].split("| `verdict` |")[1]))
+
+
+@pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE, JOBS_PAGE, SCRIPTS_PAGE)
                                      for block in re.findall(r"^```toml\n(.*?)^```$", page, re.M | re.S)])
 def test_the_examples_of_settings_can_be_copied(repo, capsys, example):
     yours = any(word in example for word in ("[mode.", "[model.", "[job.", "models ="))
@@ -139,7 +178,7 @@ def commands(page):
     text = (ROOT / page).read_text(encoding="utf-8")
     examples = "\n".join(re.findall(r"(?ms)^```[^\n]*\n(.*?)^```", text))
     for line in re.findall(r"(?m)^(?:\$|) *(laststand .*)$", examples) + re.findall(r"`(laststand [^`\n]+)`", text):
-        yield shlex.split(line, comments=True)[1:]
+        yield shlex.split(re.split(r" \d?[|>]", line)[0], comments=True)[1:]  # the rest is for the shell
 
 
 @pytest.mark.parametrize("page", [page for page in PAGES if page not in ("CHANGELOG.md", "ROADMAP.md")])

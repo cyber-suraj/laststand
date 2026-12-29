@@ -655,7 +655,7 @@ def test_a_git_that_takes_no_work_at_all_is_reported_once(repo, calib, monkeypat
     monkeypatch.setattr(laststand.Worktree, "commit", no)
     Team(monkeypatch, 3, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
     r = run(repo, calib, edits(*"abcde"), 3)
-    assert len(r["jobs"]) == 3 and len(r["skipped"]) == 2 and r["stop"].count("were dropped") == 1
+    assert len(r["jobs"]) == 3 and len(r["skipped"]) == 2 and "".join(r["notes"]).count("were dropped") == 1
 
 
 def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo, calib, monkeypatch):
@@ -663,9 +663,8 @@ def test_work_that_is_on_the_branch_is_reported_so_even_if_the_run_crashes(repo,
         raise OSError("No space left on device")
     monkeypatch.setattr(calib, "record", full)
     Team(monkeypatch, 1, lambda folder, prompt, live: writer_stub(prompt, folder, "opus", True, 1, 1))
-    with pytest.raises(OSError):
-        run(repo, calib, edits("a", "b"), 1)
-    [r] = records(repo)
+    r = run(repo, calib, edits("a", "b"), 1)  # not raised: the report says it, and nobody needs a traceback for that
+    assert [{**r, "report": ""}] == [{**saved, "report": ""} for saved in records(repo)] and r["exit"] == 1
     assert statuses(r) == {"edit 1": UNTESTED} and "w.py" in sh(repo, "ls-tree", "--name-only", r["branch"])
     assert r["stop"].startswith("crashed: OSError") and r["spent"] == r["jobs"][0]["tokens"] > 0  # booked once
     assert sh(repo, "branch", "--list", "laststand*").split() == [r["branch"]] and only_checkout(repo)
@@ -753,17 +752,16 @@ def test_the_plan_says_how_long_it_takes_and_how_many_jobs_run_at_a_time(repo, c
     assert laststand.main(["plan", str(repo), "-b", "2M", "-j", "1"]) == 0
     one = capsys.readouterr().out
     assert laststand.main(["plan", str(repo), "-b", "2M", "--mode", "conserve"]) == 0
-    assert "up to 4 jobs at a time" in many and "one job at a time" in one
-    assert "one job at a time" in capsys.readouterr().out
-    minutes = [float(out.split("about ")[1].split(" min")[0]) for out in (many, one)]
+    assert "min with up to 4 at a time\n" in many and "min, one at a time\n" in one
+    assert "min, one at a time\n" in capsys.readouterr().out
+    minutes = [float(out.split("in about ")[1].split(" min")[0]) for out in (many, one)]
     assert 0 < minutes[0] < minutes[1]
 
 
-def test_a_plan_takes_at_least_as_long_as_its_longest_job(capsys):
-    [task] = reports(1)
-    option = laststand.Option("opus", 60_000, 60_000, 1.0, 50.0, seconds=600.0)
-    laststand.show_plan([(task, option)], [], [task], parse_budget("2M"), 1.9e6, 4)
-    assert "about 10 min, up to 4 jobs at a time" in capsys.readouterr().out
+def test_a_plan_takes_at_least_as_long_as_its_longest_job(repo, capsys, monkeypatch):
+    monkeypatch.setattr(laststand.Calibration, "seconds", lambda *_: 600.0)
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--only", "security"]) == 0
+    assert "plan: 1 of 1 jobs" in (out := capsys.readouterr().out) and "in about 10 min with up to 4 at a time" in out
 
 
 @pytest.mark.parametrize("number", ["0", "-1", "many"])
@@ -791,9 +789,9 @@ def test_every_line_says_which_job_it_is_about(repo, calib, monkeypatch):
     run(repo, calib, reports(2), 2, say=lambda text="": said.append(text))
     for n in (1, 2):
         about = [line for line in said if f"[{n}]" in line]
-        assert about[0].startswith(f"> [{n}] read {n}  (opus, est 20.0k tok")
+        assert about[0].startswith(f"[{n}] starts: read {n} (opus, about 20.0k tokens, ")
         assert f"last step: Read read {n}" in about[1]
-        assert about[-1].startswith(f"  [{n}] ok: 20.0k tok")
+        assert about[-1].startswith(f"  [{n}] ok: 20.0k tokens, $")
 
 
 @pytest.mark.skipif(WINDOWS, reason="looks for a process by the number that the shell knows it by")

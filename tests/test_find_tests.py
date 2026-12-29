@@ -235,7 +235,7 @@ def test_a_command_for_each_language_and_where_it_was_found(tmp_path):
 @pytest.fixture
 def shop(tmp_path, monkeypatch):
     root = make(tmp_path / "repo", {"package.json": script("jest --ci"), **JS, "src/b.py": "x = 1\n" * 40})
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(laststand, "somebody_is_here", lambda: True)
     return root
 
 

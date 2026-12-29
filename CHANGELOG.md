@@ -46,6 +46,7 @@ settled.
   is free. A run shows the same before it asks. It does not begin once a limit is reached, and goes without a model
   whose own limit is.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
+- **`--json`** with `status`, `scan`, `plan` and `run`, for programs. The names in it can still change until 1.0.
 - More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.
 - `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
@@ -67,7 +68,16 @@ settled.
   also those of earlier runs.
 - With `--yes`, the clock for `--deadline` starts at once, and no longer with the first job. So `--smart` counts as
   well.
-- Every line about a job begins with its number.
+- **The plan is no longer a table.** It has a line for each job that says all of it, with nothing cut off. What the plan
+  comes to is in the first line, and the question is last. So it can be followed with a screen reader, in a narrow
+  window and in large print. What a job should be worth is only shown with `--why`.
+- In `scan` and during a run, every line about a job begins with its number. The end of a run has a line for each fact.
+- **The report has a section for each job,** and begins with the review of the commits. What a model has written is
+  quoted as plain text, and the answers are `.txt` files instead of `.md`: in a preview, a picture in an answer could
+  have sent something that the job had read to somebody's server.
+- If the system ends a run, for example because the disk is full, the exit code is 1 as after any other crash, and what
+  has been done by then is said as usual.
+- A job that is there to report something, and says nothing, has failed.
 - Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
   example because another job has changed the same lines, is `parked` instead of `failed`.
 - Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs. So does
@@ -81,6 +91,9 @@ settled.
 
 - The review of uncommitted changes missed a change that was made within a second of the last commit.
 - `scan` and `plan` no longer take ten seconds longer if one of the last commits has changed a data file of 60 MB.
+- `laststand run > log.txt` waited for an answer to a question that nobody could see. Now it ends at once, and says that
+  `--yes` is missing.
+- A run survives it if stdin, stdout or stderr are closed.
 - The source package has the documents, the examples and all files of the tests, so whoever builds from it can run them.
 
 ## [0.1.2] - 2026-12-28

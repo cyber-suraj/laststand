@@ -136,7 +136,8 @@ dynamic programming over 2,000 steps of the budget. Costs are rounded up to a st
 the budget.
 
 - **Burn mode** keeps 5% of the budget in reserve and allows every option. Jobs that do not fit go on a
-  *standby* list, for the money left over when jobs cost less than planned. It needs a deadline.
+  *standby* list, for the money left over when jobs cost less than planned. Their lines in the plan begin with that
+  word. It needs a deadline.
 - **Night mode** is burn mode with 10% in reserve, two jobs at a time, and an end after 7 hours.
 - **Conserve mode** keeps 20%, has no standby list, and only allows options whose worth per cost is at least
   that of the median job's best option. A job you asked for always keeps its best option.
@@ -343,10 +344,10 @@ ended.
 ### Reviewed
 
 The last job reviews the commits of the run. It starts once all editing is over, and before any other reports that are
-left. It gets the title of each commit, what the tests have said about it, and the whole diff, up to 200,000 characters.
-Of files that may hold secrets, it only gets the names. Its report begins with a table that says for each commit whether
-to keep it, to look at it or to drop it, and why. That is the best place to start reading, so the last lines of the run
-lead to it, unless it was cut off.
+left. It gets the title of each commit, what the tests have said about it, and the whole diff, up to 200,000
+characters. Of files that may hold secrets, it only gets the names. It says for each commit whether to keep it, to look
+at it or to drop it, and why. That is the best place to start reading. So the report of the run begins with it, and the
+last lines of the run lead to it, unless it was cut off.
 
 It only reads. Nothing is taken back because of what it says: it is a model too, and can be wrong in both directions.
 
@@ -392,9 +393,9 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 |---|---|
 | `history.jsonl` | Costs, for the next plan |
 | `repos/<name>-<hash>/` | One folder for each repository, with these files: |
-| `report-<timestamp>.md` | The report to read |
-| `run-<timestamp>.json` | The same as data, and which files the run has changed: this is what [Done before](#done-before) goes by. Written after every job, so a killed run leaves it too |
-| `out/<timestamp>-<job>.md` | What a job answered |
+| `report-<timestamp>.md` | The report to read, with a section for each job. Written after every job, so a killed run leaves it too |
+| `run-<timestamp>.json` | The same [as data](scripts.md#run), and which files the run has changed: this is what [Done before](#done-before) goes by |
+| `out/<timestamp>-<job>.txt` | What a job answered |
 | `out/<timestamp>-<job>.patch` | What a job had changed that did not land |
 | `out/<timestamp>-left-<n>.patch` | What a job had changed in an earlier run that was killed |
 | `out/<timestamp>-left-<n>/` | Files of it that git does not take |
@@ -405,3 +406,7 @@ job. Everything else is in `~/.laststand`, or in the folder that `LASTSTAND_HOME
 | `bench/` | The copy that your commands run in |
 
 Reports can quote your code. They stay there until you delete them.
+
+What a model has written is never shown as a page. In a preview, a picture in it could send what the job has read to
+somebody's server. So answers are plain text files. The report has the review of the commits, and how the other answers
+begin, indented by four spaces. Titles, messages and names stand between backticks. Markdown renders none of that.

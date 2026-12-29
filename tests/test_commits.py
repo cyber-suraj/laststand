@@ -1,5 +1,6 @@
 """What somebody has to review after a run: at most so many commits, and a last job that has read them first."""
 import random
+import re
 import subprocess
 import sys
 import time
@@ -111,7 +112,7 @@ def test_the_last_job_reads_all_commits_of_the_run(repo, calib, monkeypatch, wor
         assert sh(repo, "log", "-1", "--format=%s", entry["commit"]) == f"laststand: edit {n}"
         assert f"+made_by = {n}" in prompt
         assert f"{entry['commit'][:10]} edit {n}: ok (committed, not tested)" in prompt
-    assert "Unattended agents have made them" in prompt and prompt.endswith("markdown report.")
+    assert "Unattended agents have made them" in prompt and prompt.endswith("prefer lists to tables.")
     assert only_checkout(repo)
 
 
@@ -320,26 +321,25 @@ def test_reports_can_run_beside_it(repo, calib, monkeypatch):
     assert len(r["jobs"]) == 3 and set(statuses(r).values()) == {"ok", "ok (committed, not tested)"}
 
 
-def test_the_report_and_the_last_lines_lead_to_it(fake_claude, repo, capsys):
+def test_the_last_lines_lead_to_it(fake_claude, repo, capsys):
     fake_claude("replay")
     assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 0
     [r] = records(repo)
     [entry] = [j for j in r["jobs"] if j["title"] == REVIEW]
     assert f"\nreview of these commits: {laststand.state_dir(repo) / entry['output']}\n" in capsys.readouterr().out
-    assert f"- review of these commits: `{entry['output']}` (start there)" in report(repo)
 
 
-@pytest.mark.parametrize("text", ["| 1 | keep |", ""])
+@pytest.mark.parametrize("text", ["1. keep", ""])
 def test_half_a_review_is_no_place_to_start(repo, calib, monkeypatch, text):
     """It says nothing about the commits that it has not come to."""
     prompts(monkeypatch, lambda folder, prompt, live: Result(False, 9000, 0.1, text, error="stopped at its cap")
             if "made_by" in prompt else makes_a_file(folder, prompt, live))
     r = run(repo, calib, [review(), *edits("a")])
-    assert r["jobs"][-1]["status"] == "failed: stopped at its cap" and laststand.final_review(r) == ""
-    assert "start there" not in report(repo) and bool(r["jobs"][-1]["output"]) == bool(text)
+    assert r["jobs"][-1]["status"] == "failed: stopped at its cap" and laststand.final_review(r) == {}
+    assert "What the review says" not in report(repo) and bool(r["jobs"][-1]["output"]) == bool(text)
     if text:
         said = (laststand.state_dir(repo) / r["jobs"][-1]["output"]).read_text("utf-8")
-        assert said == f"# {REVIEW}\n\n(This may not be all of it. The job has failed: stopped at its cap.)\n\n{text}\n"
+        assert said == f"{REVIEW}\n\n(This may not be all of it. The job has failed: stopped at its cap.)\n\n{text}\n"
 
 
 def test_a_mock_run_has_it_too(repo, calib):
@@ -393,9 +393,7 @@ def busy(tmp_path):
 def plan(capsys, *argv):
     assert laststand.main(["plan", *map(str, argv)]) == 0
     said = capsys.readouterr().out
-    head, _, rest = said.partition("\nplan: ")
-    rows = [line for line in head.splitlines() if line[:2].strip().isdigit()]
-    return said, rows, rest.partition("standby, ")[2].partition("\n\n")[0]
+    return said, re.findall(r"^\d+\. .*$", said, re.M), "\n".join(re.findall("^standby: .*$", said, re.M))
 
 
 def edits_in(rows):
@@ -421,7 +419,7 @@ def test_money_that_the_limit_sets_free_buys_better_models(busy, capsys):
     """Fewer jobs share the same budget."""
     def models(commits):
         rows = edits_in(plan(capsys, busy, "-b", "100k", "--max-commits", commits)[1])
-        return [model for row in rows for model in laststand.MODELS if f" {model} " in row]
+        return [model for row in rows for model in laststand.MODELS if f" ({model}, " in row]
     assert models("3") == ["opus"] * 3 and "haiku" in models("100")
 
 
@@ -450,13 +448,13 @@ def test_it_is_on_standby_if_only_a_job_on_standby_makes_a_commit(tmp_path, caps
     sh(root, "add", "-A")
     sh(root, "commit", "-q", "-m", "init")
     _, rows, standby = plan(capsys, root, "-b", "60k", "--models", "haiku", "--task", "one")
-    assert [" one " in row for row in rows] == [True]
+    assert [" one (" in row for row in rows] == [True]
     assert "Write README" in standby and REVIEW in standby.splitlines()[-1]
 
 
 def test_jobs_of_the_user_count_in_the_plan(busy, capsys):
     _, rows, _ = plan(capsys, busy, "-b", "5M", "--max-commits", "4", "-w", "one", "-w", "two")
-    assert len(edits_in(rows)) == 2 and sum(" one " in row or " two " in row for row in rows) == 2
+    assert len(edits_in(rows)) == 2 and sum(" one (" in row or " two (" in row for row in rows) == 2
 
 
 def test_the_limit_on_the_command_line_is_that_of_the_run(busy, capsys):

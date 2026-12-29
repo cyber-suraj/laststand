@@ -1,6 +1,7 @@
 """One session: how it is started, followed, capped and stopped. A fake `claude` process plays the CLI."""
 import _thread
 import json
+import re
 import signal
 import subprocess
 import sys
@@ -208,7 +209,7 @@ def test_a_session_that_runs_out_of_time_reports_what_it_really_spent(fake_claud
     fake_claude(how)
     began = time.monotonic()
     r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 1.5)
-    assert not r.ok and r.known and not r.outage and r.error == "timeout after 2s"
+    assert not r.ok and r.known and not r.outage and r.error == "timeout after 2 s"
     assert r.tokens == 3 * 1002 and r.usd > 0 and time.monotonic() - began < 15
 
 
@@ -217,7 +218,7 @@ def test_a_session_that_never_says_anything_is_charged_its_cap(fake_claude, monk
     fake_claude("silent")
     s = scan(plain)
     r = execute(s, security_job(s), parse_budget("1M"), calib, "", ["opus"], task_timeout=1, **QUIET)
-    assert r["spent"] == 4 * r["jobs"][0]["est_tokens"] > 0 and "timeout after 1s" in r["jobs"][0]["status"]
+    assert r["spent"] == 4 * r["jobs"][0]["est_tokens"] > 0 and "timeout after 1 s" in r["jobs"][0]["status"]
 
 
 def test_a_finished_session_that_does_not_end_is_put_to_an_end(fake_claude, monkeypatch, tmp_path):
@@ -255,8 +256,8 @@ def test_a_cap_does_not_hide_that_paid_usage_has_begun(fake_claude, tmp_path):
 def test_a_limit_that_the_planning_call_runs_into_ends_the_run(fake_claude, monkeypatch, repo, capsys, how, why):
     monkeypatch.setattr(laststand, "GRACE", 0.5)
     fake_claude(how)
-    assert laststand.main(["run", str(repo), "-b", "2M", "--smart", "-y"]) == 1
-    assert f"{why}. No job was started" in capsys.readouterr().err and records(repo) == []
+    assert laststand.main(["run", str(repo), "-b", "2M", "--smart", "-y"]) == 2
+    assert f"error: {why}. No job was started" in capsys.readouterr().err and records(repo) == []
     assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 0  # a plan starts nothing
     assert f"note: oracle failed ({why})" in capsys.readouterr().out
 
@@ -335,7 +336,7 @@ def test_a_session_is_not_ended_with_a_program_from_the_current_folder(fake_clau
     fake_claude("stuck")
     began = time.monotonic()
     r = REAL_RUN_CLAUDE("p", tmp_path, "haiku", False, 0.5, 1.5)
-    assert r.error == "timeout after 2s" and time.monotonic() - began < 15
+    assert r.error == "timeout after 2 s" and time.monotonic() - began < 15
 
 
 @pytest.mark.skipif(WINDOWS, reason="there, a session is not interrupted but killed, with all that it has started")
@@ -370,7 +371,7 @@ def test_a_long_job_says_once_in_a_while_how_far_it_is(fake_claude, monkeypatch,
     said, s = [], scan(plain)
     execute(s, security_job(s), parse_budget("2M"), calib, "", ["opus"], task_timeout=3,
             say=lambda *a: said.append(" ".join(a)))
-    assert "  [1] 0 min, 3.0k tok so far" in said, said
+    assert "  [1] 0 min, 3.0k tokens so far" in said, said
 
 
 # ------------------------------------------------------------ signals and the lock
@@ -551,8 +552,10 @@ def test_plan_and_report_say_how_tokens_are_counted(repo, capsys):
     line = "tokens count at the price of opus: a haiku token is 0.025, a sonnet token is 0.5"
     assert laststand.main(["run", str(repo), "-b", "2M", "--executor", "mock", "-y"]) == 0
     out = capsys.readouterr().out
-    assert line in out and "counts as" in out and "est $" not in out
-    assert line in report(repo)
+    assert line in out and line in report(repo)
+    assert laststand.main(["plan", str(repo), "-b", "20k"]) == 0  # not enough to give all jobs to the strongest one
+    out = capsys.readouterr().out
+    assert line in out and re.search(r"^\d+\. .* \(haiku, \S+ tokens that count as \S+\)$", out, re.M)
     for flags in (["-b", "2M", "--models", "haiku"], ["-b", "$2"]):  # one measure only: nothing to explain
         assert laststand.main(["plan", str(repo), *flags]) == 0
         assert "tokens count at" not in capsys.readouterr().out

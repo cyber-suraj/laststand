@@ -77,6 +77,9 @@ credits you unless you prefer not to be named.
   your terminal.
 - Control characters and characters that nobody can see are removed from file names and from model output,
   before they reach a prompt or a terminal.
+- What others have written is never shown as a page, and no line of a scan or a plan begins with it. Answers of a model
+  are plain text files. In the report they are indented, and titles, messages and names stand between backticks.
+  Markdown leaves all of that alone. So no picture in there can carry off what a job has read.
 - Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
   prompt, each line marked as theirs. None of them edits files if that model has read lines of a command for jobs that
   only read: an issue tracker, for example, lists what strangers have written.

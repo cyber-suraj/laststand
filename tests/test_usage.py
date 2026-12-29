@@ -278,6 +278,22 @@ def test_a_window_without_a_reset(used, capsys, repo, sessions, when):
     assert "the limit is reached" in refused(capsys, repo, sessions, "--deadline", "2h")
 
 
+def test_a_program_gets_the_windows_as_well(used, capsys):
+    used(window(percent=39, hours=4 / 3), window("weekly_all", 81, 21), {**about("Fable", 71), "resets_at": None},
+         paid=True)
+    code, out, _ = said(capsys, "status", "--json")
+    assert code == 0 and json.loads(out) == {
+        "version": laststand.VERSION, "paid_by": PLAN, "paid_usage": True,
+        "next": "laststand run -b 2M --mode burn --deadline 79m", "windows": [
+            {"name": "Current session", "kind": "session", "model": "", "used": 39, "resets": NOW.timestamp() + 4800},
+            {"name": "Current week (all models)", "kind": "weekly_all", "model": "", "used": 81,
+             "resets": NOW.timestamp() + 21 * 3600},
+            {"name": "Current week (Fable)", "kind": "weekly_scoped", "model": "Fable", "used": 71, "resets": None}]}
+    page = Path(laststand.__file__).with_name("docs").joinpath("scripts.md").read_text(encoding="utf-8")
+    part = page.split("\n### `status`\n")[1].split("\n## ")[0]
+    assert set(re.findall(r"`([a-z_]+)`", part)) - {"true"} == {*json.loads(out), *json.loads(out)["windows"][0]}
+
+
 @pytest.mark.parametrize("problem", [OSError("no"), laststand.subprocess.TimeoutExpired("claude", 60)])
 def test_a_question_that_nobody_answers(monkeypatch, problem):
     def cli(args, timeout):
@@ -415,7 +431,7 @@ def test_a_model_whose_own_limit_is_reached_is_left_out(used, capsys, repo, sess
     assert code == 0 and sessions and "opus" not in sessions
     # The same as with --models haiku,sonnet: the budget is counted in tokens of the strongest one that is left.
     counting = "tokens count at the price of sonnet: a haiku token is 0.05"
-    assert f"\nnote: without opus: that limit is reached\n{counting}\n" in out
+    assert "\nnote: without opus: that limit is reached\n" in out and f"\n{counting}\n" in out
     assert records(repo)[0]["counting"] == counting
 
 
