@@ -46,6 +46,9 @@ settled.
   is free. A run shows the same before it asks. It does not begin once a limit is reached, and goes without a model
   whose own limit is.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
+- **`--after-run` starts a command of yours when a run is over.** It can show a notification, say aloud what the run has
+  brought, or tell your phone. [In scripts](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md) has examples
+  for Linux, macOS and Windows.
 - **`--json`** with `status`, `scan`, `plan` and `run`, for programs. The names in it can still change until 1.0.
 - More file types can count as source: `code = [".vue"]`.
 - `laststand plan --why` says what the value and the size of each job come from.

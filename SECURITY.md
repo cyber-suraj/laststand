@@ -80,6 +80,9 @@ credits you unless you prefer not to be named.
 - What others have written is never shown as a page, and no line of a scan or a plan begins with it. Answers of a model
   are plain text files. In the report they are indented, and titles, messages and names stand between backticks.
   Markdown leaves all of that alone. So no picture in there can carry off what a job has read.
+- Only you can name the command that starts when a run is over (`after-run`). What laststand tells it comes neither from
+  the repository nor from a model. Only the paths have the name of the repository's folder in them, without any special
+  characters.
 - Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
   prompt, each line marked as theirs. None of them edits files if that model has read lines of a command for jobs that
   only read: an issue tracker, for example, lists what strangers have written.

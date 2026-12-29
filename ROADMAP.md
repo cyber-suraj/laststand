@@ -5,7 +5,7 @@ sentence after it is true. What is done already is in the [changelog](CHANGELOG.
 
 ## 0.2: a run you can walk away from
 
-1. **A command to run at the end**, such as one that tells you that a run is over.
+All of it is done. It is in the [changelog](CHANGELOG.md) under *Unreleased*, and on the `main` branch.
 
 ## Noted for later
 

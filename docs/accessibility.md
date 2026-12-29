@@ -15,8 +15,9 @@ staying at the keyboard. This page says what works, and what does not yet.
 - **One question, answered by keyboard.** `run` asks once before it spends. `y` or `yes` starts it, anything
   else does not, and `--yes` skips the question. There is no time limit on the answer. A repository that wants to
   [bring its own jobs](settings.md#what-a-repository-can-only-ask-for) needs one more yes, the first time.
-- **You can walk away.** The terminal bell rings when a run ends. Closing the terminal ends the run, and what was
-  done so far is kept.
+- **You can walk away, and hear when it is over.** The terminal bell rings when a run ends. A
+  [command of yours](scripts.md#when-a-run-is-over) can say aloud what it has brought, or send it to your phone. Closing
+  the terminal ends the run, and what was done so far is kept.
 - **No long silences.** While a job runs, a line once a minute says how far it is.
 - **Results are files.** The report is Markdown, with a heading for each job to jump to. It begins with the review of
   all commits. What the jobs have answered is plain text.

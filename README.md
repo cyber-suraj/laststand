@@ -158,6 +158,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. Burn mode does not start without one: it [spends all it can](#who-pays), so it has to know until when. |
 | `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
+| `--after-run` | A command to run when the run is over, such as one that [tells your phone](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md#when-a-run-is-over). |
 | `--json` | One [JSON document](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md#for-programs---json) on stdout, for a program. What is for people goes to stderr. |
 | `--no-config` | Read none of the two files below. |
 | `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. The same goes for what the `laststand.toml` of a repository [asks for](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#what-a-repository-can-only-ask-for): agree to that once without `--yes`. |

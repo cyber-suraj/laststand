@@ -3406,7 +3406,37 @@ class Run:
 
 
 UNFINISHED = "still running"  # why a run is over, in the record that a killed one leaves
+AFTER_RUN = 300  # so many seconds the command may take that starts when a run is over
 
+
+def call_afterwards(command: str, root: Path, r: dict, budget: Budget) -> str:
+    """Start the command that the user wants when a run is over. Returns what to say about it, if there is anything."""
+    report = Path(r["report"])
+    env = os.environ | {
+        # Only words of ours: cmd, on Windows, would run what somebody else can put into a variable.
+        "LASTSTAND_SUMMARY": f"{counts(r['jobs'])}, {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} spent",
+        "LASTSTAND_REPORT": str(report), "LASTSTAND_RECORD": str(report.with_name(f"run-{r['stamp']}.json")),
+        "LASTSTAND_BRANCH": r["branch"], "LASTSTAND_EXIT": str(r["exit"])}
+    until = time.monotonic() + AFTER_RUN
+    try:
+        p = subprocess.Popen(command, shell=True, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                             stdout=2 if sys.stdout is sys.stderr else None,  # see main()
+                             **OWN_GROUP)
+    except OSError as e:
+        return f"could not start: {e}"
+    while p.poll() is None and not HURRY and time.monotonic() < until:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            p.wait(0.2)
+    if p.poll() is None:  # What it has left running in good order goes on: a window with the report, perhaps
+        signal_all(p, "SIGKILL")
+        try:
+            p.wait(GRACE)
+        except subprocess.TimeoutExpired:  # it belongs to somebody else, as with sudo
+            return "is still running, and laststand may not stop it"
+        return "has been stopped" + ("" if HURRY else f" after {span(AFTER_RUN)}")
+    if p.returncode < 0:
+        return f"has been ended by signal {-p.returncode}"
+    return f"has failed with code {p.returncode}" if p.returncode else ""
 
 
 def execute(*args, over=None, **options) -> dict:
@@ -3662,6 +3692,8 @@ SETTINGS = {
     "skip": ("a list of kinds of jobs", some_jobs),
     "exclude": ("a list of patterns, as in a .gitignore", some_patterns),
     "focus": ("a list of patterns, as in a .gitignore", some_patterns),
+    "after-run": ("a command (for none: false in a file, or '' if you type it)",
+                  lambda value: value is not False and value != "" and a_line(value)),
     "code": ('a list of file types, such as [".vue"]', some_endings),
 }
 ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace what another one does
@@ -4096,6 +4128,9 @@ def command_line() -> argparse.ArgumentParser:
             p.add_argument("--why", action="store_true", help="say what the value and the size of each job come from")
         if name == "run":
             p.add_argument("--task-timeout", help="stop a single job after this long (default: 15m)")
+            p.add_argument("--after-run", metavar="COMMAND",
+                           help="a command to run when the run is over, such as one that tells you so. What it can say "
+                                "is in LASTSTAND_SUMMARY")
             p.add_argument("--executor", choices=["claude", "mock"],
                            help="mock: go through the whole run without spending or changing anything")
             p.add_argument("-y", "--yes", action="store_true", help="do not ask before spending")
@@ -4195,8 +4230,14 @@ def act(typed: dict, root: Path) -> tuple[int, dict]:
     if args.cmd != "scan" and not args.budget:
         raise RuntimeError("how much may this cost? Say so with --budget, such as -b 2M or -b '$5', or with "
                            f"budget in {own_file()}")
-    with run_lock(root) if args.cmd == "run" else contextlib.nullcontext():
-        return command(Plan(args, root))
+    plan = None
+    try:
+        with run_lock(root) if args.cmd == "run" else contextlib.nullcontext():
+            plan = Plan(args, root)
+            return command(plan)
+    finally:  # only now the next run can start here. That may be just what the user wants
+        if plan:
+            plan.afterwards()
 
 
 class Plan:
@@ -4206,6 +4247,7 @@ class Plan:
     def __init__(self, args, root: Path):
         self.args, self.root, self.began, self.notes = args, root, time.time(), []
         self.nothing = ""  # why there is nothing to run
+        self.record: dict = {}  # of the run, once it is over
         self.s = s = scan(root, args.exclude, args.focus)
         s.only, s.skip, s.test = args.only, args.skip, args.test or ""
         self.told = self.theirs = ""  # how laststand has found the command for the tests, and what the repository says
@@ -4513,7 +4555,7 @@ class Plan:
 
     def over(self, r: dict) -> None:
         """Say what a run has brought, from its record."""
-        budget = self.args.budget
+        budget, self.record = self.args.budget, r
         say(f"\ndone: {counts(r['jobs'])}")
         say(f"spent: {budget.fmt(r['spent'])} of {budget.fmt(r['budget'])} ({r['spent'] / r['budget']:.0%})")
         if r["exit"] != 2:  # main() says so in the end
@@ -4525,6 +4567,16 @@ class Plan:
         if final_review(r):
             say(f"review of these commits: {state_dir(self.root) / final_review(r)['output']}")
         say(f"report: {r['report']}" + ("\a" if sys.stdout.isatty() else ""))  # ring: it is over
+
+    def afterwards(self) -> None:
+        """Start what the user wants after a run. Whoever has interrupted it knows that it is over."""
+        command = self.args.after_run
+        if self.record and command and not HURRY:
+            problem = ("has not started: a run that it starts does not start it again"  # or there would be no end
+                       if "LASTSTAND_EXIT" in os.environ else
+                       call_afterwards(command, self.root, self.record, self.args.budget))
+            if problem:
+                say(f"note: `{command}` {problem}")
 
 
 def command(plan: Plan) -> tuple[int, dict]:

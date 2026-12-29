@@ -1,5 +1,6 @@
 """The documents say what the code does."""
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import writer_stub
+from conftest import QUIET, writer_stub
 
 ROOT = Path(laststand.__file__).resolve().parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -138,10 +139,40 @@ def test_every_name_in_a_document_is_explained(repo, capsys, monkeypatch):
     assert {j["verdict"] for j in r["jobs"]} <= set(re.findall(r"`(\w+)`", page["Jobs"].split("| `verdict` |")[1]))
 
 
+END = SCRIPTS_PAGE.split("\n## When a run is over\n")[1]
+
+
+@pytest.mark.parametrize("command", re.findall(r"(?<=[|,] )`([^`]+ [^`]*LASTSTAND_SUMMARY[^`]*)`", END))
+def test_the_examples_for_the_end_of_a_run_get_the_summary(repo, calib, monkeypatch, tmp_path, command):
+    """Only the program that they start is another one: nobody would hear the real one here."""
+    windows = command.startswith("powershell")
+    if windows != laststand.WINDOWS:
+        pytest.skip("this one is for another system")
+    seen = tmp_path / "seen.txt"
+    if windows:  # the object is a real one
+        for call in (").Popup(", ").Speak("):
+            command = command.replace(call, f") | Out-Null; Set-Content '{seen}' (")
+    else:
+        name = command.split()[0]
+        write = tmp_path / "bin" / name
+        write.parent.mkdir()
+        write.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{seen}'\n")
+        write.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{write.parent}{os.pathsep}{os.environ['PATH']}")
+    r = laststand.execute(laststand.scan(repo), [], laststand.parse_budget("$2"), calib, "", ["haiku"], **QUIET)
+    assert laststand.call_afterwards(command, repo, r, laststand.parse_budget("$2")) == ""
+    assert "0 verified, 0 unverified, 0 parked, $0.000 of $2.00 spent" in seen.read_text()
+
+
+def test_the_page_names_every_variable_for_the_end_of_a_run():
+    code = (ROOT / "laststand.py").read_text(encoding="utf-8").split("\ndef call_afterwards(")[1].split("\ndef ")[0]
+    assert names(END.split("| Variable | Holds |")[1]) == set(re.findall(r'"(LASTSTAND_\w+)"', code))
+
+
 @pytest.mark.parametrize("example", [block for page in (README, SETTINGS_PAGE, JOBS_PAGE, SCRIPTS_PAGE)
                                      for block in re.findall(r"^```toml\n(.*?)^```$", page, re.M | re.S)])
 def test_the_examples_of_settings_can_be_copied(repo, capsys, example):
-    yours = any(word in example for word in ("[mode.", "[model.", "[job.", "models ="))
+    yours = any(word in example for word in ("[mode.", "[model.", "[job.", "models =", "after-run ="))
     file = laststand.HOME / "config.toml" if yours else repo / "laststand.toml"
     file.parent.mkdir(exist_ok=True)
     file.write_text(example, encoding="utf-8")

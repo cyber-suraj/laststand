@@ -541,6 +541,20 @@ def test_a_run_needs_nobody_who_listens(repo, tmp_path, options, streams):
     assert json.loads(out)["stamp"] == r["stamp"] if options else out == ""
 
 
+@pytest.mark.skipif(laststand.WINDOWS, reason="a shell there does it in another way")
+def test_what_is_closed_does_not_go_to_the_next_file_that_is_opened(repo, tmp_path):
+    """Or what a command says would end up in one of ours, or in one of the user's."""
+    seen = tmp_path / "seen"
+    after = f"{{ echo out; echo err >&2; }}; ls -l /dev/fd/ > '{seen}'; cat > '{tmp_path / 'given'}'"
+    done = subprocess.run(["sh", "-c", '"$@" <&- >&- 2>&-', "sh", sys.executable, laststand.__file__, "run", str(repo),
+                           "-b", "1M", "-y", "--executor", "mock", "--after-run", after])
+    assert done.returncode == 0 and records(repo)[0]["exit"] == 0
+    assert (tmp_path / "given").read_text() == ""
+    assert not any(b"out\n" in f.read_bytes() for f in laststand.HOME.rglob("*") if f.is_file())
+    if sys.platform == "linux":
+        assert len(re.findall(r" [02] -> /dev/null$", seen.read_text(), re.M)) == 2
+
+
 @pytest.mark.skipif(not os.path.exists("/dev/full"), reason="there is no such device")
 def test_a_document_that_does_not_arrive_is_a_mistake(repo):
     """A program would take half of it for all, or nothing for an answer. For people it is enough that it ends well."""

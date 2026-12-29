@@ -1,6 +1,6 @@
-# In scripts
+# In scripts, and when a run is over
 
-laststand can run without a question, and tell a program what it has found.
+laststand can run without a question, tell a program what it has found, and start a command of yours when a run is over.
 
 ## Without a question
 
@@ -128,3 +128,46 @@ never as a command.
 | `paid_usage` | `true` if Claude Code says that you pay for more once the plan is used up |
 | `windows` | The limits of your plan: `name`, `kind`, `model` if it is only for one, `used` in percent, and `resets` |
 | `next` | The command that fits |
+
+## When a run is over
+
+laststand rings the terminal bell. It can also start a command of yours. Either name it for one run:
+
+```sh
+laststand run -b 2M --deadline 2h --after-run 'spd-say "$LASTSTAND_SUMMARY"'
+```
+
+or for all of them, in your own `~/.laststand/config.toml`:
+
+```toml
+[settings]
+after-run = 'notify-send laststand "$LASTSTAND_SUMMARY"'
+```
+
+To try it out for nothing, add `--executor mock -y` to a run.
+
+| On | To read | To hear |
+|---|---|---|
+| Linux | `notify-send laststand "$LASTSTAND_SUMMARY"` | `spd-say "$LASTSTAND_SUMMARY"` |
+| macOS | `osascript -e "display notification \"$LASTSTAND_SUMMARY\" with title \"laststand\""` | `say "$LASTSTAND_SUMMARY"` |
+| Windows | `powershell -c "(New-Object -ComObject WScript.Shell).Popup($env:LASTSTAND_SUMMARY, 240, 'laststand')"` | `powershell -c "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:LASTSTAND_SUMMARY)"` |
+| your phone | `curl -d "$LASTSTAND_SUMMARY" https://ntfy.sh/a-name-that-nobody-guesses` | |
+
+The last one goes to a [public service](https://docs.ntfy.sh), and everybody who knows the name can read it.
+
+| Variable | Holds |
+|---|---|
+| `LASTSTAND_SUMMARY` | What the run has brought, such as `4 verified, 2 unverified, 0 parked, 4 reports, $0.039 of $0.050 spent`. No word in it comes from the repository or from a model |
+| `LASTSTAND_EXIT` | The exit code |
+| `LASTSTAND_REPORT` | The report |
+| `LASTSTAND_RECORD` | The record, as [described above](#run) |
+| `LASTSTAND_BRANCH` | The branch, or nothing |
+
+- It starts in the folder of the repository, in `sh`, or in `cmd` on Windows, with your rights and all your variables.
+- It starts after each run that has begun, however that went, but not if you have interrupted it. All is done by then:
+  the next run can start here.
+- It has five minutes. If it fails, a line says so, and the exit code of the run stays what it is.
+- With `--json`, what it prints goes to stderr.
+- It gets nothing to read on stdin.
+- If it starts laststand again, that run does not start it once more, and says so.
+- The `laststand.toml` of a repository cannot name one.
