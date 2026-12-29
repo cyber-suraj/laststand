@@ -390,10 +390,13 @@ def short(text, most: int = 60) -> str:
     return text if len(text) <= most else f"{text[:most]}..."
 
 
+WINDOW = (120, 24)  # columns and lines, if nobody knows how big it is
+
+
 def quoted(text: str) -> str:
     """Text that others have written, with a mark in front of each line. A long one is cut into several: where a narrow
     window begins a new line by itself, there would be no mark, and the rest could pass for something that we say."""
-    width = max(20, shutil.get_terminal_size((120, 0)).columns - 5)
+    width = max(2, shutil.get_terminal_size(WINDOW).columns - 5)
     pieces = []
     for line in filter(str.strip, printable(text).expandtabs(4).splitlines()):
         step = width if line.isascii() else width // 2  # there are characters that take the place of two
@@ -3610,7 +3613,9 @@ def agreed_to(what: list, root: Path, question: str, ask) -> bool:
     """Whether the user has said yes to exactly this in this repository, now or before. Another one can be in the same
     place some day. So where it has come from belongs to that."""
     marks = state_dir(root) / "agreed"
-    whole = json.dumps([*what, fact(root, "config", "--get", "remote.origin.url")], sort_keys=True)
+    origin = (fact(root, "config", "--get", "remote.origin.url")  # not everybody calls it that
+              or fact(root, "config", "--get-regexp", r"^remote\..*\.url$"))
+    whole = json.dumps([*what, origin], sort_keys=True)
     mark = hashlib.sha256(whole.encode()).hexdigest()
     if marks.is_file() and mark in marks.read_text(encoding="utf-8", errors="replace").split():
         return True
@@ -3866,10 +3871,10 @@ def confirm(question: str) -> bool:
 def agree(text: str) -> bool:
     """Show all of it, and ask. What is taller than the window comes in parts, or a repository could drive a command off
     the screen, with a lot of other text or a lot of blanks."""
-    columns, height = shutil.get_terminal_size()
+    columns, height = shutil.get_terminal_size(WINDOW)
     rows = [row for line in text.split("\n")  # quoted() has already cut what others have written
             for row in (textwrap.wrap(line, columns) if len(line) > columns else [line])]
-    fit = max(5, height - 4)  # the question takes the others
+    fit = max(1, height - 4)  # the question takes the others
     while len(rows) > fit:
         say("\n".join(rows[:fit]))
         rows = rows[fit:]

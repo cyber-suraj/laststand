@@ -64,8 +64,9 @@ credits you unless you prefer not to be named.
   or a budget. The plan says what it has set, and with `--no-config` it is not read.
 - For a goal, a command that runs the tests, and [jobs of its own](docs/jobs.md), it needs your yes. laststand shows
   you all of them in full, each line with a mark in front, and the commands last. What is longer than your window comes
-  in parts. Your answer only goes for this repository and exactly this text. Without a terminal nobody is asked: these
-  parts do not count then, and `run --yes` ends.
+  in parts. Your answer goes for exactly this text, in this folder, as long as the repository comes from the same
+  address. If it has no remote, laststand cannot tell another one in the same folder from it. Without a terminal nobody
+  is asked: these parts do not count then, and `run --yes` ends.
 - Commands that [list what there is to do](docs/jobs.md#commands) run in the same kind of copy as the tests, also for
   `scan` and `plan`, and get no secrets either. A program of the repository does not take the place of yours there, and
   from Python 3.11 on neither does a module. Beware: one in your `config.toml` runs in every repository, also in a

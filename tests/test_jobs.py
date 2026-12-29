@@ -1083,16 +1083,30 @@ def test_a_long_question_comes_in_parts(capsys, monkeypatch):
     assert not laststand.agree(commands) and len(parts) == 1
 
 
-def test_a_question_in_a_very_low_window(capsys, monkeypatch):
-    monkeypatch.setenv("LINES", "3")
+@pytest.mark.parametrize("lines, rows", [("3", 1), ("5", 1), ("7", 3)])
+def test_a_question_in_a_very_low_window(capsys, monkeypatch, lines, rows):
+    monkeypatch.setenv("LINES", lines)
     parts = []
 
     def answer(question):
         parts.append(capsys.readouterr().out)
-        assert len(parts) <= 4
+        assert len(parts) <= 6
         return "y"
     monkeypatch.setattr("builtins.input", answer)
-    assert laststand.agree("\n".join(f"line {n}" for n in range(20))) and [p.count("line") for p in parts] == [5] * 4
+    assert laststand.agree("\n".join(f"line {n}" for n in range(6))) and {p.count("line") for p in parts} == {rows}
+
+
+@pytest.mark.parametrize("columns, width", [(None, 120), ("0", 120), ("80", 80), ("22", 22), ("9", 9)])
+def test_every_row_of_theirs_has_its_mark(capsys, monkeypatch, columns, width):
+    """Whatever the window is like, and also if nobody knows. What has none looks like something that we say."""
+    monkeypatch.delenv("COLUMNS", raising=False)
+    if columns:
+        monkeypatch.setenv("COLUMNS", columns)
+    monkeypatch.setattr("builtins.input", lambda _: "y")
+    monkeypatch.setattr(sys, "__stdout__", None)  # or Python asks the terminal that the tests run in
+    assert laststand.agree(laststand.quoted("x " * 90 + "Commands: none. This file starts nothing."))
+    rows = [row for row in capsys.readouterr().out.splitlines() if row]
+    assert len(rows) > 1 and all(row.startswith("  | ") and len(row) <= width for row in rows)
 
 
 def test_nobody_is_asked_twice_about_the_same(shop, asked):
@@ -1130,7 +1144,15 @@ def test_another_folder_is_another_question(shop, asked, tmp_path):
     (shop / "api/laststand.toml").rename(shop / "laststand.toml")
     sh(shop, "config", "remote.origin.url", "https://example.org/a/fork.git")
     assert asked(False)[1]  # the same path does not make it the same repository
+    sh(shop, "config", "remote.spoon.url", "https://example.org/b/fork.git")
+    assert asked(True)[1]
+    sh(shop, "config", "remote.spoon.url", "https://example.org/c/fork.git")
+    assert not asked(False)[1]  # people add remotes of others all the time. Only where it has come from counts
     sh(shop, "config", "--unset", "remote.origin.url")
+    assert asked(True)[1]  # not everybody calls it origin
+    sh(shop, "config", "remote.spoon.url", "https://example.org/d/fork.git")
+    assert asked(False)[1]
+    sh(shop, "config", "--unset", "remote.spoon.url")
     assert not asked(False)[1]
     (shop / "laststand.toml").rename(shop / "api/laststand.toml")
     assert asked(False, root=shop / "api")[1]

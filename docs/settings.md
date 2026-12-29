@@ -124,12 +124,16 @@ Do you agree to all of this? [y/N]
 ```
 
 What does not fit into your window comes in several parts, so that nothing can get past you. What you type yourself
-takes the place of what the file says, and needs no yes: with `--test` and `--goal`, only the jobs are left to ask for.
+takes the place of what the file says, and needs no yes. So there is no question if you type `--goal` and `--test`, and
+the file has no jobs. If there is a question, it is about all of these parts, also those that you have typed something
+else for: your next call may do without that.
 
-laststand remembers a yes, for this repository and for exactly these parts. When one of them changes, or the address of
-`origin`, it asks again. It does not when something else in the file changes, such as `exclude` or a comment. **Nor
-does it when a file changes that a command starts**, such as the `Makefile` here. So look at changes to those as you
-would before you run them yourself.
+laststand remembers a yes for exactly these parts, for this folder, and for the address that the repository comes from:
+the one of `origin`, or those of all remotes if none has that name. When one of these changes, it asks again. It does
+not when something else in the file changes, such as `exclude` or a comment. **Nor does it when a file changes that a
+command starts**, such as the `Makefile` here. So look at changes to those as you would before you run them yourself.
+And if a repository has no remote, laststand only knows it by its folder: a yes also counts for another one that you put
+in the same place, if it asks for the same.
 
 If you say no, or if there is no terminal to ask in, laststand goes on without these parts and says so. The rest of the
 file counts all the same. Only `run --yes` ends then, with exit code 2, because nobody would notice that something is
@@ -142,10 +146,11 @@ A machine that nobody sits at, such as a CI server, cannot agree. If you trust w
 change it, make it your own there:
 
 ```sh
+git update-index --skip-worktree laststand.toml
 mkdir -p ~/.laststand && mv laststand.toml ~/.laststand/config.toml
 ```
 
-git takes that for a change that nobody has committed. So add `--skip review`, or a job will look at it.
+Without the first line, git takes the second one for a change that nobody has committed, and a job reviews that.
 
 ## Off limits
 
