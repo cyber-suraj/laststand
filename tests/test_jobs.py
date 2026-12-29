@@ -1406,9 +1406,13 @@ def test_a_long_question_in_a_real_window(shop, program):
     while b"Press Enter to read on" not in seen:
         assert b"Do you agree" not in seen
         seen += os.read(ours_, 1000)
+    assert seen.count(b"\n") < 14
     os.write(ours_, b"n\n")
-    assert seen.count(b"\n") < 14 and p.wait(30) == 0
+    with contextlib.suppress(OSError):  # the terminal is closed
+        while more := os.read(ours_, 1000):  # on macOS, a program only ends once all that it has written is read
+            seen += more
     os.close(ours_)
+    assert p.wait(30) == 0 and b"Do you agree" not in seen
 
 
 # ----------------------------------------------------------------- a file to begin with
