@@ -273,7 +273,7 @@ def test_inline_rust_tests_do_not_generate_duplicate_jobs(tmp_path):
     (tested_dir / "spaced.rs").write_text(source + "#[cfg ( test )]\nmod tests { #[test] fn works() {} }\n")
     (plain_dir / "parser.rs").write_text(source)
     (plain_dir / "comment.rs").write_text(source + "// #[cfg(test)]\n")
-    (plain_dir / "other.py").write_text("x = 1\n" * 24 + "# #[cfg(test)]\n")
+    (plain_dir / "other.py").write_text("x = 1\n" * 24 + "#[cfg(test)]\n")
     s = scan(tmp_path)
     assert len(s.code) == 5 and not s.tests
     assert {t.title for t in build_tasks(s) if t.kind == "tests"} == {

@@ -498,7 +498,7 @@ def scan(root) -> RepoScan:
                 s.absent_tests.append(rel)
             continue
         # Rust unit tests commonly live alongside the implementation, behind #[cfg(test)].
-        inline = p.suffix.lower() == ".rs" and bool(re.search(r"(?m)^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", text))
+        inline = p.suffix.lower() == ".rs" and bool(re.search(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", text))
         s.files.append(FileInfo(rel, size, text.count("\n") + 1,
                                 len(TODO_RE.findall(text)), is_test_path(rel), has_inline_tests=inline))
         if len(s.files) >= MAX_FILES:
