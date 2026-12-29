@@ -968,7 +968,8 @@ def list_work(s: RepoScan, limit: float, until: float, locked: bool) -> dict:
             raise RuntimeError("their commands run in a copy of the last commit, and there is none")
         with contextlib.nullcontext() if locked else run_lock(root):
             try:
-                bench = Bench("", root, place, s.base, lambda: min(limit, max(1, until - time.time())), lambda: "")
+                bench = Bench("", root, place, s.base, lambda: min(limit, max(1, until - time.time())),
+                              lambda: "the time is up" * (time.time() >= until))
                 for name, k in kinds.items():
                     if time.time() >= until:
                         raise RuntimeError("the time is up")
@@ -1529,6 +1530,8 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         for line in sorted(targets, key=lambda x: -heat(targets[x])) if k.source == "files" else targets:
             f = targets[line]
             words = [one_line(word) for word in line.split("\t")]
+            if f:  # the line begins with its name. That stays as it is: `a  b.py` is another file than `a b.py`
+                words[0] = f.path + one_line(line.split("\t")[0].removeprefix(f.path))
             names = [word if f and word == f.path else short(word, 100) for word in words]
             add(kind, line, dict(itertools.zip_longest(slots, words[:len(slots)], fillvalue="")),
                 f.size / 4 if f else 20_000, sig(f) if k.source == "files" else 1.0, {f.path: f.loc} if f else {},
@@ -2018,7 +2021,8 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
     jobs = "\n".join(f"{t.id} | {t.kind} | {t.title}" for t in tasks)
     # A command can list what strangers have written, such as issues. Who has left out `write` for that reason counts on
     # it: no model that has read such a title may propose an edit.
-    allow_write = allow_write and not any(KINDS[t.kind].source == "each" and not t.write for t in tasks)
+    lists = next((t.kind for t in tasks if KINDS[t.kind].source == "each" and not t.write), "") if allow_write else ""
+    allow_write = allow_write and not lists
     more = 4 if s.wants("custom") else 0
     prompt = (
         "You are a planning oracle for a token-budget optimizer.\n"
@@ -2028,7 +2032,9 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
         + (f"OFF LIMITS, as in a .gitignore: {limits(s)}\n" if s.exclude else "")
         + f"LARGEST FILES:\n{files}\n\nCANDIDATE JOBS (id | kind | title):\n{jobs}\n\n"
         "Score each job 0-100 by how much it advances the USER GOAL (0 = irrelevant). "
-        + (f"Optionally add up to {more} extra jobs the goal needs that are missing. " if more else "Add no others. ")
+        + (f"Optionally add up to {more} extra jobs the goal needs that are missing. "
+           f"{'' if allow_write else 'They can only read and report, so write is false for all of them. '}"
+           if more else "Add no others. ")
         + "A job can read, search and edit files. It cannot run commands or tests, and jobs run in no fixed order.\n"
         'Reply with ONLY this JSON: {"scores": {"<job id>": <int>}, "extra": [{"title": "<short>", '
         '"prompt": "<full instructions>", "write": <true if it must edit files>, "score": <int>, '
@@ -2074,8 +2080,9 @@ def smart_score(s: RepoScan, tasks: list, goal: str, budget: Budget, calib: Cali
         if t.id in scores:
             t.score = scores[t.id]
     tasks.extend(extras)
+    why = f". None of them edits: it has read what the command of {lists} lists" if lists and more else ""
     return (f"oracle({model}) scored {len(scores)} jobs, proposed {len(extras)} extra, "
-            f"cost {budget.fmt(budget.spent)}")
+            f"cost {budget.fmt(budget.spent)}{why}")
 
 
 # ----------------------------------------------------------------- execution loop
@@ -2553,10 +2560,12 @@ class Bench:
             problem = "it lists more than 1 MB. The rest does not count"
         if problem:
             text = text[:text.rfind("\n") + 1]  # the last line may not be whole
-        # Some tools print whole paths. Those of this copy are gone in a moment, and new every time.
-        for path, up in ((folder, ""), (self.copy.path, "../" * k.folder.count("/"))):
+        # Some tools print whole paths. Those of this copy are gone in a moment, and new every time. And Python finds a
+        # project that is installed with `pip install -e` in the checkout.
+        top, up = Path(git(self.root, "rev-parse", "--show-toplevel", check=True)), "../" * k.folder.count("/")
+        for path, way in ((folder, ""), (self.copy.path, up), (top / k.folder, ""), (top, up)):
             for place in (path, path.resolve()):
-                text = text.replace(f"{place}{os.sep}", up).replace(f"{place.as_posix()}/", up)
+                text = text.replace(f"{place}{os.sep}", way).replace(f"{place.as_posix()}/", way)
         words = dict.fromkeys(tuple(one_line(word) for word in line.split("\t")) for line in text.split("\n"))
         lines = ["\t".join(word if len(word) <= PART else f"{word[:PART]} [cut]" for word in line)
                  for line in words if any(line)]

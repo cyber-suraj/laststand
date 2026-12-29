@@ -622,6 +622,19 @@ def test_a_program_of_the_repository_does_not_pass_for_another(shop, capsys):
         assert (title == "chore: theirs") == theirs_ran
 
 
+def test_a_project_that_is_installed_from_the_checkout(shop, capsys):
+    """After `pip install -e .`, a command that asks Python where a module is hears of the user's file, and not of the
+    copy. No job may touch that file here, so laststand has to know which one is meant."""
+    listing(shop, f"print({str(shop / 'stock.py')!r} + ':3\\t' + {str(shop / 'api')!r} + '/orders.py')\n")
+    write(shop, "stock.py", BODY + "# more\n")
+    out = said(capsys, "scan", shop)[1]
+    assert "note: no chore jobs for stock.py (uncommitted changes)\n" in out and chores(out) == []
+    commit(shop)
+    assert chores(said(capsys, "scan", shop)[1]) == ["chore: stock.py:3"]
+    ours(f'[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = "{{1}} {{2}}"\ntitle = "{{2}}"\n')
+    assert " api/orders.py\n" in said(capsys, "scan", shop)[1]
+
+
 def test_git_prints_file_names_as_they_are(shop, capsys):
     """By default it writes größe.sql as "gr\\303\\266\\303\\237e.sql", which is the name of no file."""
     write(shop, "db/größe.sql", "select 1;\n" * 9)
@@ -912,6 +925,25 @@ def test_all_of_them_together_have_until_the_deadline(shop, capsys):
     assert "note: no jobs of these kinds: b, c. The time is up\n" in out and "deadline reached" in out
 
 
+def test_the_time_to_copy_what_they_need_counts_as_well(shop, monkeypatch, capsys):
+    """There can be 100,000 files in node_modules."""
+    write(shop, ".gitignore", "node_modules/\n")
+    write(shop, "package.json", "{}\n")
+    for n in range(40):
+        write(shop, f"node_modules/{n}.js", "1\n")
+    listing(shop, 'print("x")\n')
+    real, copied = laststand.shutil.copy2, []
+
+    def slow(source, target):
+        time.sleep(0.2)
+        copied.append(target)
+        return real(source, target)
+    monkeypatch.setattr(laststand.shutil, "copy2", slow)
+    laststand.settings({"cmd": "scan"}, shop)
+    assert laststand.list_work(scan(shop), 60, time.time() + 1, False) == {} and len(copied) < 20
+    assert "note: no jobs of these kinds: chore. The time is up\n" in capsys.readouterr().out and nothing_left(shop)
+
+
 def test_titles_that_strangers_write_do_not_lead_to_edits(shop, calib):
     """Who leaves out `write` where others have a say has to be right with that, whatever a model makes of a title."""
     s, asked = scan(shop), []
@@ -925,8 +957,16 @@ def test_titles_that_strangers_write_do_not_lead_to_edits(shop, calib):
         laststand.settings({"cmd": "scan"}, shop)
         laststand.find_targets(s)
         tasks = build_tasks(s)
-        laststand.smart_score(s, tasks, "g", laststand.parse_budget("$5"), calib, "haiku", runner=obeys)
+        note = laststand.smart_score(s, tasks, "g", laststand.parse_budget("$5"), calib, "haiku", runner=obeys)
         assert [t.title for t in tasks if t.proposed_by] == proposed and "Propose a job" in asked[-1]
+        # It is told, or it would be paid for proposals that nobody wants. And so is the user.
+        assert ("write is false for all of them" in asked[-1]) == (not write_too)
+        why = "None of them edits: it has read what the command of bugs lists"
+        assert note.endswith(why) == (not write_too)
+        s.skip = ["custom"]  # it is asked for none
+        assert why not in laststand.smart_score(s, tasks, "g", laststand.parse_budget("$5"), calib, "haiku",
+                                                runner=obeys)
+        s.skip = []
     ours("")
     laststand.settings({"cmd": "scan"}, shop)
     laststand.smart_score(s, tasks := build_tasks(s), "g", laststand.parse_budget("$5"), calib, "haiku", runner=obeys)
@@ -934,6 +974,19 @@ def test_titles_that_strangers_write_do_not_lead_to_edits(shop, calib):
 
 
 # ----------------------------------------------------------------- odd numbers, odd places
+
+def test_blanks_belong_to_the_name_of_a_file(shop):
+    """Two jobs on the same file would run side by side, and nobody would look after the other one."""
+    write(shop, " stock.py", BODY)
+    write(shop, "a  b.py", BODY)
+    commit(shop)
+    ours('[job.look]\nfiles = ["*.py"]\nprompt = "Look at `{path}`."\nwrite = true\nmost = 9\n'
+         '[job.list]\nitems = ["a  b.py:12\\tx  y"]\nprompt = "{1} {2}"\n')
+    assert {t.file: t.prompt.split("\n")[0] for t in offered(shop, "look")} == {
+        name: f"Look at `{name}`." for name in (" stock.py", "a  b.py", "stock.py", "api/orders.py")}
+    [task] = offered(shop, "list")
+    assert task.file == "a  b.py" and task.prompt.startswith("a  b.py:12 x y")
+
 
 @pytest.mark.parametrize("numbers", ["value = 0", "tokens = 1000\nper-token = 0", "value = 0\ntokens = 1000",
                                      "difficulty = 0", "difficulty = 10", "value = 1000000", "per-token = 1000",
@@ -1273,7 +1326,8 @@ def test_a_pattern_of_a_repository_that_matches_nothing(shop, capsys, asked):
 
 def test_paths_begin_at_the_folder_of_the_file(shop, capsys, asked):
     write(shop, "api/tools/list.py", 'import os\nprint(os.path.abspath("orders.py") + "\\ta")\n'
-                                     'print("../stock.py:3: b\\n" + os.path.abspath("../web/cart.js") + ":7: c")\n')
+                                     'print("../stock.py:3: b\\n" + os.path.abspath("../web/cart.js") + ":7: c")\n'
+                                     f'print({str(shop / "README.md")!r})\n')
     write(shop, "api/laststand.toml",
           f'[job.chore]\neach = {json.dumps(f"{PYTHON} tools/list.py")}\nprompt = "{{1}} | {{2}}"\n'
           '[job.look]\nfiles = ["orders.py"]\nprompt = "{path}"\n'
@@ -1284,7 +1338,8 @@ def test_paths_begin_at_the_folder_of_the_file(shop, capsys, asked):
     laststand.find_targets(s)
     assert [(line, f.path) for kind in ("chore", "look", "list") for line, f in s.targets[kind].items()] == [
         ("orders.py\ta", "orders.py"), ("orders.py", "orders.py"), ("orders.py\tc", "orders.py")]
-    assert ("note: no chore jobs for stock.py (not in this folder), web/cart.js (not in this folder)\n"
+    assert ("note: no chore jobs for stock.py (not in this folder), web/cart.js (not in this folder), README.md (not "
+            "in this folder)\n"
             in capsys.readouterr().out)
 
 

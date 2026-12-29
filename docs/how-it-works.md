@@ -298,8 +298,8 @@ one, let the command read it from a file: `--test '. ~/shop/test.env && npm test
 That is part of the plan and the report, and each editing job is told about it, so it also goes to Anthropic. `CI=true`
 is set, because some test runners wait for more changes otherwise.
 
-**Commands that list jobs** get such a copy, too, and the same variables: see [Your own kinds of
-jobs](jobs.md#commands).
+**Commands that list jobs** get such a copy, too, and the same variables. Only Python does not look into the copy by
+itself: see [Your own kinds of jobs](jobs.md#commands).
 
 **It is not a sandbox.** The tests run what a model has just written, with your rights and your network. If that is too
 much for a repository, let the command start a container which gets nothing but the copy:

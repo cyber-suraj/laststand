@@ -17,7 +17,8 @@ the `laststand.toml` of one. In the second case, everybody who runs laststand th
 `laststand scan` shows which jobs come of it, and spends nothing. From then on they are jobs like all others. The plan
 weighs their worth against their price, `--only` and `--skip` know their name, your tests decide whether their work
 lands, and what is done is [not offered again](how-it-works.md#done-before) before the line or the file changes. A
-better prompt does not change that. To do all of them once more with it, run `--again --only docstrings`.
+better prompt does not change that. To do all of them once more with it, run `--again --only docstrings`. Only a job for
+the whole repository, without any of the keys below, is another one as soon as its prompt changes.
 
 ## What the jobs are about
 
@@ -71,7 +72,9 @@ checkout, as every worktree does: if a command sets an option, moves a tag or dr
   then. Up to 1,000 lines count, up to 1 MB, and up to 10,000 characters of each part of a line.
 - **Programs come from your `PATH`.** One that belongs to the repository needs its place: `tools/list.sh`, or
   `tools\list.bat` on Windows. A Python script does not find the modules of the repository by itself either, not even
-  those next to it. `PYTHONPATH=tools python tools/list.py` tells it where they are.
+  those next to it. `PYTHONPATH=tools python tools/list.py` tells it where they are. If the project is installed with
+  `pip install -e`, it finds those of your checkout, with all that you have not committed. `PYTHONPATH=.` in front leads
+  it to the copy.
 - **It gets no secrets.** Variables that look like some, such as `GITHUB_TOKEN`, are kept from it. A program that needs
   a login has to find it elsewhere, as `gh` does after `gh auth login`.
 - **It does not run for jobs that you do not want.** `--only tests` and `--skip lint-fix` both see to that.
