@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" width="820" alt="laststand: spend your expiring AI tokens well. A budget bar is packed with jobs of different sizes. Two jobs that do not fit stay outside.">
+  <img src="https://raw.githubusercontent.com/d3vn0mi/laststand/main/docs/assets/banner.svg" width="820" alt="laststand: spend your expiring AI tokens well. A budget bar is packed with jobs of different sizes. Two jobs that do not fit stay outside.">
 </p>
 
 # laststand
@@ -13,20 +13,25 @@ commit per job, and a report.
 
 - **You set the budget**, in tokens or dollars. Every job is capped, and the run stops when the budget
   is used up or your deadline is near.
-- **You approve a priced plan.** Each job is listed with its model, its expected cost and what it
-  should be worth. A job that is not listed never runs.
+- **You approve a priced plan.** Each job is listed with its model and its expected cost. A job that is not listed
+  never runs.
 - **It picks the best set, not the first one.** An optimiser chooses which jobs to run, and on which
   model, so that the budget buys as much as it can. It plans again after every job, with the real spend.
+- **It uses the time you have.** Up to four jobs run at a time, never two on the same file, and none starts
+  that would probably miss your deadline.
 - **Your files stay as they are.** Jobs work on a copy of your last commit, and their edits become commits
   on a branch of their own. They have no shell, and nothing is merged or pushed.
+- **Your tests decide what lands.** laststand finds the command that runs them. Work that breaks them is set aside.
 
-**Status:** 0.1. It works on one repository at a time and runs one job after the other. Nothing checks
-the work yet, so read it before you merge. The next release brings parallel jobs, and a gate that lets
-only tested work through: see the [roadmap](ROADMAP.md).
+**Status:** 0.2. It works on one repository at a time, and work that passes your tests can still be wrong, so
+read it before you merge. The [roadmap](https://github.com/d3vn0mi/laststand/blob/main/ROADMAP.md) says what comes
+next. On GitHub, this page describes the `main` branch, which can be ahead of the last release: see the
+[changelog](https://github.com/d3vn0mi/laststand/blob/main/CHANGELOG.md).
 
 [![CI](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/d3vn0mi/laststand/actions/workflows/ci.yml)
-[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
-[![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](pyproject.toml)
+[![Version on PyPI](https://img.shields.io/pypi/v/laststand.svg)](https://pypi.org/project/laststand/)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](https://github.com/d3vn0mi/laststand/blob/main/LICENSE)
+[![Python: 3.11 or later](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](https://github.com/d3vn0mi/laststand/blob/main/pyproject.toml)
 
 [Install](#install) ·
 [Quick start](#quick-start) ·
@@ -45,100 +50,186 @@ You need Python 3.11 or later, git, and [Claude Code](https://code.claude.com/do
 later, logged in. laststand has no other dependencies, and runs on Linux, macOS and Windows.
 
 ```sh
-pipx install git+https://github.com/d3vn0mi/laststand@v0.1.1
+pipx install laststand
 # or
-uv tool install git+https://github.com/d3vn0mi/laststand@v0.1.1
+uv tool install laststand
 ```
 
 ## Quick start
 
 ```sh
 cd your-repository
-laststand scan                                                 # free: what could be done here
-laststand plan -b 2M -g "tests and bug fixes"                  # free: what 2M tokens would buy
-laststand run  -b 2M -g "tests and bug fixes" --deadline 45m   # shows the plan, asks, then spends
+laststand                                       # free: how much of your Claude plan is used, and what fits that
+laststand scan                                  # free: what could be done here
+laststand plan -b 2M -g "tests and bug fixes"   # free without --smart: what 2M tokens would buy
+laststand run  -b 2M -g "tests and bug fixes" --deadline 2h   # shows the plan, asks, then spends
 ```
 
-This is a real run with a budget of five cents, on a small demo project with a few bugs planted in it
-(shortened):
+The plan names the command that will run your tests, such as `npm test` or `python -m pytest`. If it is not the right
+one, or if laststand has found none, add `--test "make check"`.
+
+This is a real run with a budget of five cents and three minutes, on a small demo project with a few bugs
+planted in it (shortened):
 
 ```text
-$ laststand run -b '$0.05' -g "tests and bug fixes" --models haiku --deadline 6m
-budget $0.050 | mode burn | reserve 5% | goal: tests and bug fixes
+$ laststand run -b '$0.05' --models haiku --deadline 3m
+plan: 12 of 12 jobs, for $0.032 of the $0.048 that it may spend (68%), in about 2 min with up to 4 at a time
+budget: $0.050, 5% of it in reserve, mode burn, done in 3 min at most
 paid by: your Claude plan
-dollar figures are estimates at API list prices; a Claude plan is not billed per token
-
- #  job                                            model    est tok   est $  value     value/$
- 1  Bug hunt in bookshop/orders.py                 haiku       7.7k   0.002    121     63000.0
- 2  Write tests for bookshop/orders.py             haiku      11.8k   0.003    115     39050.8
- 3  Write tests for bookshop/stock.py              haiku      11.4k   0.003     94     32868.9
     ...
-Spend up to $0.048 now, paid by your Claude plan? [y/N] y
-
-> [1] Bug hunt in bookshop/orders.py  (haiku, est 7.7k tok, $0.050 left)
-  ok (committed): 12.1k tok, $0.002, 12s
-> [2] Write tests for bookshop/orders.py  (haiku, est 18.5k tok, $0.048 left)
-  ok (committed): 21.7k tok, $0.006, 29s
+1. Bug hunt in bookshop/orders.py (haiku, 7.7k tokens, $0.002)
+2. Add CI workflow (haiku, 6.2k tokens, $0.002)
+3. Write tests for bookshop/stock.py (haiku, 11.4k tokens, $0.003)
     ...
-done: 11/11 jobs ok | spent $0.045 of $0.050 (90%) | nothing left that fits the remaining budget
-changes on branch laststand/20261228-020637  (git diff HEAD...laststand/20261228-020637)
+12. Review the commits of this run (haiku, 29.6k tokens, $0.007)
+
+After each job the rest is planned again with the real spend: jobs can move, be skipped or change model.
+A job that is not listed here never runs.
+tests: python -m pytest (first on your last commit, then on the work of each job. Only what passes lands), going by
+  | tests/test_orders.py
+note: only 68% of the budget has work to go to. Add jobs with --task / --write-task, or let --smart propose some
+
+Spend up to $0.048 now, paid by your Claude plan, and run `python -m pytest` on what the jobs write? [y/N] y
+
+first the tests, on a copy of your last commit: python -m pytest
+they pass, in 0 s, and fail once the code is broken. So they can judge the jobs
+[1] starts: Bug hunt in bookshop/orders.py (haiku, about 7.7k tokens, $0.050 left)
+[2] starts: Add CI workflow (haiku, about 6.2k tokens, $0.050 left)
+    ...
+  [1] now the tests, with its work and all that has landed before
+  [1] ok (committed, tests pass): 16.9k tokens, $0.004, 15 s
+    ...
+[11] starts: Review the commits of this run (haiku, about 33.4k tokens, $0.016 left)
+  [11] ok: 25.3k tokens, $0.007, 35 s
+    ...
+done: 4 verified, 2 unverified, 0 parked, 4 reports, 2 without a change
+spent: $0.042 of $0.050 (85%)
+ended: all jobs done
+changes: on branch laststand/20261229-022405, to see with: git diff HEAD...laststand/20261229-022405
+    ...
 ```
 
-Four minutes later the branch held eight commits: 95 tests, all passing, fixes for every planted bug, a
-README and a CI workflow. Two more jobs wrote a security audit and a code review.
+It took 131 seconds, and brought six commits: four bugs fixed, 43 new tests, a README and a CI workflow. No test looks
+at those last two, so they count as unverified. The review at the end says which commits to look at first. The new
+README, for example, contradicts what another job has changed meanwhile.
+
+**You still have to look yourself.** A comment in the demo promises a discount from 5 copies on, but the code only gives
+it from 6. No job has noticed. One of the new tests even takes it for granted, and as it passes, it counts as verified.
+
+Before there was a check with the tests, not every run ended that well. In one, a job fixed a bug that the new tests of
+a second job had taken for granted. Both were reported as ok, and 1 of 81 tests failed on the branch. Now the later of
+the two is parked: it stays off the branch, and you get its changes as a patch, with the name of the test that failed.
 
 | You want to | Run |
 |---|---|
+| See how much is left, and until when | `laststand` |
 | Use up what is about to expire | `laststand run -b 2M --deadline 2h` |
 | Make the last of a budget count | `laststand run -b 300k --mode conserve -g "release on Friday"` |
-| Get a question answered | `laststand run -b 300k -t "Compare three ways to rate limit our API"` |
-| Get your own change made | `laststand run -b 500k -w "Port the config loader to TOML"` |
+| Get a question answered | `laststand run -b 300k --deadline 1h -t "Compare three ways to rate limit our API"` |
+| Get your own change made | `laststand run -b 500k --deadline 1h -w "Port the config loader to TOML"` |
 | Try everything without spending | `laststand run -b 2M --executor mock -y` |
+
+You can run it again whenever there is something left to use up. It does not buy the same twice: what it has done is not
+offered again before the code has changed, nor while its work waits for your review. And it learns from you. Kinds of
+jobs whose work you merge are worth more next time, and those whose work you throw away are worth less.
 
 ## Options
 
 | Option | Meaning |
 |---|---|
-| `-b`, `--budget` | `2M` or `500k` are tokens, `'$5'` or `5usd` are dollars. Quote the `$`, or your shell replaces it. |
+| `-b`, `--budget` | `2M` or `500k` are tokens. For dollars use `'$5'`, `'5$'` or `5usd`. Quote amounts containing `$` or spaces. |
 | `-g`, `--goal` | What a good outcome looks like, in a few English words. Jobs that match are worth up to 3 times more. |
-| `--mode burn` | The default, for a budget that expires: use all but 5% of it. |
+| `--mode burn` | The default, for a budget that expires: use all but 5% of it. Needs `--deadline`. |
+| `--mode night` | The same while you sleep: keep 10%, run two jobs at a time, and be done after 7 hours. |
 | `--mode conserve` | For a budget that runs low: keep 20%, and buy only the jobs and models with above-median value for their cost. |
 | `-t`, `--task` | One more job that writes a report. Repeatable. |
 | `-w`, `--write-task` | One more job that may edit the repository. Repeatable. |
+| `--test` | The command that runs your tests, such as `'npm test'`. Default: laststand looks for it, and the plan says what it has found. It runs in a copy of the repository: first on your last commit, then on the work of each job. Only what passes lands. [Read this first](#safety) if you do not trust the repository. |
+| `--no-test` | Go without tests. Nothing checks what the jobs change then. |
+| `--max-commits` | How many commits a run may make, because somebody has to review them. Default: 15. With `0` there are only reports. The rest of the budget goes to better models and to reports. Jobs from `--write-task` always run, but they count. |
+| `--exclude` | Files that no job may change, such as `'*.lock'`, written as in a `.gitignore`. Work that touches one of them does not land. Repeatable. |
+| `--only`, `--skip` | Offer only these kinds of jobs, or all but these: `tests,todo`. A single job goes by the id that `scan` prints. |
+| `--focus` | Only offer jobs about these files, such as `'src/api/'`, written as in a `.gitignore`. What the jobs may change is not limited by it: the tests for a file can be somewhere else. Repeatable. |
+| `--again` | Offer all jobs, also those that were done before, or whose work waits for your review. |
+| `--why` | With `plan`: say what the value and the size of each job come from. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |
-| `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. |
-| `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. |
-| `--task-timeout` | Stop a single job after this long. Default: `15m`. |
+| `--smart` | A cheap model scores every job against your goal and may propose more. Costs at most 3% of the budget (or $0.05 if that is more), and never more than a quarter of it. `--no-smart` is for those who have it in their settings. |
+| `-j`, `--jobs` | How many jobs may run at a time. Default: 4 in burn mode, 1 in conserve mode, where each job is planned with the real cost of the one before. |
+| `--deadline` | Be done after this long (`45m`, `2h`). No job starts that would probably need longer, and one that still runs is stopped. Burn mode does not start without one: it [spends all it can](#who-pays), so it has to know until when. |
+| `--task-timeout` | Stop a single job after this long, and the first run of your tests as well. Default: `15m`. |
 | `--executor mock` | Go through the whole run with invented results. Spends nothing, and changes nothing in the repository. |
-| `-y`, `--yes` | Do not ask before spending. |
+| `--after-run` | A command to run when the run is over, such as one that [tells your phone](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md#when-a-run-is-over). |
+| `--json` | One [JSON document](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md#for-programs---json) on stdout, for a program. What is for people goes to stderr. |
+| `--no-config` | Read none of the two files below. |
+| `-y`, `--yes` | Do not ask before spending. If the repository has tests, this needs `--test` or `--no-test` as well: a command that laststand has found by itself only runs once somebody has seen it. The same goes for what the `laststand.toml` of a repository [asks for](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#what-a-repository-can-only-ask-for): agree to that once without `--yes`. |
+
+**You need not type them each time.** `laststand.toml` in a repository says what is worth doing there, for everybody
+who works on it:
+
+```toml
+[settings]
+exclude = ["*.lock", "/docs/api/", "migrations/"]  # no job may change these
+skip = ["ci"]
+```
+
+`~/.laststand/config.toml` is for you, in all repositories. It can also set what you spend, add models, and give a name
+to a set of options: `laststand run --mode friday`. A repository has no say in these.
+[Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md) lists all of them, and `laststand init`
+writes a `laststand.toml` to begin with.
+
+**Bring your own kinds of jobs.** All that a pattern or a command can list can be a job. This makes one of each file in
+which ruff has found something:
+
+```toml
+[job.lint-fix]
+each = "ruff check -q --output-format concise . | cut -d: -f1 | sort -u"
+title = "Fix lint findings in {1}"
+prompt = "Fix every ruff finding in `{1}`. Do not change behaviour."
+write = true
+```
+
+They are priced, chosen, tested and reviewed like all others. If they come with a repository, laststand shows them to
+you, and asks before they count.
+[Your own kinds of jobs](https://github.com/d3vn0mi/laststand/blob/main/docs/jobs.md) has all keys, and examples to
+copy.
 
 Exit codes: `0` the run delivered something, `1` it delivered nothing or an outage, a limit or a crash
-stopped it, `2` it did not start, `130` you interrupted it.
+stopped it, `2` it did not start, for example because your tests fail already or a limit is reached, `130` you
+interrupted it. [In scripts](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md) says more about them, and
+about JSON.
 
 ## How it decides
 
 1. **Scan.** It reads the repository on your machine, without a model: file sizes, how often files
-   change, TODO markers, source files without tests, a missing README or CI, dependency manifests. Rust files with a conventional
-   `#[cfg(test)]` attribute are treated as already tested by this heuristic.
+   change, TODO markers, source files without tests, a missing README or CI, dependency manifests.
+   Rust files with a `#[cfg(test)]` attribute count as tested.
 2. **Build jobs.** Write tests, resolve TODOs, hunt bugs, simplify, write the README or a CI workflow,
-   audit security and dependencies, review recent changes, map the architecture, and your own jobs.
+   audit security and dependencies, review recent changes, map the architecture, and what you have added yourself.
+   What earlier runs have done is left out.
 3. **Price them.** The cost of a job comes from the size of what it works on. What it is worth comes from
-   its kind, from what the scan found, and from your goal. A weaker model is cheaper and worth less.
+   its kind, from what the scan found, from your goal, and from what has become of such jobs here so far.
+   A weaker model is cheaper and worth less.
 4. **Optimise.** It solves a knapsack problem: at most one model per job, the highest total worth, a
    total cost that fits the budget.
-5. **Run and plan again.** The best value for its cost goes first. After each job it corrects its
-   estimates with the real spend, and optimises again for what is left.
-6. **Learn.** Real costs are kept in `~/.laststand/history.jsonl` and correct the next plan.
+5. **Run and plan again.** The best value for its cost goes first, and jobs that cannot get in each other's
+   way run side by side. After each job it corrects its estimates with the real spend, and optimises again
+   for what is left.
+6. **Test.** Your tests run on the work of each editing job, together with all that has landed
+   before. What passes lands on the branch, and the report says whether your tests look at the code that has
+   changed at all. The rest is parked as a patch.
+7. **Review.** The last job reads all commits of the run, and says which ones to keep, to look at or to drop.
+8. **Learn.** The next plan is corrected by the real costs, and by whether you have kept the work.
 
-[How it works](docs/how-it-works.md) has the numbers and formulas, and [Decisions](docs/decisions.md) says
-why it is built this way.
+[How it works](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md) has the numbers
+and formulas, and [Decisions](https://github.com/d3vn0mi/laststand/blob/main/docs/decisions.md)
+says why it is built this way.
 
 ## Safety
 
 Jobs run unattended, so what they can reach is limited:
 
 - **No shell.** A job can read and search files, and an editing job can change them. It cannot run
-  commands, so it cannot run your tests either.
+  commands, not even your tests: laststand does that, if you say so.
 - **Nothing outside its copy of the repository.** Reads and writes elsewhere are refused, and so are
   changes to `.git` and `.claude`.
 - **No secret files.** `.env*`, `*.pem` and `*.key` are never read, nor included in the diff that a review
@@ -146,15 +237,26 @@ Jobs run unattended, so what they can reach is limited:
 - **Nothing of the repository's own runs.** Its Claude Code hooks, plugins and MCP servers are not
   started, and neither are its git hooks and the diff tools that its git settings name.
 
-Your own work is out of reach:
+**Your tests are the exception.** They run the code of the repository and what a model has just written, with your
+rights and your network, as if you had tried out a stranger's pull request. So laststand only ever runs the command that
+the plan names, and only after you have said yes. It works in a copy, and variables that look like secrets are kept from
+it. That helps against accidents. It is no sandbox: code that means harm can read your files and send them away. If you
+would not run such a pull request on your machine, use `--no-test`, or a command that
+[starts a container](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+
+The only other commands are those that list the targets of your own kinds of jobs. They run for `scan` and `plan` as
+well. One that stands in your `config.toml` runs in every repository, so in a stranger's add `--no-config`.
+
+Your own work is out of reach of the jobs:
 
 - **Your checkout is never touched.** Jobs work in a git worktree in `~/.laststand`, made from your last
   commit. Your files, index, stash and branch stay exactly as they are, so you can go on working during a run.
 - **All edits are commits on `laststand/<timestamp>`.** They skip your git hooks and commit signing, so run
   your own checks before you merge.
 - **Failed work is set aside, not lost.** What a failed or interrupted job changed is saved as a patch next
-  to the report, and files that git does not take are copied there. Ctrl-C ends a run just as cleanly, and so
-  does closing the terminal on Linux and macOS.
+  to the report, and files that git does not take are copied there. The same goes for work that fails your tests,
+  or that has changed lines which another job has changed meanwhile. Ctrl-C ends a run just as cleanly, and so does
+  closing the terminal on Linux and macOS.
 - **Without git, nothing is edited.** Outside a repository, or before its first commit, only jobs that write
   reports run.
 
@@ -166,11 +268,12 @@ And your budget has a limit that holds:
 - **An outage, a usage limit or a rejected login stops the run**, and so does paid usage beyond your plan.
 - **What a model proposes, you read first.** Jobs that `--smart` adds are shown with their full prompt.
 
-What it does not do: it cannot tell you that a change is right. Read the branch before you merge it, and
-before you push it. A CI workflow that a job has changed may run as soon as it is on GitHub, with the
-rights of your repository.
+What it does not do: it cannot tell you that a change is right. Tests only notice what they check, and a job can
+change those too. Read the branch before you merge it, and before you push it. A CI workflow that a job has changed
+may run as soon as it is on GitHub, with the rights of your repository.
 
-[SECURITY.md](SECURITY.md) lists what counts as a vulnerability, and how to report one.
+[SECURITY.md](https://github.com/d3vn0mi/laststand/blob/main/SECURITY.md) lists what counts as a
+vulnerability, and how to report one.
 
 ## Who pays
 
@@ -178,9 +281,30 @@ The plan and the question name who pays, because it may not be what you expect: 
 `ANTHROPIC_API_KEY` set, Claude Code bills that API account, and the plan that is about to expire stays
 untouched. `unset ANTHROPIC_API_KEY` to use your plan.
 
+Without a command, laststand shows how much of your plan is used, when that resets, and what fits:
+
+```text
+$ laststand
+paid by: your Claude max plan
+  Current session: 39% used, resets today at 13:20, in 1 h 20 min. If it goes on like this, 47% will be lost then
+  Current week (all models): 81% used, resets tomorrow at 09:00, in 21 h. If it goes on like this, 7% will be lost then
+
+In the folder of a project, this uses some of what would be lost. It shows you the plan first, and asks:
+
+  laststand run -b 2M --mode burn --deadline 79m
+
+Claude does not say how many tokens you have left. So begin small, and look here again afterwards.
+```
+
+The numbers are those of the `/usage` screen in Claude Code, and asking for them is free. A run shows them too, before
+it asks you. It does not begin once a limit is reached, and goes without a model whose own limit is.
+
+**Burn mode needs a deadline**, or it could use up on Tuesday what you need until Sunday. Take the reset, or the time
+when you want to work yourself again. To set one for good, see
+[Modes](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md#modes).
+
 **Turn off paid usage beyond your plan first**, if you never want to pay for any. laststand stops the run as
-soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then. How
-much of your plan's limit is left, laststand cannot tell yet.
+soon as Claude Code reports that it has begun, but the response that crosses the line is paid for by then.
 
 Dollar figures are estimates that Claude Code makes from API list prices. A plan is not billed per token.
 Token budgets count input, output and cache writes in full, and cache reads at 10%. They are measured in tokens
@@ -189,16 +313,16 @@ half as much as Opus, Haiku a fortieth.
 
 ## Limits today
 
-- Jobs run one after the other, so a short deadline leaves budget unused.
 - Jobs see your last commit, and nothing else: no uncommitted changes, no submodules, and no files that git
   ignores, such as installed packages. Only the review job is shown what you have not committed yet.
-- It does not see how much of your plan's limit is left. See [Who pays](#who-pays).
-- Nothing runs your tests on the result.
-- What a job is worth is a rough score to rank jobs, not a measurement.
-- The plan is a wide table, which is hard to use with a screen reader or a narrow terminal. See
-  [Accessibility](docs/accessibility.md).
-
-Each of these has a place on the [roadmap](ROADMAP.md).
+- It sees how many percent of your plan are used, but nobody says how many tokens one is. So it cannot tell what share
+  of your limit a budget is.
+- It knows how the tests of common tools are run, in the folder that you name or in one above it. In a repository with
+  several projects side by side, name the command yourself with `--test`.
+- What a job is worth is a rough score to rank jobs. Only what has become of earlier jobs is measured, so the first
+  plans in a repository are the roughest.
+- Messages are only in English. And nobody who uses a screen reader every day has told us yet how laststand sounds. See
+  [Accessibility](https://github.com/d3vn0mi/laststand/blob/main/docs/accessibility.md).
 
 ## Neighbours
 
@@ -235,13 +359,15 @@ write.
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome, and so are new kinds of jobs. [CONTRIBUTING.md](CONTRIBUTING.md)
-shows how to set up a clone and how to test a change without spending a token. Questions fit in
+Bug reports, ideas and pull requests are welcome, and so are new kinds of jobs.
+[CONTRIBUTING.md](https://github.com/d3vn0mi/laststand/blob/main/CONTRIBUTING.md) shows how to set up a
+clone and how to test a change without spending a token. Questions fit in
 [Discussions](https://github.com/d3vn0mi/laststand/discussions). Everyone who takes part follows the
-[Code of Conduct](CODE_OF_CONDUCT.md).
+[Code of Conduct](https://github.com/d3vn0mi/laststand/blob/main/CODE_OF_CONDUCT.md).
 
 ## Author
 
-laststand is written by **[d3vn0mi](https://github.com/d3vn0mi)** and released under the [MIT licence](LICENSE).
+laststand is written by **[d3vn0mi](https://github.com/d3vn0mi)** and released under the
+[MIT licence](https://github.com/d3vn0mi/laststand/blob/main/LICENSE).
 
 It is an independent project: Anthropic did not make it, and does not endorse or support it.

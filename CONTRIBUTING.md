@@ -24,7 +24,7 @@ The two checks that CI runs, on Linux, macOS and Windows:
 
 ```sh
 ruff check .
-python -m pytest -n auto          # a few seconds
+python -m pytest -n auto          # a minute or two
 ```
 
 ## Try a change without spending
@@ -41,12 +41,24 @@ If your change needs a real run, use a throwaway repository, `--models haiku` an
 ## Where things are
 
 `laststand.py` is one module, read from top to bottom: git, scan, build jobs, learn from history, price and
-optimise, start Claude Code, work in a copy, run the plan, command line. [How it works](docs/how-it-works.md) explains the
-model behind it, and [Decisions](docs/decisions.md) the choices that are easy to question.
+optimise, start Claude Code, work in a copy, run the tests, run the plan, settings, command line.
+[How it works](docs/how-it-works.md) explains the model behind it, and [Decisions](docs/decisions.md) the choices that
+are easy to question.
 
-**A new kind of job** needs an entry in `KINDS`, a prompt in `PROMPTS`, and the rule in `build_tasks` that finds
-its targets. From 0.2 on it will be a few lines of TOML, so an issue with the prompt and the targets is
-enough for now: use the *Job request* form.
+## Share a kind of job
+
+A kind of job is a few lines of TOML, so this is a good first contribution:
+
+1. Write it in your own `~/.laststand/config.toml`, until `laststand scan` shows the jobs that you want. See
+   [Your own kinds of jobs](docs/jobs.md).
+2. Put it into a file of its own in [examples](examples), with a comment that says what it does and what it needs.
+3. Add it to `EXAMPLES` in `tests/test_jobs.py`, with what its command would print and the jobs that come of that. The
+   tests do not need the real program, they have a stand-in.
+4. Add a line to the table in `docs/jobs.md`.
+
+If you only have the idea, use the *Job request* form. That is also the place for a kind that everybody should get
+without asking for it. Those are rare: each needs a table in `CATALOG`, and a rule in `build_tasks` that finds its
+targets.
 
 ## Changes
 
@@ -67,9 +79,9 @@ The maintainer reviews and merges every change. Pull requests are squash-merged,
 ## Releases
 
 For the maintainer: set `VERSION` in `laststand.py`, move the *Unreleased* notes in `CHANGELOG.md` under the
-new version and date, update `CITATION.cff` and the install commands in the README, and push a tag such as
-`v0.2.0`. The release workflow runs the full CI, checks that the tag, the code and the changelog agree, and
-publishes the GitHub release, and the package on PyPI.
+new version and date, update `CITATION.cff`, and push a tag such as `v0.2.0`. The release workflow runs the full
+CI, checks that the tag, the code and the changelog agree, and publishes the package on PyPI, then the GitHub
+release.
 
 ## Licence
 

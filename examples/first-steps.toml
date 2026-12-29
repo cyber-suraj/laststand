@@ -1,0 +1,10 @@
+# One report about the whole repository.
+
+[job.first-steps]
+title = "Write a guide for new contributors"
+prompt = """
+Write a guide for somebody who wants to make a first change here: how the code is divided, where to start reading, how
+to run it and its tests, and three small improvements that would suit a beginner, each with the files it is about.
+"""
+value = 35
+words = ["contributor", "newcomer", "onboarding"]

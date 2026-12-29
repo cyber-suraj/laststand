@@ -1,8 +1,10 @@
 """What the test files share: a sandbox, sample repositories, and a stand-in for the `claude` CLI."""
 import json
+import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -14,8 +16,10 @@ from laststand import Calibration, Result, build_tasks  # noqa: E402
 REAL_RUN_CLAUDE = laststand.run_claude  # captured at import, before the autouse fixture replaces it
 REAL_CLAUDE_CLI = laststand.claude_cli
 REAL_CLAUDE_COMMAND = laststand.claude_command
+FIND_TESTS = laststand.find_tests
 FAKE_CLAUDE = [sys.executable, str(Path(__file__).with_name("fake_claude.py"))]
 QUIET = dict(say=lambda *_: None)
+UNTESTED = "ok (committed, not tested)"  # the status of work that lands where no tests are named
 
 # What `claude auth status` answers, with invented identity fields.
 IDENTITY = {"email": "someone@example.org", "orgId": "org-1234", "orgName": "Someone's Organization"}
@@ -25,16 +29,18 @@ KEY_LOGIN = {"loggedIn": True, "authMethod": "api_key", "apiProvider": "firstPar
              "apiKeySource": "ANTHROPIC_API_KEY", **IDENTITY}
 
 
-def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)"):
-    """A `claude` that only answers the two free questions; a job must never reach it."""
+def answer_auth(monkeypatch, auth, version="2.1.358 (Claude Code)", usage=""):
+    """A `claude` that only answers the three free questions; a job must never reach it."""
     def cli(args, timeout=30):
-        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth)}
-        return subprocess.CompletedProcess(args, 0, out[tuple(args)], "")
+        out = {("--version",): version, ("auth", "status"): auth if isinstance(auth, str) else json.dumps(auth),
+               ("-p", "/usage"): usage}
+        return subprocess.CompletedProcess(args, 0, out[tuple(args[:2])], "")
     monkeypatch.setattr(laststand, "claude_cli", cli)
 
 
 @pytest.fixture(autouse=True)
 def _isolate(tmp_path, monkeypatch):
+    laststand.start_over()  # without the settings of the test before
     monkeypatch.setattr(laststand, "HOME", tmp_path / "home")
     monkeypatch.setenv("LASTSTAND_HOME", str(tmp_path / "home"))  # for tests that start it as a program
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-gitconfig"))  # not the developer's own settings
@@ -47,10 +53,14 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(laststand, "run_claude", boom)
     monkeypatch.setattr(laststand, "claude_command", boom)  # whatever else a test replaces: this one finds the CLI
     answer_auth(monkeypatch, PLAN_LOGIN)
+    # Or every run would have to name a command for the tests, and a deadline.
+    monkeypatch.setattr(laststand, "find_tests", lambda s: ("", "", ""))
+    monkeypatch.setitem(laststand.BUILT_IN["mode"]["burn"], "deadline", "10h")
     handlers = {sig: signal.getsignal(sig) for sig in laststand.STOP_SIGNALS}
     yield
-    for sig, handler in handlers.items():  # a run ignores signals once it cleans up
+    for sig, handler in handlers.items():  # a run only notes them
         signal.signal(sig, handler)
+    laststand.HURRY.clear()
 
 
 @pytest.fixture
@@ -104,8 +114,20 @@ def fake_claude(monkeypatch, tmp_path):
         monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
         monkeypatch.setattr(laststand, "run_claude", REAL_RUN_CLAUDE)
         monkeypatch.setattr(laststand, "claude_command", lambda: FAKE_CLAUDE)
-        return lambda: json.loads(log.read_text(encoding="utf-8"))
+        return lambda: [e for line in log.read_text("utf-8").splitlines() if "args" in (e := json.loads(line))][-1]
     return behave
+
+
+@pytest.fixture
+def trap(tmp_path):
+    """A shell command that leaves a mark, and a question: has anything run it since the last time?"""
+    mark = tmp_path / "sprung"
+
+    def sprung():
+        hit = mark.exists()
+        mark.unlink(missing_ok=True)
+        return hit
+    return f"echo x > '{mark.as_posix()}'", sprung
 
 
 def clean(root):
@@ -131,6 +153,34 @@ def writer_stub(prompt, cwd, model, write, max_usd, timeout, **_):
     if write:
         (Path(cwd) / "w.py").write_text("x = 1\n")
     return Result(True, tokens=40_000, usd=0.2, text="t")
+
+
+def until(condition):
+    """Wait for something that another thread or process does, but not until it would happen by itself: whatever hangs
+    in a test does so for 60 seconds."""
+    end = time.monotonic() + 30
+    while not condition():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+def gone(pid):
+    """Whether this process has ended. In a container, there can be nobody who clears away what is left of it."""
+    try:
+        if Path("/proc/self").exists():
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2][0] == "Z"
+        os.kill(pid, 0)
+    except (ProcessLookupError, FileNotFoundError):
+        return True
+
+
+def ctrl_c(live):
+    """What a session goes through when the user presses Ctrl-C. This one cannot say any more what it has used."""
+    signal.raise_signal(signal.SIGINT)
+    assert until(lambda: live.stopped)
+    return Result(False, error=live.stopped, known=False)
 
 
 def patch_of(run, job):
@@ -181,3 +231,22 @@ def picture(root):
 def only_checkout(root):
     """True when no working copy of laststand's is left."""
     return len(sh(root, "worktree", "list").splitlines()) == 1 and not list(laststand.state_dir(root).glob("work/*"))
+
+
+def does(monkeypatch, *results):
+    """What the sessions of a run bring, one after the other. The last one goes on for ever."""
+    left = list(results)
+
+    def session(prompt, cwd, model, edits, *_, **__):
+        r = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(r, BaseException):
+            raise r
+        if edits:
+            write(cwd, f"src/new{len(left)}.py")
+        return r
+    monkeypatch.setattr(laststand, "run_claude", session)
+
+
+# A run with a single job, and what that brings
+ONE = ["--max-commits", "0", "--only", "security", "-j", "1", "--models", "haiku"]
+FINE = Result(True, 21_000, 0.0123, "fine")

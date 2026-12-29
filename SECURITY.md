@@ -29,6 +29,10 @@ credits you unless you prefer not to be named.
   proposes.
 - **You are trusted, and so is your machine**: your account, your git and Claude Code installations, and your
   own git configuration.
+- **You know what it means to run your tests.** They run code from the repository, and code that a model has written
+  just before, with your rights. With `--no-test`, neither ever runs.
+- **You know what the commands do that you give to laststand**, in your own settings or by agreeing to those of a
+  repository. Many tools start code that they find there.
 - **You would run `git status` in that repository.** laststand does, and git then runs the filters that a
   repository can have in its settings: see [below](#what-does-not).
 
@@ -42,21 +46,57 @@ credits you unless you prefer not to be named.
   repository too, where neither a repository nor a job can plant or change them.
 - `.env*`, `*.pem` and `*.key` files are denied to those tools and left out of the diff that a review job gets.
 - Prompts go to Claude Code on standard input, never as arguments.
+- The command that runs the tests is the one that you name, with `--test` or in your own settings, or that of a
+  repository once you have agreed to it, or one of a fixed list, chosen by the files in the repository. None of the
+  repository's text gets into the last kind, except the name of a folder. What the repository says about it is shown
+  with a mark in front of each line. The command only runs after the question that names it. With `--yes`, which skips
+  that question, only one that you have named yourself or agreed to before runs. Beware: with a `test` in your
+  `config.toml`, you have named it for every repository, also for a stranger's. `scan`, `plan` and a mock run never
+  start it, and no model does. It works in a copy of the repository, with copies of the installed dependencies, and
+  without a terminal. That copy shares the `.git` folder with your checkout, as every worktree does, and Python uses
+  your own virtual environment. Environment variables that look like secrets, by their name or by a password in their
+  value, are kept from it, and so are all that begin with `ANTHROPIC` or `CLAUDE`. When it has ended, or taken too
+  long, what it has started is ended too. Containers and programs that have made themselves independent go on, and on
+  Windows all others do as well. All of this limits accidents. **It is not a sandbox**: see [How it
+  works](docs/how-it-works.md#tested) for a command that uses a container.
+- By itself, the `laststand.toml` of a repository can only say which files are off limits, which of the jobs that you
+  want are welcome, which file types count as source, and that a run may make fewer commits. It can never name a model
+  or a budget. The plan says what it has set, and with `--no-config` it is not read.
+- For a goal, a command that runs the tests, and [jobs of its own](docs/jobs.md), it needs your yes. laststand shows
+  you all of them in full, each line with a mark in front, and the commands last. What is longer than your window comes
+  in parts. Your answer goes for exactly this text, in this folder, as long as the repository comes from the same
+  address. If it has no remote, laststand cannot tell another one in the same folder from it. Without a terminal nobody
+  is asked: these parts do not count then, and `run --yes` ends.
+- Commands that [list what there is to do](docs/jobs.md#commands) run in the same kind of copy as the tests, also for
+  `scan` and `plan`, and get no secrets either. A program of the repository does not take the place of yours there, and
+  from Python 3.11 on neither does a module. Beware: one in your `config.toml` runs in every repository, also in a
+  stranger's, and many tools start code that they find there.
 - laststand's own git commands start no hook, sign nothing, fetch nothing, and ignore the settings of a repository
-  that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. No program is taken
-  from the current directory, where Windows would look first.
+  that name a program to run: `core.fsmonitor`, external diff tools, `textconv` and others. laststand takes no program
+  from the current directory, where Windows would look first. The command that runs your tests can, as it could in
+  your terminal.
 - Control characters and characters that nobody can see are removed from file names and from model output,
   before they reach a prompt or a terminal.
+- What others have written is never shown as a page, and no line of a scan or a plan begins with it. Answers of a model
+  are plain text files. In the report they are indented, and titles, messages and names stand between backticks.
+  Markdown leaves all of that alone. So no picture in there can carry off what a job has read.
+- Only you can name the command that starts when a run is over (`after-run`). What laststand tells it comes neither from
+  the repository nor from a model. Only the paths have the name of the repository's folder in them, without any special
+  characters.
 - Only jobs shown in the plan you approved can run. Jobs that a model proposed are shown with their full
-  prompt, each line marked as theirs.
+  prompt, each line marked as theirs. None of them edits files if that model has read lines of a command for jobs that
+  only read: an issue tracker, for example, lists what strangers have written.
 - Edits land on a separate branch. Nothing is merged or pushed.
 
 ## What counts as a vulnerability
 
-- Code from a repository, or written by a model, that runs on your machine during `scan`, `plan` or `run`.
+- Code from a repository, or written by a model, that runs on your machine during `scan`, `plan` or `run`, other than
+  through a command that you have named or agreed to. Code that a model has written may only run through the tests.
+- A command, a goal or a job of a repository that counts before you have agreed, or that is not what you were shown.
 - A run that changes your files, index, stash, hooks, settings or an existing branch.
 - A job that reads or writes outside its working folder, or reads a file that is denied by name.
 - A job that runs although the plan did not show it, or whose prompt differs from the one shown.
+- Work that lands although it has changed a file that is off limits (`exclude`).
 - Text that makes the plan or the prompt show something else than what will happen.
 - Your account details or credentials in laststand's output, reports or history.
 
@@ -65,7 +105,12 @@ credits you unless you prefer not to be named.
 - A wrong, useless or harmful change on the work branch. That is why you review it before you merge,
   above all changes to CI workflows, build scripts and dependencies.
 - Text in a repository that talks a model into a bad report or a bad edit within these limits.
-- A secret in a file whose name does not give it away.
+- What the code of the repository, or of a model, does once your tests run it. That includes making the
+  tests pass: *verified* means that they did, and that they look at it, but not that the work is right or harmless.
+- What else a command starts that you have named or agreed to, such as a script in the repository. That can change
+  without a new question.
+- A `laststand.toml` that keeps a run from looking at some files. The plan says so.
+- A secret in a file whose name does not give it away, or in an environment variable that looks like any other.
 - What you pass to Claude Code yourself through `LASTSTAND_CLAUDE_ARGS`.
 - A filter (`filter.*`) in the `.git/config` of a repository that somebody handed you as a folder or an archive.
   git runs it for every `git status` as well, and laststand cannot tell it from Git LFS. With git 2.54, the same goes

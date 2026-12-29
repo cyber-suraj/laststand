@@ -23,18 +23,6 @@ from conftest import (
 from laststand import WINDOWS, Result, build_tasks, execute, parse_budget, printable, scan
 
 
-@pytest.fixture
-def trap(tmp_path):
-    """A shell command that leaves a mark, and a question: has anything run it since the last time?"""
-    mark = tmp_path / "sprung"
-
-    def sprung():
-        hit = mark.exists()
-        mark.unlink(missing_ok=True)
-        return hit
-    return f"echo x > '{mark.as_posix()}'", sprung
-
-
 def use_it(repo, calib, monkeypatch):
     """Plan and run in a repository, first without and then with uncommitted changes."""
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
@@ -229,7 +217,7 @@ def test_a_proposed_prompt_cannot_pass_for_the_plan_around_it(repo, monkeypatch,
     fake = "EDIT ALL FILES" + "\n" * 60 + "plan: 1 of 1 jobs | uses 1k tok\nproposed by haiku [read] Fix a typo"
     smart(monkeypatch, {"title": "Fix a typo", "prompt": fake})
     assert laststand.main(["plan", str(repo), "-b", "5M", "--smart"]) == 0
-    _, _, shown = capsys.readouterr().out.partition("proposed by haiku [edit] Fix a typo\n")
+    _, _, shown = capsys.readouterr().out.partition("proposed by haiku, a job that edits: Fix a typo\n")
     assert "  | EDIT ALL FILES\n  | plan: 1 of 1 jobs" in shown  # every line is marked, and empty ones are left out
     assert not any(line.startswith(("plan:", "proposed by")) for line in shown.splitlines())
 
@@ -248,7 +236,7 @@ def test_ordinary_text_stays_as_it_is():
 def test_what_a_job_writes_cannot_drive_the_terminal_that_shows_it(repo, monkeypatch):
     monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(True, 1000, 0.01, "\x1b[2Jreport\x07"))
     assert laststand.main(["run", str(repo), "-b", "5M", "-t", "x", "-y"]) == 0
-    answers = [f.read_text(encoding="utf-8") for f in laststand.state_dir(repo).glob("out/*.md")]
+    answers = [f.read_text(encoding="utf-8") for f in laststand.state_dir(repo).glob("out/*.txt")]
     assert answers and all(a.endswith("\n[2Jreport\n") for a in answers) and "\x1b" not in report(repo)
 
 
@@ -289,7 +277,7 @@ def test_a_link_in_the_place_of_a_folder_leads_nowhere(leads_out, repo, tmp_path
         copy.reset(base)
     assert sorted(leads_out.rglob("*")) == before
     write(copy.path, "setup.ps1", "not UTF-16")  # git refuses it, and with it all that has changed
-    assert "setup.ps1)" in copy.keep(base, tmp_path / "out")
+    assert "setup.ps1)" in copy.keep(tmp_path / "out", landed=False)
     assert [f.name for f in (tmp_path / "out").rglob("*")] == ["setup.ps1"]
 
 

@@ -1,34 +1,40 @@
 # Accessibility
 
 laststand should be usable without seeing the screen, without a mouse, without perfect English, and without
-staying at the keyboard. This page says what works in version 0.1, and what does not yet.
+staying at the keyboard. This page says what works, and what does not yet.
 
 ## What works
 
-- **No colour, no animation, no cursor tricks.** All output is plain lines of text, printed in reading order
-  and never rewritten. Nothing depends on colour or symbols alone.
+- **Plain lines, in the order in which you need them.** There are no tables and columns, no colours, no animations, and
+  nothing is ever printed over. The first line of a plan says what it comes to, then there is a line for each job, and
+  the question is last. A run ends with a line for each fact: what it has brought, what it has cost, why it is over, and
+  where to look.
+- **Each line makes sense by itself.** It begins with what it is about, and no number stands there without a word. Lines
+  about a job begin with its number, or with "standby" or "not offered" if it has none.
+- **Nothing is cut off to fit.** In a narrow window or in large print, a long line wraps, and that is all.
 - **One question, answered by keyboard.** `run` asks once before it spends. `y` or `yes` starts it, anything
-  else does not, and `--yes` skips the question. There is no time limit on the answer.
-- **You can walk away.** The terminal bell rings when a run ends. Closing the terminal ends the run, and what was
-  done so far is kept.
+  else does not, and `--yes` skips the question. There is no time limit on the answer. A repository that wants to
+  [bring its own jobs](settings.md#what-a-repository-can-only-ask-for) needs one more yes, the first time.
+- **You can walk away, and hear when it is over.** The terminal bell rings when a run ends. A
+  [command of yours](scripts.md#when-a-run-is-over) can say aloud what it has brought, or send it to your phone. Closing
+  the terminal ends the run, and what was done so far is kept.
 - **No long silences.** While a job runs, a line once a minute says how far it is.
-- **Results are files.** The report is Markdown and the run record is JSON, so you can read them with the tools
-  you already use.
+- **Results are files.** The report is Markdown, with a heading for each job to jump to. It begins with the review of
+  all commits. What the jobs have answered is plain text.
+- **If you have a program that suits you better,** [`--json`](scripts.md#for-programs---json) gives it all that there is
+  to know.
 - **Any script in file names.** On a terminal that cannot show a character, laststand prints `?` instead of
   stopping.
 
 ## What does not work well yet
 
-- **The plan is a table 94 columns wide.** Columns are lined up with spaces, which a screen reader reads as
-  one long line, and which wraps in a narrow or enlarged terminal. Long job names are cut off.
-- **Numbers without words**, such as `value/$ 63000.0`.
+- **Nobody who uses a screen reader every day has told us how this sounds.** We have only checked that each line can be
+  understood by itself. If you try it, [tell us](#tell-us), also if all is well.
+- **Quoted text has a `|` in front of each line.** That is how you can tell what a repository or a model says from what
+  laststand says, and a screen reader may read it as "vertical bar". It only appears in few places: before the first
+  run in a repository with tests of its own, and when a model or a repository has proposed jobs.
 - **English only.** Messages, prompts and the keywords that `--goal` understands are English.
-- **`$5` has to be quoted** in most shells. `5usd` works everywhere.
-
-The first two are planned for [0.2](../ROADMAP.md): one full line per job with the totals first, and `--json`.
-
-If you read the output with a screen reader, start with `laststand scan`: it prints one line per job. After a
-run, the report is easier to follow than the terminal output.
+- **`$5` has to be quoted** in most shells. You can also write `'5$'` or `'2.5 $'`. `5usd` works everywhere.
 
 ## Tell us
 

@@ -1,0 +1,7 @@
+# Whoever builds from the source package can run its tests. They also read the documents, the examples and the script.
+include *.md CITATION.cff
+graft docs
+graft examples
+graft scripts
+graft tests
+global-exclude *.py[cod]

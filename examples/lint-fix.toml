@@ -1,0 +1,9 @@
+# One job for each file with findings of ruff. The job cannot run ruff itself, so it gets all that ruff has said about
+# the file. Needs ruff, and awk: on Windows, that takes Git Bash or something like it on the PATH.
+
+[job.lint-fix]
+each = "ruff check -q --output-format concise . | awk -F: '{said[$1] = said[$1] $0 \"; \"} END {for (file in said) print file \"\\t\" said[file]}'"
+title = "Fix lint findings in {1}"
+prompt = "Fix these findings of ruff in `{1}`, without changing what the code does: {2}"
+write = true
+value = 50

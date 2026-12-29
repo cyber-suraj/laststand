@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 import laststand
-from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, answer_auth,
-                      clean, make_files, patch_of, records, report, sh, todo_jobs, writer_stub)
+from conftest import (IDENTITY, KEY_LOGIN, PLAN_LOGIN, QUIET, REAL_CLAUDE_CLI, REAL_CLAUDE_COMMAND, UNTESTED,
+                      answer_auth, clean, kept_files, make_files, patch_of, records, report, sh, todo_jobs,
+                      writer_stub)
 from laststand import (Budget, Calibration, Option, Result, Task, billable, build_tasks, execute,
                        goal_affinity, knapsack, parse_budget, parse_duration, price, read_result, scan)
 
@@ -28,13 +29,16 @@ SAMPLE_TOKENS = 2 + 4 + 37509 + 11491 // 10
 @pytest.mark.parametrize("text,unit,total", [
     ("2M", "tokens", 2e6), ("500k", "tokens", 5e5), ("$5", "usd", 5.0), ("5usd", "usd", 5.0),
     ("1_500_000", "tokens", 1.5e6), ("1,500,000 tokens", "tokens", 1.5e6), (" $2.50 ", "usd", 2.5),
+    ("5$", "usd", 5.0), ("2.5$", "usd", 2.5), ("2.5 $", "usd", 2.5), ("1,250.50$", "usd", 1250.5),
 ])
 def test_parse_budget_ok(text, unit, total):
     b = parse_budget(text)
     assert (b.unit, b.total, b.spent) == (unit, total, 0.0)
 
 
-@pytest.mark.parametrize("text", ["garbage", "", "0", "$0", "-5", "5 euros", "k"])
+@pytest.mark.parametrize("text", [
+    "garbage", "", "0", "$0", "-5", "5 euros", "k", "$5$", "2,50$", "5$$", "5usd$", "0$",
+])
 def test_parse_budget_rejects(text):
     with pytest.raises(ValueError):
         parse_budget(text)
@@ -211,22 +215,23 @@ def test_a_conserve_run_is_frugal_from_the_command_line(repo, capsys):
     assert conserve["spent"] < burn["spent"] / 20 and 0 < len(conserve["jobs"]) < len(burn["jobs"])
 
 
-@pytest.mark.parametrize("budget", ["500", "1k", "$0.01"])
+@pytest.mark.parametrize("budget", ["1k", "2k", "$0.01"])
 def test_only_jobs_shown_in_the_plan_ever_run(repo, capsys, monkeypatch, budget):
     """Jobs turn out ten times cheaper than planned: the money left over may only go to listed jobs."""
     monkeypatch.setattr(laststand, "run_mock",
                         lambda task, opt, share: Result(True, opt.tokens // 10, opt.usd / 10, "t"))
     out, run = run_mock_main(repo, capsys, "-b", budget)
-    planned = out.split("plan:")[0]
-    standby = out.split("standby, only")[1].split("\n\n")[0]
+    planned, _, rest = out.partition("\nThese only run if ")
+    standby = rest.split("\n\n")[0]
     ran = [j["title"] for j in run["jobs"]]
-    assert ran and all(title[:45] in planned or title in standby for title in ran)
+    assert ran and all(title in planned or title in standby for title in ran)
     assert any(title in standby for title in ran)  # and the standby list is what keeps the money working
 
 
 def test_conserve_has_no_standby(repo, capsys):
-    out, run = run_mock_main(repo, capsys, "-b", "150k", "--mode", "conserve")
-    assert "standby, only" not in out and all(j["title"][:45] in out.split("plan:")[0] for j in run["jobs"])
+    out, run = run_mock_main(repo, capsys, "-b", "30k", "--mode", "conserve", "--models", "haiku")
+    assert "left out: " in out  # because the money does not reach that far
+    assert "\nstandby: " not in out and all(j["title"] in out.split("left out: ")[0] for j in run["jobs"])
 
 
 # ------------------------------------------------------------ scan + tasks
@@ -242,12 +247,23 @@ def test_scan_non_git(plain):
     assert s.readme_bytes == 0 and not s.has_ci and s.manifests == []
 
 
+def test_scan_without_git_on_the_machine(repo, monkeypatch):
+    monkeypatch.setattr(laststand, "find_tool", lambda name: None)
+    s = scan(repo)
+    assert not s.is_git and "src/alpha.py" in [f.path for f in s.files]
+
+
 def test_scan_skips_vendored_hidden_and_empty(plain):
     for d in ("node_modules", ".hidden"):
         (plain / d).mkdir()
         (plain / d / "x.py").write_text("x = 1\n")
     (plain / "empty.py").write_text("")
     assert not any(f.path.endswith(("x.py", "empty.py")) for f in scan(plain).files)
+
+
+def test_only_what_the_scan_has_found_goes_into_a_prompt():
+    assert laststand.fill("`{path}` {loc}: {} {x} {{path}} {path!r}", {"path": "{loc}.py", "loc": 7}) == (
+        "`{loc}.py` 7: {} {x} {{loc}.py} {path!r}")
 
 
 def test_build_tasks_kinds_and_untested(plain):
@@ -434,7 +450,7 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
     assert not list(repo.glob("gen_*.py"))
     subjects = sh(repo, "log", "--format=%s", f"main..{r['branch']}").splitlines()
     assert len(subjects) == sum(calls) and all(x.startswith("laststand: ") for x in subjects)
-    assert sum("(committed)" in j["status"] for j in r["jobs"]) == sum(calls)
+    assert sum("(committed" in j["status"] for j in r["jobs"]) == sum(calls)
     assert len(Calibration(path=calib.path).rows) == len(calls)
 
 
@@ -443,9 +459,9 @@ def test_execute_stub_commits_on_branch(repo, calib, monkeypatch):
 def test_main_scan(repo, plain, tmp_path, capsys):
     assert laststand.main(["scan", str(repo)]) == 0
     out = capsys.readouterr().out
-    assert "2 source files, 1 test files" in out and ", git" in out
+    assert ", 2 source files, 1 test file, about " in out and ", with git\n" in out
     assert laststand.main(["scan", str(plain)]) == 0
-    assert "not git" in capsys.readouterr().out
+    assert ", without git\n" in capsys.readouterr().out
     assert laststand.main(["scan", str(tmp_path / "nope")]) == 2
 
 
@@ -457,7 +473,7 @@ def test_main_plan(repo, capsys):
 
 
 def test_main_plan_nothing_fits_or_empty(repo, tmp_path, capsys):
-    assert laststand.main(["plan", str(repo), "-b", "100"]) == 1
+    assert laststand.main(["plan", str(repo), "-b", "$0.0001"]) == 1
     empty = tmp_path / "empty"
     empty.mkdir()
     assert laststand.main(["plan", str(empty), "-b", "2M"]) == 1
@@ -470,15 +486,14 @@ def test_main_bad_inputs(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "1M", "--models", "gpt"]) == 2
     assert laststand.main(["plan", str(repo), "-b", "1M", "--models", ","]) == 2
     assert laststand.main(["run", str(repo), "-b", "1M", "--deadline", "soon", "-y"]) == 2
-    with pytest.raises(SystemExit):
-        laststand.main(["plan", str(repo)])
+    assert laststand.main(["plan", str(repo)]) == 2
 
 
 def test_main_run_mock(repo, capsys):
     assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock", "-y"]) == 0
     out = capsys.readouterr().out
     assert "done:" in out and "report:" in out
-    assert f"report: {laststand.state_dir(repo)}" in out and "stopped because" in report(repo)
+    assert f"report: {laststand.state_dir(repo)}" in out and "\n- ended: `all jobs done`\n" in report(repo)
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main" and clean(repo)
     assert not (laststand.HOME / "history.jsonl").exists()
 
@@ -492,7 +507,7 @@ def test_main_run_requires_confirmation(repo, monkeypatch):
 def test_main_drops_write_jobs_outside_git(plain, capsys):
     assert laststand.main(["run", str(plain), "-b", "1M", "--executor", "mock", "-y", "-w", "edit stuff"]) == 0
     out = capsys.readouterr().out
-    assert "repo-editing jobs dropped: they need a git repository" in out
+    assert " that would edit files: that takes a git repository with at least one commit\n" in out
     [run] = records(plain)
     assert run["jobs"] and not {j["kind"] for j in run["jobs"]} & {"tests", "todo", "bughunt", "docs", "ci"}
     assert "edit stuff" not in [j["title"] for j in run["jobs"]]
@@ -717,7 +732,7 @@ def test_subdirectory_of_a_bigger_repo_commits_and_reports_its_branch(tmp_path, 
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(pkg)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)"
+    assert r["jobs"][0]["status"] == UNTESTED
     assert r["branch"] and r["branch"] in sh(top, "branch", "--list", "laststand*")
     assert sh(top, "rev-parse", "--abbrev-ref", "HEAD") == "main"
     assert (top / "keep.txt").read_text() == "keep\n"
@@ -730,7 +745,7 @@ def test_existing_branch_named_laststand_does_not_crash(repo, calib, monkeypatch
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, [t for t in build_tasks(s) if t.kind == "todo"], parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == "ok (committed)"
+    assert r["branch"].startswith("laststand-") and r["jobs"][0]["status"] == UNTESTED
     assert sh(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
 
 
@@ -769,14 +784,17 @@ def test_file_names_with_control_characters_are_not_targets(plain):
 
 def test_jobs_proposed_by_the_oracle_are_shown_in_full_and_cannot_paint_the_terminal(repo, monkeypatch, capsys):
     prompt = "Step one. " * 60 + "THE END"
+    long = f"Tidy {'src/' * 30}a.py"
     answer = json.dumps({"scores": {}, "extra": [
         {"title": "Tidy \x1b[2Jup", "prompt": "\x1b]0;pwn\x07" + prompt, "write": True, "score": 100,
-         "est_tokens": 40000}]})
+         "est_tokens": 40000},
+        {"title": long, "prompt": "Do it.", "write": False, "score": 90, "est_tokens": 40000}]})
     monkeypatch.setattr(laststand, "run_claude", lambda *a, **k: Result(True, 100, 0.0, answer))
     assert laststand.main(["plan", str(repo), "-b", "2M", "--smart"]) == 0
     out = capsys.readouterr().out
-    assert "proposed by haiku" in out and "[edit]" in out and "THE END" in out
+    assert "\nproposed by haiku, a job that edits: Tidy [2Jup\n" in out and "THE END" in out
     assert "\x1b" not in out and "\x07" not in out
+    assert f": {long[:100]}...\n" in out and long[:101] not in out  # nobody takes a part for the whole
 
 
 # ------------------------------------------------------------ fixes from the second review round
@@ -802,7 +820,7 @@ def test_commits_do_not_go_through_the_repos_hooks_or_signing(repo, calib, monke
     monkeypatch.setattr(laststand, "run_claude", writer_stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)" and r["branch"]
+    assert r["jobs"][0]["status"] == UNTESTED and r["branch"]
     assert not (repo.parent / "hooks-ran").exists()
 
 
@@ -820,11 +838,15 @@ def test_a_job_that_edits_a_tracked_hook_cannot_get_it_executed(repo, calib, mon
     monkeypatch.setattr(laststand, "run_claude", stub)
     s = scan(repo)
     r = execute(s, todo_jobs(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
-    assert r["jobs"][0]["status"] == "ok (committed)" and not (repo.parent / "pwned").exists()
+    assert r["jobs"][0]["status"] == UNTESTED and not (repo.parent / "pwned").exists()
 
 
 def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(repo, calib, monkeypatch):
-    sh(repo, "config", "commit.cleanup", "bogus")  # git commit refuses to run, everything else works
+    (repo / ".gitattributes").write_text("w.py filter=gone\n")  # such as Git LFS, on a machine that does not have it
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-q", "-m", "filter")
+    sh(repo, "config", "filter.gone.clean", "no-such-program")
+    sh(repo, "config", "filter.gone.required", "true")
     calls = []
 
     def stub(prompt, cwd, model, write, max_usd, timeout, **_):
@@ -836,9 +858,9 @@ def test_a_failing_commit_fails_the_job_and_drops_the_remaining_editing_jobs(rep
     s = scan(repo)
     r = execute(s, build_tasks(s), parse_budget("5M"), calib, "", ["opus"], **QUIET)
     assert calls.count(True) == 1 and calls.count(False) >= 1  # report jobs still run
-    failed = [j for j in r["jobs"] if j["status"].startswith("failed: git commit failed")]
-    assert len(failed) == 1 and "cleanup mode bogus" in failed[0]["status"] and "jobs were dropped" in r["stop"]
-    assert "w.py" in patch_of(r, failed[0])
+    failed = [j for j in r["jobs"] if j["status"].startswith("parked: git add failed")]
+    assert len(failed) == 1 and "'gone' failed" in failed[0]["status"] and "jobs were dropped" in r["notes"][0]
+    assert kept_files(r, failed[0]) == {"w.py": "x = 1\n"}
     assert r["branch"] == "" and sh(repo, "symbolic-ref", "HEAD") == "refs/heads/main"
     assert sh(repo, "status", "--porcelain") == ""
 
@@ -920,7 +942,7 @@ def test_an_outage_stops_the_queue_books_nothing_and_exits_nonzero(repo, monkeyp
         calls.append(a)
         return read_result(API_ERRORS[name])
     monkeypatch.setattr(laststand, "run_claude", stub)
-    assert laststand.main(["run", str(repo), "-b", "2M", "-y"]) == 1
+    assert laststand.main(["run", str(repo), "-b", "2M", "-y", "-j", "1"]) == 1
     [run] = records(repo)
     assert len(calls) == 1 and run["spent"] == 0 and len(run["jobs"]) == 1
     assert run["jobs"][0]["title"] not in run["skipped"] and len(run["skipped"]) > 3  # the rest is still to do
@@ -957,11 +979,6 @@ def test_exit_code_says_whether_anything_was_delivered(repo, calib, monkeypatch)
     r = execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)
     assert r["exit"] == 1 and len(r["jobs"]) > 1  # an ordinary failure does not stop the queue
 
-    def interrupt(*a, **k):
-        raise KeyboardInterrupt
-    monkeypatch.setattr(laststand, "run_claude", interrupt)
-    assert execute(s, build_tasks(s), parse_budget("1M"), calib, "", ["opus"], **QUIET)["exit"] == 130
-
 
 # ------------------------------------------------------------ who pays
 
@@ -983,7 +1000,7 @@ def test_plan_says_who_pays_and_never_who_you_are(repo, monkeypatch, capsys, aut
 def test_the_prompt_names_the_payer(repo, monkeypatch):
     asked = []
     answer_auth(monkeypatch, KEY_LOGIN)
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(laststand, "somebody_is_here", lambda: True)
     monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or "n")
     assert laststand.main(["run", str(repo), "-b", "2M"]) == 1
     assert "an API account" in asked[0] and "[y/N]" in asked[0]
@@ -1062,13 +1079,6 @@ def test_the_run_record_is_written_after_every_job(repo, calib, monkeypatch):
     assert seen[0] == [] and seen[1] == [("still running", 1, 1000)]
 
 
-def test_signal_handlers_are_put_back(repo):
-    import signal
-    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
-    assert laststand.main(["run", str(repo), "-b", "1M", "--executor", "mock", "-y"]) == 0
-    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
-
-
 # ------------------------------------------------------------ text encodings and Windows
 
 def cli(repo, *args, options=(), **env):
@@ -1125,7 +1135,7 @@ def test_dollar_figures_are_labelled_as_estimates(repo, capsys, monkeypatch):
 
 def test_the_report_labels_dollar_figures_as_estimates(repo, capsys):
     run_mock_main(repo, capsys, "-b", "1M")
-    assert "| est $ |" in report(repo) and "estimates at API list prices" in report(repo)
+    assert ", $0." in report(repo) and "estimates at API list prices" in report(repo)
 
 
 @pytest.mark.parametrize("terminal", [True, False])
@@ -1173,9 +1183,12 @@ def test_what_the_user_asks_for_runs_first(busy, capsys, flags):
 
 
 def test_the_plan_says_so_if_there_is_no_room_for_what_the_user_asks_for(busy, capsys):
-    assert laststand.main(["plan", str(busy), "-b", "20k", "--models", "opus", "-t", ASKED]) == 0
-    note = f"note: no room for this job of yours, which needs about 30.0k tok: {ASKED[:57]}..."
-    assert note in capsys.readouterr().out
+    assert laststand.main(["plan", str(busy), "-b", "20k", "--models", "opus", "-t", ASKED, "--only", "ci"]) == 0
+    note = f"note: no room for this job of yours, which needs about 30.0k tokens: {ASKED[:57]}..."
+    out = capsys.readouterr().out
+    assert note in out and out.count(ASKED[:57]) == 1  # saying it once is enough
+    assert laststand.main(["plan", str(busy), "-b", "200k", "--models", "opus", "-t", ASKED]) == 0
+    assert "no room for this job" not in capsys.readouterr().out
 
 
 def test_outside_git_a_proposed_job_that_edits_is_not_even_shown(plain, monkeypatch, capsys):
@@ -1189,7 +1202,7 @@ def test_outside_git_a_proposed_job_that_edits_is_not_even_shown(plain, monkeypa
 def test_smart_does_not_spend_before_a_run_that_nobody_can_confirm(repo, monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     assert laststand.main(["run", str(repo), "-b", "2M", "--smart"]) == 2  # run_claude would raise
-    assert "pass --yes" in capsys.readouterr().err
+    assert "error: nobody is here to agree to what this costs. To run" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------ which files have tests, and big repositories
@@ -1224,7 +1237,7 @@ def test_the_plan_says_so_if_a_repository_is_too_big_to_be_read_in_full(repo, mo
     monkeypatch.setattr(laststand, "MAX_FILES", 2)
     for command in (["scan", str(repo)], ["plan", str(repo), "-b", "2M"]):
         assert laststand.main(command) == 0
-        assert "note: this repository is big. Only its first 2 source files were looked at." in capsys.readouterr().out
+        assert "note: this repository is big. Only its first 2 source files were looked at\n" in capsys.readouterr().out
 
 
 # ------------------------------------------------------------ refusals that do not look like the recorded ones
@@ -1268,6 +1281,23 @@ def test_a_relative_state_folder_does_not_move_with_the_repository(tmp_path):
 
 
 def test_a_planning_model_that_nobody_can_price_is_refused_before_it_is_paid(repo, capsys):
-    with pytest.raises(SystemExit) as e:
-        laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"])
-    assert e.value.code == 2 and "invalid choice" in capsys.readouterr().err
+    assert laststand.main(["plan", str(repo), "-b", "2M", "--smart", "--smart-model", "claude-haiku-5-5"]) == 2
+    assert "there is no" in capsys.readouterr().err
+
+
+def test_git_is_asked_each_thing_once(repo, monkeypatch, capsys):
+    """Each start of it takes a while on Windows, and to plan is to try out many plans."""
+    asked, call = [], laststand._git_call
+    monkeypatch.setattr(laststand, "_git_call", lambda root, *a: asked.append((str(root), *a)) or call(root, *a))
+    assert laststand.main(["plan", str(repo), "-b", "5M"]) == 0
+    assert asked and [question for question in asked if asked.count(question) > 1] == []
+
+
+def test_what_git_has_said_is_only_kept_for_one_call(plain, capsys):
+    assert laststand.main(["scan", str(plain)]) == 0
+    assert ", without git\n" in capsys.readouterr().out
+    sh(plain, "init", "-q")
+    sh(plain, "add", "-A")
+    sh(plain, "commit", "-qm", "all of it")
+    assert laststand.main(["scan", str(plain)]) == 0
+    assert ", with git\n" in capsys.readouterr().out

@@ -1,23 +1,31 @@
 """What may be spent is a promise: the question names it, and no job, model or accident goes beyond it."""
+import re
 import sys
 
 import pytest
 
 import laststand
 from conftest import QUIET, records
-from laststand import RESERVE, Budget, Option, Result, Task, build_tasks, execute, parse_budget, run_mock, scan
+from laststand import MODES, Budget, Option, Result, Task, build_tasks, execute, parse_budget, run_mock, scan
 
 
 @pytest.mark.parametrize("text", ["$2,50", "2,50usd", "1,5M", "0,5M", "12,34", "1,,2", "1,500k", "1,5000", ",500"])
 def test_a_comma_that_is_not_a_thousands_separator_is_refused(text):
     """Half the world writes 2.50 as 2,50. Dropping the comma would make it a hundred times as much."""
-    with pytest.raises(ValueError, match="cannot parse budget"):
+    with pytest.raises(ValueError, match="cannot read .* as a budget"):
         parse_budget(text)
 
 
 @pytest.mark.parametrize("text, total", [("$1,250.50", 1250.5), ("1,500,000", 1.5e6), ("12,000 tokens", 12_000)])
 def test_thousands_separators_are_fine(text, total):
     assert parse_budget(text).total == total
+
+
+@pytest.mark.parametrize("text, meant", [("5", "$5"), ("0.05", "$0.05"), ("999 tokens", "$999")])
+def test_a_handful_of_tokens_was_meant_to_be_dollars(text, meant):
+    with pytest.raises(ValueError, match=re.escape(f" tokens buy nothing. Did you mean {meant}? ")):
+        parse_budget(text)
+    assert parse_budget("1000").total == 1000 and parse_budget("$5").total == 5
 
 
 def greedy(prompt, cwd, model, write, max_usd, timeout, live, **_):
@@ -35,7 +43,7 @@ def test_the_question_names_the_most_that_can_be_spent(repo, monkeypatch, capsys
     monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or "y")
     laststand.main(["run", str(repo), "-b", budget, "--mode", mode])
     b = parse_budget(budget)
-    most = b.total * (1 - RESERVE[mode])
+    most = b.total * (1 - MODES[mode]["reserve"])
     [r] = records(repo)
     assert f"Spend up to {b.fmt(most)} now, paid by your Claude max plan? [y/N]" in asked[0]
     assert r["jobs"] and r["spent"] <= most + 0.0001  # the record is rounded
@@ -74,10 +82,10 @@ def test_the_most_a_run_can_cost_is_known_before_it_starts(plain, calib, unit):
     s = scan(plain)
     for i in range(40):
         budget = Budget(unit, 20_000 * 1.2 ** i if unit == "tokens" else 0.02 * 1.2 ** i)
-        for mode in RESERVE:
+        for mode in MODES:
             budget.spent = 0.0
             execute(s, build_tasks(s), budget, calib, "", list(laststand.MODELS), mode, executor="mock", **QUIET)
-            assert budget.spent <= budget.total * (1 - RESERVE[mode]) * (1 + 1e-9), (budget.total, mode)
+            assert budget.spent <= budget.total * (1 - MODES[mode]["reserve"]) * (1 + 1e-9), (budget.total, mode)
 
 
 @pytest.mark.parametrize("budget", ["$5", "2M"])

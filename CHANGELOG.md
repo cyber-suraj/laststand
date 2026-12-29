@@ -8,7 +8,122 @@ settled.
 
 ## [Unreleased]
 
-- Treat Rust source files with `#[cfg(test)]` inline tests as tested when planning new test-writing jobs.
+### Fixed
+
+- Rust source files with `#[cfg(test)]` inline tests count as tested, and get no new test-writing job (#1).
+
+## [0.2.0] - 2026-12-29
+
+A run you can walk away from: several jobs work at a time, only what passes your tests lands, nothing is bought twice,
+and a settings file can describe jobs of your own.
+
+Two commands that worked with 0.1 need one more option. Burn mode needs `--deadline`, and `run --yes` needs `--test` or
+`--no-test` in a repository with tests. Both are explained under *Changed*.
+
+### Added
+
+- **Your tests decide what lands.** laststand finds the command that runs them, for make, npm, pnpm, Yarn, Bun, pytest,
+  unittest, Django, Go, Cargo, Maven, Gradle, sbt, Swift, .NET, Composer, PHPUnit, RSpec and Rake. The plan names it.
+  `--test` names another one, and `--no-test` goes without. Before the first job, the tests have to pass on your last
+  commit, and to fail once the code is broken on purpose. Then they run on the work of each editing
+  job, together with all that has landed before. Work that fails is parked: you get it as a patch, with what the tests
+  have printed. Work that passes is called verified only if the tests also notice it when the code that has changed is
+  broken. Beware: they run what a model has just written, with your rights. That is
+  [not a sandbox](https://github.com/d3vn0mi/laststand/blob/main/docs/how-it-works.md#tested).
+- **A run ends with a review of its own commits.** The last job reads all of them, and says which ones to keep, to look
+  at or to drop. It cannot change anything itself.
+- **Nothing is bought twice.** A job is not offered again while its work waits for your review, nor before the code that
+  it was about has changed. `scan` lists such jobs with the reason, and `--again` offers them all.
+- **laststand learns what is worth it here.** Kinds of jobs whose work passes your tests, or that you merge, are worth
+  more in the next plan. Those whose work fails them, or that you throw away, are worth less.
+- **Settings files.** `laststand.toml` in a repository says what is worth doing there, and `~/.laststand/config.toml`
+  holds your own defaults. A repository has no say in what you spend, and can only ask for fewer jobs than you do. See
+  [Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md).
+- **Files can be off limits.** No job is offered for what `--exclude` names, in the same way as a `.gitignore`. Work
+  that has changed such a file all the same does not land.
+- `--only` and `--skip` choose the kinds of jobs, or single ones by their ids. `--focus` names the files that jobs
+  should be about.
+- **Your own kinds of jobs.** `[job.NAME]` in a settings file describes one: a prompt, and a pattern or a command that
+  says what there is to do. A linter, `git log` or an issue tracker can supply jobs that way. They are priced, tested
+  and reviewed like all others. There are six [examples](https://github.com/d3vn0mi/laststand/tree/main/examples) to
+  copy, and [a page on it](https://github.com/d3vn0mi/laststand/blob/main/docs/jobs.md). Beware: the commands run each
+  time that laststand looks for jobs, also for `scan` and `plan`.
+- **A repository can bring its own jobs, goal and test command.** None of that counts before you have seen all of it and
+  agreed. laststand asks again when it changes.
+- `laststand init` writes a `laststand.toml` with examples.
+- **Your own models and modes.** `[model.NAME]` in your settings adds a model with its price, and `[mode.NAME]` gives a
+  name to a set of options. A new release of laststand is not needed for either.
+- **`laststand` alone says where you stand:** who pays, how much of your plan's limits is used, when they reset, whether
+  some of it will be lost then, and the command that fits. It asks Claude Code for what its `/usage` screen shows, which
+  is free. A run shows the same before it asks. It does not begin once a limit is reached, and goes without a model
+  whose own limit is.
+- `--mode night` is burn mode for when nobody is there. It is done after 7 hours.
+- **`--after-run` starts a command of yours when a run is over.** It can show a notification, say aloud what the run has
+  brought, or tell your phone. [In scripts](https://github.com/d3vn0mi/laststand/blob/main/docs/scripts.md) has examples
+  for Linux, macOS and Windows.
+- **`--json`** with `status`, `scan`, `plan` and `run`, for programs. The names in it can still change until 1.0.
+- Budget amounts can end with a dollar sign, as in `'5$'` or `'2.5 $'` (#3).
+- More file types can count as source: `code = [".vue"]`.
+- `laststand plan --why` says what the value and the size of each job come from.
+- `--max-commits` says how many commits a run may make. The default is 15, because somebody has to review them. The rest
+  of the budget goes to better models and to reports.
+- **Several jobs at a time**, up to four in burn mode, or as many as `-j`/`--jobs` says. Never two on the same file, and
+  each in a copy of its own. In conserve mode it is still one after the other. A budget of five cents that took four
+  minutes on the demo project now takes two.
+- The plan says how long the run will probably take.
+- The report and the last line of a run begin with what counts: how much of the work is verified, unverified or parked.
+
+### Changed
+
+- **`laststand run --yes` now also needs `--test` or `--no-test` in a repository with tests**, and ends with exit code 2
+  without them. Your tests would run what a model has written, and nobody has agreed to that yet.
+- **Burn mode needs `--deadline` now**, and ends with exit code 2 without one. In the middle of a week, a run could use
+  up all that was left until the reset. `deadline = "2h"` below `[mode.burn]` in your `config.toml` sets it for good.
+- A budget of less than 1,000 tokens is an error that asks whether you meant dollars. `-b 5` was one of five tokens.
+- With a deadline, laststand now estimates how long each job takes from its size and from the speed of earlier jobs,
+  also those of earlier runs.
+- With `--yes`, the clock for `--deadline` starts at once, and no longer with the first job. So `--smart` counts as
+  well.
+- **The plan is no longer a table.** It has a line for each job that says all of it, with nothing cut off. What the plan
+  comes to is in the first line, and the question is last. So it can be followed with a screen reader, in a narrow
+  window and in large print. What a job should be worth is only shown with `--why`.
+- In `scan` and during a run, every line about a job begins with its number. The end of a run has a line for each fact.
+- **The report has a section for each job,** and begins with the review of the commits. What a model has written is
+  quoted as plain text, and the answers are `.txt` files instead of `.md`: in a preview, a picture in an answer could
+  have sent something that the job had read to somebody's server.
+- If the system ends a run, for example because the disk is full, the exit code is 1 as after any other crash, and what
+  has been done by then is said as usual.
+- A job that is there to report something, and says nothing, has failed.
+- Work that no tests have looked at is called `ok (committed, not tested)`. Work that is done but cannot land, for
+  example because another job has changed the same lines, is `parked` instead of `failed`.
+- Ctrl-C lets each job end in good order, whatever laststand is doing at that moment, even while git hangs. So does
+  `--deadline`.
+- If there is no way to save what a job has changed, its working copy stays, and the next run tries again.
+- If laststand is killed, the next run saves what the jobs had changed by then. Before, that was deleted.
+- Estimates are corrected for each model by itself, as soon as there are jobs with it.
+- A full disk can no longer leave half a report or half a run record.
+
+### Fixed
+
+- The review of uncommitted changes missed a change that was made within a second of the last commit.
+- `scan` and `plan` no longer take ten seconds longer if one of the last commits has changed a data file of 60 MB.
+- `laststand run > log.txt` waited for an answer to a question that nobody could see. Now it ends at once, and says that
+  `--yes` is missing.
+- A run survives it if stdin, stdout or stderr are closed.
+- The source package has the documents, the examples and all files of the tests, so whoever builds from it can run them.
+
+## [0.1.2] - 2026-12-28
+
+laststand is on [PyPI](https://pypi.org/project/laststand/):
+
+```sh
+pipx install laststand
+# or
+uv tool install laststand
+```
+
+Nothing else has changed since 0.1.1. If you installed that from GitHub, add `--force` to the command. Otherwise the old
+version stays.
 
 ## [0.1.1] - 2026-12-28
 

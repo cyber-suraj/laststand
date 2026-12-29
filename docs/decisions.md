@@ -60,3 +60,157 @@ They used to be in a folder `.laststand` in the checkout, hidden from git. But a
 a folder along, with links in it that lead somewhere else, and a job could rewrite the report of the job before.
 Reports also quote code, and one careless `git add` would have published them. In `~/.laststand` they are harder
 to find, so every run ends with the path of its report.
+
+## 8. laststand puts the work of its jobs together itself (2026-12-28)
+
+Jobs that run at the same time end up on a newer commit than the one they started from. Running one job after the
+other would avoid that, but then a deadline leaves most of a budget unused: five cents took four minutes instead of
+two. `git merge` and `git cherry-pick` would do the work, but they run the merge drivers and hooks that a repository
+can name in its settings, with your rights.
+
+So laststand asks git for the three versions of every file that two jobs have changed, merges their lines with
+`git merge-file`, and writes the commit. Nothing that the repository names is started. The price is that it is simpler
+than a real merge: it does not follow renamed files, and any doubt is a conflict. That costs one job, whose changes
+are kept as a patch, and laststand avoids most of it by never giving two jobs the same file.
+
+## 9. laststand runs the tests, and they have to prove themselves first (2026-12-28)
+
+A job that says it is done can still have broken something. In a real run, 1 of 81 tests failed on the branch, although
+every job was reported as ok. Nothing judges such work better than the tests that a repository already has. But they run
+what a model has just written, and decision 1 keeps exactly that away from the jobs.
+
+So the tests are run by laststand and not by the job, after each job, with a command that you have named and agreed
+to. The price: a job does not see that it has failed, and cannot repair it. That costs some jobs. An agent that can
+start the tests whenever it likes can also try things out until something gives way.
+
+Tests that never fail would be worse than none, because the report would call everything verified. This is easy to get
+without noticing, for example if they import an installed copy of the project. So before the first job, laststand
+breaks the source files in a copy, and does not go on if the tests still pass. It takes one more run of the tests.
+
+The same goes for each job. Most repositories have code that no test looks at, and there the tests pass with any
+change. So once they have passed, laststand breaks the code that the job has changed, and runs them again. Only if they
+fail now, the work is called verified. This can double the time that the tests take. We think that it is worth it: that
+one word decides how closely somebody looks at a change before they merge it.
+
+They run on one job after the other, on top of all that has landed before. Testing several at once would be faster, but
+the result would be about a state that never lands. And there is no sandbox: one for Linux, macOS and Windows would be a
+project of its own, and a container that your command starts does it better.
+
+## 10. laststand finds the test command, but does not start it unasked (2026-12-28)
+
+A check that has to be asked for is one that most runs go without. So laststand looks for the command by itself. It
+goes by a short list of files that common tools need, and never starts anything of the repository to find out. A model
+could read the README and find more. But then a text in the repository would decide what is run on your machine.
+
+What it finds is part of the plan, and of the question before a run. `--yes` skips that question. It was made for one
+that is about money, and nobody who has it in a script has agreed to run code that a model has written. So with `--yes`
+a run in a repository with tests ends with exit code 2, until `--test` or `--no-test` says what to do. That stops
+scripts which worked with 0.1. We prefer that to starting the tests, and also to going on without them in silence.
+
+## 11. A run makes at most 15 commits, and reviews them itself (2026-12-28)
+
+laststand is made to use up a budget, so it seems odd that it stops editing before the budget is gone. But tokens are
+not what is scarce the next morning. Somebody has to read each commit, and a branch with 80 of them is one that nobody
+merges. Then all of it was wasted. Fifteen is what we would still read ourselves, not a measured number, and
+`--max-commits` changes it. The money goes to better models and to reports, which nobody has to read before a merge.
+
+The last job reads all commits together, because the jobs could not: each one saw only its own. In a real run one job
+wrote a test that took a bug for granted, and another one fixed that bug. In the next one the new README listed three
+bugs as open that other jobs had just fixed, and a job that should only write tests had changed prices. The review found
+all of that. It took about a sixth of what the run has cost. A review after each commit would need a session each
+time, and could not see what does not fit together.
+
+It has no power. If it could take commits back, a model would decide what you get to see, for reasons that you
+would have to check anyway.
+
+## 12. git says what has become of the work (2026-12-28)
+
+To buy more of what is of use, laststand has to know what was. It could ask, but nobody grades fifteen commits. So it
+looks for them in your branches. That costs nobody any time, and it goes by what you have done and not by what you say.
+
+It looks for the commits themselves, and for files that are exactly as the run has left them, because a squash or a
+rebase makes new commits. If your own changes have gone into the same files, it cannot tell, and does not guess. A mark
+in the commit message would be more reliable. But it would put the name of a tool into your history, and most people
+edit the message of a squash anyway.
+
+Work that nobody has judged counts neither for nor against its kind. It is tempting to count at least the jobs that have
+found nothing to change as bad ones. But in a repository without tests, all other results wait for you. There would only
+be bad news, and laststand would stop editing one kind after the other.
+
+A job comes back once a tenth of the lines it looks at has changed. Time would be simpler, but an audit of code that
+nobody has touched does not get any better by waiting a month.
+
+## 13. A repository says what to do, but not how much to spend (2026-12-28)
+
+What is worth doing is a matter of the repository: generated files stay as they are, and this team wants no jobs about
+CI. That belongs in a file that everybody shares. What it may cost is a matter of the person who pays. So there are
+two files, and the one in the repository cannot set a budget, a mode or a model. A stranger's repository could otherwise
+switch your plan to the dearest model, or say that Opus costs next to nothing, and all sums would still add up.
+
+`max-commits` and `only` are a bit of both. A repository that takes no more than five commits a day has a point. One
+that wants four hundred, or that empties the list of jobs which you had set for all repositories, spends your money and
+your evening. So it can only ask for less than there would be without it.
+
+`exclude` could have been one more sentence in the prompt. But a prompt is a request. In a long session a model
+overlooks one now and then, and nobody reads fifteen commits to see whether a lock file is among them. So laststand
+looks at the files that a commit has changed before it lands. The price is that good work gets parked with the bad if
+it has touched one such file on the way. You have it as a patch then.
+
+git matches the patterns, in an empty repository of its own. The rules of a `.gitignore` are older and stranger than
+they look, and each program that copies them gets some of them wrong. Here that would mean to change a file that
+somebody has put off limits. Even to rewrite a pattern from a folder further down for the top of the repository went
+wrong when we tried. So each one stands in the `.gitignore` of its own folder there.
+
+The files are TOML, because Python can read that without another package, and because it has comments. A mistake in one
+of them stops laststand. Most programs warn and go on, which is right for a colour. Here it could be the line that keeps
+a job away from something.
+
+## 14. A repository can bring jobs, but they wait for a yes (2026-12-28)
+
+A team should be able to share its jobs, and the file for that is the one it shares already. But a job is a prompt that
+spends your budget, and often a command that runs on your computer. If `laststand scan` in a fresh clone just ran it,
+looking at a repository would be as dangerous as installing it.
+
+So laststand asks, and shows everything: a summary could leave out the one word that matters. It remembers a checksum of
+what you have seen, not the name of the repository. `git pull` could bring another command tomorrow. The price is a
+question after each change to these parts, and people get used to saying yes to questions. That is why nothing else in
+the file asks one.
+
+It stays a promise about the text, not about what the text does. `make lint` runs whatever the `Makefile` says that day.
+To look into every file that a command could start is not possible, so the question says that instead.
+
+There is no switch that agrees unseen, not even for CI. It would end up in every script. Whoever runs a machine on which
+nobody can answer can make the file their own there, and has decided the same with open eyes.
+
+A command prints a list, and laststand does the rest. It could print prompts, prices or whole jobs instead. But then
+each such program would have to know how laststand works, and nobody could tell from the file what will be asked of the
+model. With a list, any tool that can name a file will do, and most of them exist already.
+
+## 15. A run that spends all it can needs a deadline (2026-12-29)
+
+Burn mode is for what would expire anyway. But nothing kept anybody from starting it in the middle of the week, and then
+it used up what they needed until the reset. The numbers alone cannot rule that out. They say how much is used, not what
+you still have to do. So you say until when: that is the reset, or the moment when you want to work yourself again.
+
+laststand could take the next reset by itself, or ask. But there is one of the session and one of the week, which are
+days apart, and a script cannot answer. A wrong guess costs a week. So without a deadline no run starts, and the message
+names one that fits. Those who always want the same set it once in their `config.toml`. The price: commands that worked
+with 0.1 end with exit code 2.
+
+A share of the limit would be a better budget than a number of tokens. But Claude Code only says how many percent are
+used, and nobody says how many tokens one is.
+
+## 16. Lines instead of a table, and one document for programs (2026-12-29)
+
+A table is quick to read for those who see it. A screen reader goes through it cell by cell, large print breaks its
+columns, and each column takes room away from the title. But the plan is what you agree to, so everybody has to be able
+to read it. That is why each job has a line that makes sense by itself, and no meaning is in a colour or a position.
+Names are not cut off either: it is often the end that tells two files apart. The price is that the numbers do not stand
+below each other.
+
+There is no switch for a second look. Whoever needs the plain one would have to find it first, and it would be the one
+that nobody tries out before a release.
+
+For programs there is `--json`, and all that is written for people can change at any time. It is one document at the
+end, not a line for each event: a script wants to know what has come of a run, and what happens meanwhile is on stderr
+for whoever watches.

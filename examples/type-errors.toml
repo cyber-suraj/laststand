@@ -1,0 +1,16 @@
+# One job for each error of the TypeScript compiler. It writes the place as src/a.ts(12,5), and laststand understands
+# that. Lines that begin with a space only explain the one above. Needs the installed dependencies, which laststand
+# copies along.
+
+[job.type-errors]
+each = "npx --no-install tsc --noEmit --pretty false | grep '^[^ ]'"
+title = "Fix {1}"
+prompt = """
+The TypeScript compiler says: {1}
+
+Fix the cause. Do not use `any`, a cast or a comment to silence it.
+"""
+write = true
+value = 55
+most = 20
+words = ["type", "typescript"]
