@@ -8,6 +8,14 @@ settled.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+A run you can walk away from: several jobs work at a time, only what passes your tests lands, nothing is bought twice,
+and a settings file can describe jobs of your own.
+
+Two commands that worked with 0.1 need one more option. Burn mode needs `--deadline`, and `run --yes` needs `--test` or
+`--no-test` in a repository with tests. Both are explained under *Changed*.
+
 ### Added
 
 - **Your tests decide what lands.** laststand finds the command that runs them, for make, npm, pnpm, Yarn, Bun, pytest,
