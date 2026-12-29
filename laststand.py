@@ -29,6 +29,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
@@ -3326,8 +3327,9 @@ def some_patterns(value) -> list:
     if not isinstance(patterns, list):
         raise TypeError
     for pattern in patterns:
-        if not one_line(a_text(pattern)).strip("./ ") or not pattern.isprintable():
+        if not one_line(a_text(pattern)).strip("./ "):
             raise TypeError
+        a_line(pattern)
         if ".." in pattern.split("/"):
             raise ValueError(f'"{short(pattern)}" leads out of the folder that it stands for. No pattern can do that')
         if pattern.startswith("!"):
@@ -3354,7 +3356,7 @@ def some_items(value) -> list:
 # Each goes by the name of the option that does the same, if there is one: what it takes, and what reads that.
 SETTINGS = {
     "budget": ("tokens or dollars", lambda value: parse_budget(str(value))),
-    "goal": ("a text", a_text),
+    "goal": ("a text", lambda value: printable(a_text(value))),  # what counts is what the plan shows
     "mode": ("the name of a mode", lambda value: known(a_text(value), MODES)),
     "models": ("a list of models", some_models),
     "jobs": ("a whole number from 1 on", lambda value: a_number(value, 1)),
@@ -3385,7 +3387,7 @@ JOB = {
     "items": ("a list of lines", some_items),
     "each": ("a command", a_line),
     "value": ("a number from 0 to 1,000,000", lambda value: a_measure(value, 1_000_000)),
-    "words": ("a list of words", lambda value: [word.lower() for word in a_list(value)]),
+    "words": ("a list of words", lambda value: [a_line(word).lower() for word in a_list(value)]),
     "most": ("a whole number from 1 on", lambda value: a_number(value, 1)),
     "min-lines": ("a whole number from 0 on", lambda value: a_number(value, 0)),
     "difficulty": ("a number from 0 to 10", lambda value: a_measure(value, 10)),
@@ -3486,7 +3488,7 @@ def read_job(label: str, name: str, table: dict, folder: str = "") -> dict:
     """What a table says about a kind of job, each value checked. What it says about files begins at that folder."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name) or kind_of(name) != name or name == "commits-run":
         raise RuntimeError(f"{label}: a kind of job needs a short name of small letters, digits and -, such as "
-                           "docstrings")
+                           "docstrings. It must not end like the id of a single job, such as tests-4da047c")
     ours = BUILT_IN["job"].get(name)
     keys = [key for key in JOB if ours is None or key in ours and key != "write"
             or key == "most" and "min-lines" in ours]
@@ -3538,7 +3540,8 @@ def request(file: str, asked: dict, tables: dict, own: dict) -> str:
         parts.append("test = false: nothing would check what the jobs change")
     for name, table in tables.items():
         k = KINDS[name]
-        what = ("changes to a kind of job that is built in" if name in BUILT_IN["job"] else
+        what = (f"changes to a kind of job that is built in and {'edits files' if k.write else 'only reads'}"
+                f"{'. They count more than yours' * (name in own)}" if name in BUILT_IN["job"] else
                 f"jobs that {'edit files' if k.write else 'only read'}{', in place of your own' * (name in own)}")
         said = "\n".join(f"{key} = {json.dumps(value, ensure_ascii=False)}" for key, value in table.items()
                          if key not in ("prompt", "each", "write"))
@@ -3552,9 +3555,12 @@ def request(file: str, asked: dict, tables: dict, own: dict) -> str:
     return "\n\n".join(parts + commands)
 
 
-def agreed_to(mark: str, root: Path, question: str, ask) -> bool:
-    """Whether the user has said yes to exactly this in this repository, now or before."""
+def agreed_to(what: list, root: Path, question: str, ask) -> bool:
+    """Whether the user has said yes to exactly this in this repository, now or before. Another one can be in the same
+    place some day. So where it has come from belongs to that."""
     marks = state_dir(root) / "agreed"
+    whole = json.dumps([*what, fact(root, "config", "--get", "remote.origin.url")], sort_keys=True)
+    mark = hashlib.sha256(whole.encode()).hexdigest()
     if marks.is_file() and mark in marks.read_text(encoding="utf-8", errors="replace").split():
         return True
     if not (ask and ask(question)):
@@ -3621,10 +3627,10 @@ def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
     mode = said.get("mode") or mine.get("mode") or built_in["mode"]
     their = read_settings(f"{their_file}: ", theirs["settings"], own=False)
     asked = {option: their[option] for option in ON_REQUEST if option in their}
-    waits = [*asked, *(f"[job.{name}]" for name in theirs["job"])]
+    waits = [*(option for option in asked if option not in said), *(f"[job.{name}]" for name in theirs["job"])]
     # What such a file says about other files begins at its folder. So that belongs to what the user agrees to.
-    mark = hashlib.sha256(json.dumps([above, asked, theirs["job"]], sort_keys=True).encode()).hexdigest()
-    if waits and agreed_to(mark, root, request(their_file, asked, theirs["job"], own["job"]),
+    whole = [above, asked, theirs["job"]]
+    if waits and agreed_to(whole, root, request(their_file, asked, theirs["job"], own["job"]),
                            None if typed.get("yes") else ask):
         waits = []
         if asked.get("test") and folder != root:
@@ -3794,17 +3800,32 @@ def command_line() -> argparse.ArgumentParser:
     return ap
 
 
+def answer(question: str) -> str:
+    try:
+        return input(question).strip().lower()
+    except EOFError:  # Ctrl-D
+        return "n"
+
+
 def confirm(question: str) -> bool:
     """Only a clear yes is one."""
-    try:
-        return input(question).strip().lower() in ("y", "yes")
-    except EOFError:  # Ctrl-D
-        return False
+    return answer(question) in ("y", "yes")
 
 
 def agree(text: str) -> bool:
-    say(f"{text}\n")
-    return confirm("Do you agree to all of this? [y/N] ")
+    """Show all of it, and ask. What is taller than the window comes in parts, or a repository could drive a command off
+    the screen, with a lot of other text or a lot of blanks."""
+    columns, height = shutil.get_terminal_size()
+    rows = [row for line in text.split("\n")  # quoted() has already cut what others have written
+            for row in (textwrap.wrap(line, columns) if len(line) > columns else [line])]
+    fit = max(5, height - 4)  # the question takes the others
+    while len(rows) > fit:
+        say("\n".join(rows[:fit]))
+        rows = rows[fit:]
+        if answer(f"{len(rows)} more lines. Press Enter to read on, or type n to say no: ") in ("n", "no"):
+            return False
+    say("\n".join(rows))
+    return confirm("\nDo you agree to all of this? [y/N] ")
 
 
 def main(argv=None) -> int:

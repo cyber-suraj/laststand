@@ -283,7 +283,7 @@ def test_files_from_windows_can_be_read(repo, decided):
     ("[settings]\nreserve = nan", "reserve takes"), ("[settings]\nreserve = true", "reserve takes"),
     ("[settings]\nreserve = false", "reserve takes"),
     ('[settings]\nexclude = [1]', "exclude takes a list of patterns"),
-    ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "exclude takes"),
+    ('[settings]\nexclude = [""]', "exclude takes"), ('[settings]\nexclude = ["a\\nb"]', "has to fit on one line"),
     ('[settings]\nexclude = ["!keep"]', 'exclude: "!keep" would take something back'),
     ('[settings]\nexclude = ["./"]', "exclude takes"), ('[settings]\nexclude = ["."]', "exclude takes"),
     ('[settings]\nexclude = ["\\u3164"]', "exclude takes"),  # looks empty

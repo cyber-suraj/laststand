@@ -37,7 +37,7 @@ settled.
   time that laststand looks for jobs, also for `scan` and `plan`.
 - **A repository can bring its own jobs, goal and test command.** None of that counts before you have seen all of it and
   agreed. laststand asks again when it changes.
-- `laststand init` writes a `laststand.toml` with an example of everything.
+- `laststand init` writes a `laststand.toml` with examples.
 - **Your own models and modes.** `[model.NAME]` in your settings adds a model with its price, and `[mode.NAME]` gives a
   name to a set of options. A new release of laststand is not needed for either.
 - `--mode night` is burn mode for when nobody is there. It is done after 7 hours.

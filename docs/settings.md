@@ -26,8 +26,8 @@ deadline = "3h"
 reserve = 0.02
 ```
 
-Both can also describe [your own kinds of jobs](jobs.md). `laststand init` writes a `laststand.toml` with an example of
-everything, for you to pick from.
+Both can also describe [your own kinds of jobs](jobs.md). `laststand init` writes a `laststand.toml` with examples for
+you to pick from.
 
 The plan names each file that has a say, and what it sets:
 
@@ -123,9 +123,13 @@ each in [job.lint-fix]
 Do you agree to all of this? [y/N]
 ```
 
-laststand remembers a yes, for this repository and for exactly these parts. When one of them changes, it asks again. It
-does not when something else in the file changes, such as `exclude` or a comment. **Nor does it when a file changes that
-a command starts**, such as the `Makefile` here. So look at changes to those as you would before you run them yourself.
+What does not fit into your window comes in several parts, so that nothing can get past you. What you type yourself
+takes the place of what the file says, and needs no yes: with `--test` and `--goal`, only the jobs are left to ask for.
+
+laststand remembers a yes, for this repository and for exactly these parts. When one of them changes, or the address of
+`origin`, it asks again. It does not when something else in the file changes, such as `exclude` or a comment. **Nor
+does it when a file changes that a command starts**, such as the `Makefile` here. So look at changes to those as you
+would before you run them yourself.
 
 If you say no, or if there is no terminal to ask in, laststand goes on without these parts and says so. The rest of the
 file counts all the same. Only `run --yes` ends then, with exit code 2, because nobody would notice that something is
@@ -140,6 +144,8 @@ change it, make it your own there:
 ```sh
 mkdir -p ~/.laststand && mv laststand.toml ~/.laststand/config.toml
 ```
+
+git takes that for a change that nobody has committed. So add `--skip review`, or a job will look at it.
 
 ## Off limits
 

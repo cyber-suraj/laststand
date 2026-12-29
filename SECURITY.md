@@ -62,9 +62,9 @@ credits you unless you prefer not to be named.
   want are welcome, which file types count as source, and that a run may make fewer commits. It can never name a model
   or a budget. The plan says what it has set, and with `--no-config` it is not read.
 - For a goal, a command that runs the tests, and [jobs of its own](docs/jobs.md), it needs your yes. laststand shows
-  you all of them in full, each line with a mark in front, and the commands last. Your answer only goes for this
-  repository and exactly this text. Without a terminal nobody is asked: these parts do not count then, and `run --yes`
-  ends.
+  you all of them in full, each line with a mark in front, and the commands last. What is longer than your window comes
+  in parts. Your answer only goes for this repository and exactly this text. Without a terminal nobody is asked: these
+  parts do not count then, and `run --yes` ends.
 - Commands that [list what there is to do](docs/jobs.md#commands) run in the same kind of copy as the tests, also for
   `scan` and `plan`, and get no secrets either. Beware: one in your `config.toml` runs in every repository, also in a
   stranger's.
