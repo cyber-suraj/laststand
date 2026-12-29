@@ -109,8 +109,8 @@ pipx install laststand
 uv tool install laststand
 ```
 
-Nothing else has changed since 0.1.1. If you installed that from GitHub, add `--force` to the command, or you
-keep it.
+Nothing else has changed since 0.1.1. If you installed that from GitHub, add `--force` to the command. Otherwise the old
+version stays.
 
 ## [0.1.1] - 2026-12-28
 
