@@ -29,7 +29,8 @@ settled.
   [Settings](https://github.com/d3vn0mi/laststand/blob/main/docs/settings.md).
 - **Files can be off limits.** No job is offered for what `--exclude` names, in the same way as a `.gitignore`. Work
   that has changed such a file all the same does not land.
-- `--only` and `--skip` choose the kinds of jobs, or single ones by their ids.
+- `--only` and `--skip` choose the kinds of jobs, or single ones by their ids. `--focus` names the files that jobs
+  should be about.
 - **Your own kinds of jobs.** `[job.NAME]` in a settings file describes one: a prompt, and a pattern or a command that
   says what there is to do. A linter, `git log` or an issue tracker can supply jobs that way. They are priced, tested
   and reviewed like all others. There are six [examples](https://github.com/d3vn0mi/laststand/tree/main/examples) to

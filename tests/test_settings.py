@@ -37,7 +37,8 @@ def decided(monkeypatch):
 
 def plain_view(args):
     """The same whichever way it was said."""
-    return {**vars(args), "exclude": [laststand.rooted(p) for p in args.exclude], "files": ""}
+    return {**vars(args), "exclude": [laststand.rooted(p) for p in args.exclude],
+            "focus": [laststand.rooted(p) for p in args.focus], "files": ""}
 
 
 # ----------------------------------------------------------------- one setting
@@ -55,6 +56,7 @@ def plain_view(args):
     ('skip = ["todo", "ci"]', ["--skip", "todo,ci"]), ('skip = "ci-1a2b3c4"', ["--skip", "ci-1a2b3c4"]),
     ('exclude = ["docs/", "*.lock"]', ["--exclude", "docs/", "--exclude", "*.lock"]),
     ('exclude = "a, b"', ["--exclude", "a, b"]),  # a pattern can have a comma
+    ('focus = ["docs/", "*.lock"]', ["--focus", "docs/", "--focus", "*.lock"]),
 ])
 def test_a_setting_counts_like_the_option_of_the_same_name(repo, decided, line, option):
     always = [] if "-b" in option else ["-b", "1M"]
@@ -389,7 +391,7 @@ def test_no_value_ends_in_a_crash(repo, capsys, monkeypatch, name):
             assert err.startswith("error: ") and f"config.toml: {name}" in err and err.count("\n") == 1, (value, err)
             assert len(err.split("config.toml: ")[1]) < 400, err  # the name of the folder can be long
         else:
-            assert err == "" and "budget " in said, (value, err)
+            assert err == "" and ("budget " in said or name == "focus" and "leave nothing to do" in said), (value, err)
 
 
 @pytest.mark.parametrize("name", laststand.MODEL)
@@ -902,7 +904,7 @@ def test_a_repository_can_name_the_review_of_a_run(shop):
 def test_nothing_left_is_not_the_same_as_no_source_files(repo, capsys):
     assert laststand.main(["plan", str(repo), "-b", "2M", "--only", "refactor"]) == 1
     out = capsys.readouterr().out
-    assert "no source files" not in out and "only, skip and exclude leave nothing" in out
+    assert "no source files" not in out and "only, skip, focus and exclude leave nothing" in out
 
 
 @pytest.mark.parametrize("options, asked", [([], True), (["--skip", "custom"], False), (["--only", "tests"], False),

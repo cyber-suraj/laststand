@@ -140,6 +140,7 @@ jobs whose work you merge are worth more next time, and those whose work you thr
 | `--max-commits` | How many commits a run may make, because somebody has to review them. Default: 15. With `0` there are only reports. The rest of the budget goes to better models and to reports. Jobs from `--write-task` always run, but they count. |
 | `--exclude` | Files that no job may change, such as `'*.lock'`, written as in a `.gitignore`. Work that touches one of them does not land. Repeatable. |
 | `--only`, `--skip` | Offer only these kinds of jobs, or all but these: `tests,todo`. A single job goes by the id that `scan` prints. |
+| `--focus` | Only offer jobs about these files, such as `'src/api/'`, written as in a `.gitignore`. What the jobs may change is not limited by it: the tests for a file can be somewhere else. Repeatable. |
 | `--again` | Offer all jobs, also those that were done before, or whose work waits for your review. |
 | `--why` | With `plan`: say what the value and the size of each job come from. |
 | `--models` | The models it may choose from. Default: `haiku,sonnet,opus`. |

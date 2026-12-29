@@ -808,6 +808,7 @@ class RepoScan:
     exclude: list = field(default_factory=list)  # Patterns
     off: set = field(default_factory=set)  # the files that match one of them
     barred: set = field(default_factory=set)  # kinds of jobs that could only change such files
+    focus: set | None = None  # the files that all jobs should be about. None: nobody has said so
     unused: list = field(default_factory=list)  # Patterns that match nothing. Somebody may have mistyped them
     targets: dict = field(default_factory=dict)  # kind that a settings file describes -> what its jobs are about
     diff: str | None = None  # what there is to review, once somebody has asked
@@ -826,6 +827,8 @@ class RepoScan:
 
     def wants(self, kind: str, tid: str = "") -> bool:
         """Whether this job is wanted. Or, without its id, whether any of its kind can be."""
+        if kind == "custom" and self.focus is not None:  # nobody knows which files a model has in mind
+            return False
         listed = [name for name in self.only if name in (kind, tid) or not tid and kind_of(name) == kind]
         return not {kind, tid} & {*self.skip, *self.barred} and bool(listed or not self.only)
 
@@ -876,26 +879,32 @@ def _candidate_files(root: Path, listed: list | None):
             yield Path(dp) / fn
 
 
-def set_limits(s: RepoScan, names: list, above: str) -> None:
-    """Find out which of these files are off limits, and what follows from that."""
+def set_limits(s: RepoScan, names: list, above: str, focus: list) -> None:
+    """Find out which of these files are off limits, which of them all jobs should be about, and what follows."""
     readme = s.readme or READMES[0]
     at_top = {above + name: name for name in (*names, readme, CI_FILE)}
     off = {at_top[path] for path in matched(s.root, s.exclude, list(at_top))}
+    if focus:
+        s.focus = {at_top[path] for path in matched(s.root, focus, list(at_top))} - off
     tests = {name for name in names if is_code(name) and is_test_path(name)}
     targets = {"docs": {readme}, "ci": {CI_FILE}, "tests": tests}
     s.off, s.barred = off & set(names), {kind for kind, files in targets.items() if files and files <= off}
     if not s.is_git:  # nobody has looked into all folders
         return
-    # git names one pattern for each file. Others can match it as well, and it takes another round to find out.
-    unused, paths = [p for p in s.exclude if p.source], list(at_top)
+    s.unused = [p for patterns in (s.exclude, focus) for p in unused(s.root, patterns, list(at_top)) if p.source]
+
+
+def unused(root, patterns: list, paths: list) -> list:
+    """The patterns that none of these files matches. git names one of them for each file. Others can match it as well,
+    and it takes another round to find out."""
     for _ in range(10):
-        hit = matched(s.root, unused, paths)
+        hit = matched(root, patterns, paths)
         used, paths = set(hit.values()), list(hit)
-        unused = [p for p in unused if p not in used]
-    s.unused = [] if hit else unused
+        patterns = [p for p in patterns if p not in used]
+    return [] if hit else patterns
 
 
-def scan(root, exclude=()) -> RepoScan:
+def scan(root, exclude=(), focus=()) -> RepoScan:
     root = Path(root).resolve()
     s = RepoScan(str(root), exclude=list(exclude), here=fact(root, "rev-parse", "--show-prefix"))
     if _git_can_protect(root):
@@ -913,14 +922,16 @@ def scan(root, exclude=()) -> RepoScan:
     if readme := next((name for name in READMES if (root / name).is_file()), ""):
         s.readme, s.readme_bytes = readme, (root / readme).stat().st_size
     files = _candidate_files(root, listed)
-    if exclude:
+    if exclude or focus:
         files = list(files)
         names = [p.relative_to(root).as_posix() for p in files] if listed is None else listed
         if s.is_git:  # for git a submodule is a folder, and the only one that it lists
             tree = git(root, "ls-tree", "-r", "-z", "HEAD", check=True).split("\0")
             submodules = {entry.partition("\t")[2] for entry in tree if entry.startswith("160000 ")}
             names = [f"{name}/" if name in submodules else name for name in names]
-        set_limits(s, names, s.here)
+        set_limits(s, names, s.here, list(focus))
+    if s.focus:  # in a very big repository, the last ones will not be looked at
+        files.sort(key=lambda p: p.relative_to(root).as_posix() not in s.focus)
     for p in files:
         if p.suffix.lower() not in CODE_EXT or p.is_symlink():
             continue
@@ -1458,9 +1469,10 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
     def add(kind, key, found, target_tokens, signal=1.0, about=None, most=1, below="", file=None, names=None):
         """`found` goes into the title and the prompt, or `names` into the title if that is not the same. `about` says
         which files a job looks at, and how many lines they have. None: it is always offered. `file` is the one that it
-        may edit, if that is not the key."""
+        is about, if that is not the key. Empty: there is no single one."""
         k, tid, file = KINDS[kind], job_id(kind, key), key if file is None else file
-        if not s.wants(kind, tid) or (about or {}).get(file, math.inf) < k.min_lines:
+        if (not s.wants(kind, tid) or (about or {}).get(file, math.inf) < k.min_lines
+                or s.focus is not None and file not in s.focus):
             return
         title = fill(k.title, names or found)
         if about is not None and (why := past.why_not(tid, file if k.write else "", about)):
@@ -1503,12 +1515,12 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
         if not s.has_ci:
             add("ci", CI_FILE, {}, min(s.tokens, 20_000), 1.2, about=everything)
         add("security", "audit", {}, min(s.tokens, 150_000),
-            1.3 if s.manifests else 1.0, about=everything)
+            1.3 if s.manifests else 1.0, about=everything, file="")
         if len(code) >= 5:
-            add("arch", "arch", {}, min(s.tokens, 120_000), about=everything)
+            add("arch", "arch", {}, min(s.tokens, 120_000), about=everything, file="")
     if s.manifests:
         add("deps", "deps", {"path": ", ".join(s.manifests)}, 4_000 * len(s.manifests),
-            about=dict.fromkeys(s.manifests, 0))  # any change of theirs counts
+            about=dict.fromkeys(s.manifests, 0), file="")  # any change of theirs counts
     if s.is_git:
         # Report jobs cannot run git, so the diff travels inside the prompt.
         new, which = (0, []) if s.dirty else past.new_commits(job_id("review", "recent"))
@@ -1523,7 +1535,7 @@ def build_tasks(s: RepoScan, custom=(), custom_write=(), per_kind: int = 5, comm
             key, signal, state, about = "recent", 0.9, "after", None if new else {}
         if s.diff.strip() or about == {}:
             add("review", key, {"what": what, "state": state}, len(s.diff) / 4, signal, about,
-                below=f"\n\n```diff\n{s.diff}\n```")
+                below=f"\n\n```diff\n{s.diff}\n```", file="")
     for kind, k in KINDS.items():
         if kind in BUILT_IN["job"]:
             continue
@@ -3615,6 +3627,7 @@ SETTINGS = {
     "only": ("a list of kinds of jobs", some_jobs),
     "skip": ("a list of kinds of jobs", some_jobs),
     "exclude": ("a list of patterns, as in a .gitignore", some_patterns),
+    "focus": ("a list of patterns, as in a .gitignore", some_patterns),
     "code": ('a list of file types, such as [".vue"]', some_endings),
 }
 ADD_UP = ("skip", "exclude", "code")  # what one place says does not replace what another one does
@@ -3907,6 +3920,11 @@ def settings(typed: dict, root: Path, ask=None) -> argparse.Namespace:
                               (their, folder, f"exclude in {their_file}" if folder == root else "")):
         start = fact(at, "rev-parse", "--show-prefix") if at and "exclude" in table else ""
         found["exclude"] += [Pattern(text, start, source) for text in table.get("exclude", ())]
+    found["focus"] = []
+    for table, at in (mine, None), (own_modes.get(mode, {}), None), (said, root):
+        if "focus" in table:  # one that is typed takes the place of the others
+            start = fact(at, "rev-parse", "--show-prefix") if at else ""
+            found["focus"] = [Pattern(text, start, "--focus" if at else "") for text in table["focus"]]
     if "only" in said or "skip" in said:  # who names the jobs means these
         found.update(only=said.get("only", []), skip=said.get("skip", []))
         counts.update(only=[], skip=[])
@@ -4014,6 +4032,9 @@ def command_line() -> argparse.ArgumentParser:
         p.add_argument("--skip", metavar="KINDS", help="leave out these kinds of jobs, or single ones")
         p.add_argument("--exclude", action="append", metavar="PATTERN",
                        help="files that no job may change, as in a .gitignore (repeatable)")
+        p.add_argument("--focus", action="append", metavar="PATTERN",
+                       help="offer only jobs about these files, as in a .gitignore (repeatable). What they may change "
+                            "is not limited: the tests for a file can be somewhere else")
         p.add_argument("--again", action="store_true",
                        help="offer all jobs, also those that were done before, or whose work waits for your review")
         p.add_argument("--no-config", action="store_true",
@@ -4112,7 +4133,7 @@ def main(argv=None) -> int:
 
 
 def command(args, root: Path) -> int:
-    began, s = time.time(), scan(root, args.exclude)
+    began, s = time.time(), scan(root, args.exclude, args.focus)
     s.only, s.skip = args.only, args.skip
     find = functools.partial(find_targets, s, min(LIST_TIME, args.task_timeout),
                              began + (args.deadline or math.inf), args.cmd == "run")
@@ -4141,7 +4162,8 @@ def command(args, root: Path) -> int:
         print(f"{root}: {len(s.code)} source files, {len(s.tests)} test files, ~{human(s.tokens)} tokens"
               f"{', git' if s.is_git else ', not git'}"
               f"{f', {len(s.dirty)} files with uncommitted changes' if s.dirty else ''}"
-              f"{f', files off limits: {len(s.off)}' if s.off else ''}")
+              f"{f', files off limits: {len(s.off)}' if s.off else ''}"
+              f"{f', files in focus: {len(s.focus)}' if s.focus is not None else ''}")
         if args.files:
             print(f"settings: {args.files}")
         print(f"tests: {one_line(s.test) or 'none'}{by}")
@@ -4220,7 +4242,8 @@ def command(args, root: Path) -> int:
     if not tasks:
         print(("nothing new to do here" if past.skipped else
                f"nothing to do here without {args.waits}" if args.waits else
-               "only, skip and exclude leave nothing to do here" if s.only or s.skip or s.off else
+               "only, skip, focus and exclude leave nothing to do here"
+               if s.only or s.skip or s.off or s.focus is not None else
                "nothing to do here: no source files found") + ". Add jobs with --task.")
         return 1
     if args.smart:
@@ -4256,6 +4279,8 @@ def command(args, root: Path) -> int:
         print(f"settings: {args.files}")
     if s.off:
         print(f"files off limits: {len(s.off)}")
+    if s.focus is not None:
+        print(f"files in focus: {len(s.focus)}")
     used_up = how_full(windows, paid, payer) if args.cmd == "run" and not mock else []
     print("\n".join([f"paid by: {payer or 'nobody yet: ' + problem}", *used_up]))
     if models != args.models:

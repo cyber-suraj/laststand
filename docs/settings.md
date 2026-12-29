@@ -59,6 +59,7 @@ They go by the names of the options, without the dashes in front.
 | `only` | a list of [kinds of jobs](#which-jobs) | fewer | all kinds |
 | `skip` | a list of kinds of jobs | yes | none |
 | `exclude` | a list of [patterns](#off-limits) | yes | none |
+| `focus` | a list of [patterns](#in-focus) | no | all files |
 | `code` | a list of file types that count as source, besides those that do anyway | yes | none |
 
 laststand never breaks files of a type that `code` has added, so work on them is
@@ -176,6 +177,20 @@ A submodule counts as the folder that it is. Jobs do not see what is in it, so t
 
 Jobs can still *read* these files. To keep something from being read, do not commit it. See
 [what a job can read](../SECURITY.md#what-it-does-about-it).
+
+## In focus
+
+`focus` is the other way round: only jobs about these files are offered. The patterns are written in the same way.
+
+```sh
+laststand run -b 1M --deadline 1h --focus src/api/ --focus 'src/db/*.py'
+```
+
+Jobs about the whole repository, such as a security audit, are left out then, and `--smart` proposes none, since nobody
+could tell which files they are about. The review at the end of a run stays, and so does what you type yourself.
+
+It says what the jobs are about, and not what they may change: the tests for `src/api/orders.py` can be somewhere else.
+To keep files from being changed, use `exclude`. What you type takes the place of the list in your own file.
 
 ## Which jobs
 
